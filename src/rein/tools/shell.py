@@ -189,8 +189,17 @@ _SECRET_VAR = re.compile(r"\$\{?[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSW|CREDENTIA
 # Commands whose first operand is a pattern, script or filter rather than a file name, and the
 # options that supply it instead (then every operand is a file).
 PATTERN_FIRST = {"grep", "egrep", "fgrep", "rg", "ag", "sed", "jq"}
-_PATTERN_OPTS = {"-e", "--regexp", "--expression", "-f", "--file", "--from-file"}
-_PATTERN_VALUE_OPTS = {"-e", "--regexp", "--expression"}  # their value is a pattern, not a file
+# Per command: options whose value is the pattern/script (not read as a file) and options whose value is
+# a file holding it (read, so vetted). Either one means every positional operand is a file.
+_GREP_VALUE_OPTS = ({"-e", "--regexp"}, {"-f", "--file"})
+_VALUE_OPTS: dict[str, tuple[set[str], set[str]]] = {
+    "grep": _GREP_VALUE_OPTS,
+    "egrep": _GREP_VALUE_OPTS,
+    "fgrep": _GREP_VALUE_OPTS,
+    "rg": _GREP_VALUE_OPTS,
+    "sed": ({"-e", "--expression"}, {"-f", "--file"}),
+    "jq": (set(), {"-f", "--from-file"}),  # jq's -e is --exit-status: no value
+}
 _JQ_NAME_VALUE = {"--arg", "--argjson"}  # --arg NAME VALUE: neither is a file
 _JQ_NAME_FILE = {"--slurpfile", "--rawfile"}  # --rawfile NAME FILE: FILE is read
 # jq filters that read the environment (printenv in disguise) or load other files.
@@ -383,40 +392,58 @@ def _positional(args: list[str]) -> list[str]:
 def _file_operands(cmd: str, args: list[str]) -> list[str] | None:
     """Tokens a content reader may open as files (conservatively: when unsure, a token counts).
 
-    Returns None when the command can't be judged (e.g. a jq filter that reads the environment).
+    Only a pattern-first command's pattern is left out: the value of ``-e``/``--regexp`` (also attached,
+    as in ``-ePAT`` or ``-ie PAT``), else its first positional operand. Returns None when the command
+    can't be judged (a jq filter that reads the environment).
     """
+    pattern_opts, file_opts = _VALUE_OPTS.get(cmd, (set(), set()))
+    letters = {o[1] for o in pattern_opts | file_opts if len(o) == 2}
     out: list[str] = []
-    pattern_given = cmd in PATTERN_FIRST and any(
-        a in _PATTERN_OPTS or a.startswith(tuple(o + "=" for o in _PATTERN_OPTS if o.startswith("--")))
-        for a in args
-    )
-    need_pattern = cmd in PATTERN_FIRST and not pattern_given
-    i, only_operands = 0, False
+    positional: list[str] = []
+    pattern_given, only_operands, i = False, False, 0
+
+    def value_after(k: int) -> str:
+        return args[k] if k < len(args) else ""
+
     while i < len(args):
         a = args[i]
         if cmd == "jq" and _JQ_UNSAFE.search(a):
             return None
-        if not only_operands and a == "--":
+        if only_operands or a == "-" or not a.startswith("-"):
+            positional.append(a)
+        elif a == "--":
             only_operands = True
-        elif not only_operands and a.startswith("-") and a != "-":
-            if cmd == "jq" and a in _JQ_NAME_VALUE:
-                i += 2  # --arg NAME VALUE
-            elif cmd == "jq" and a in _JQ_NAME_FILE:
-                if i + 2 < len(args):
-                    out.append(args[i + 2])
+        elif a.startswith("--"):
+            name, eq, value = a.partition("=")
+            if cmd == "jq" and name in _JQ_NAME_VALUE:
+                i += 2  # --arg NAME VALUE: neither is a file
+            elif cmd == "jq" and name in _JQ_NAME_FILE:
+                out.append(value_after(i + 2))  # --rawfile NAME FILE
                 i += 2
-            elif cmd in PATTERN_FIRST and a in _PATTERN_VALUE_OPTS:
-                i += 1  # -e PATTERN
-            elif "=" in a and a.startswith("--"):
-                name, value = a.split("=", 1)
-                if not (cmd in PATTERN_FIRST and name in _PATTERN_VALUE_OPTS):
+            elif name in pattern_opts or name in file_opts:
+                pattern_given = True
+                if not eq:
+                    i += 1
+                    value = value_after(i)
+                if name in file_opts:
                     out.append(value)
-        elif need_pattern:
-            need_pattern = False  # the pattern / script / filter itself
-        elif a != "-":
-            out.append(a)
+            elif eq:
+                out.append(value)  # --files0-from=F and friends
+        else:  # a cluster of short options: -n, -ie PAT, -iePAT, -f FILE
+            for k, ch in enumerate(a[1:], 1):
+                if ch in letters:
+                    pattern_given = True
+                    value = a[k + 1 :]
+                    if not value:
+                        i += 1
+                        value = value_after(i)
+                    if f"-{ch}" in file_opts:
+                        out.append(value)
+                    break
         i += 1
-    return out
+    if cmd in PATTERN_FIRST and not pattern_given:
+        positional = positional[1:]  # the pattern / script / filter itself
+    return out + [p for p in positional if p and p != "-"]
 
 
 def _expansion_unsafe(tok: str) -> bool:
@@ -437,8 +464,10 @@ def _vet_operand(tok: str, cwd: Path, path_ok: Callable[[str], bool] | None) -> 
             home = expand_user(tok)
             expanded = str(home) if home is not None else tok
         try:
-            pattern = expanded if os.path.isabs(expanded) else str(cwd / expanded)
-            matches = globlib.glob(pattern, include_hidden=True)
+            if os.path.isabs(expanded):
+                matches = globlib.glob(expanded, include_hidden=True)
+            else:  # relative to cwd without making cwd's own path part of the pattern
+                matches = [str(cwd / m) for m in globlib.glob(expanded, root_dir=cwd, include_hidden=True)]
         except (OSError, ValueError, re.error):
             return False
         if len(matches) > _MAX_GLOB_MATCHES:

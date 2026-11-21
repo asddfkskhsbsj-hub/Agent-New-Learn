@@ -186,6 +186,11 @@ def test_h1_decode_helpers() -> None:
         "less +!id README.md",
         "cat .ENV",
         "sort --files0-from=/etc/hostname",
+        "grep -eroot /etc/passwd",  # pattern attached to -e: /etc/passwd is still a file
+        "grep -ie root /etc/passwd",
+        "grep -f /etc/passwd README.md",
+        "jq -R . -e /etc/passwd",  # jq's -e takes no value
+        "sed -n -e p /etc/passwd",
     ],
 )
 @POSIX
@@ -221,6 +226,14 @@ def test_h2_ordinary_reads_still_run_without_asking(tmp_path: Path, command: str
     (tmp_path / "package.json").write_text('{"name": "x"}\n')
     check = Bash().permission(BashInput(command=command), _ctx(tmp_path))
     assert check.decision is Decision.ALLOW, command
+
+
+@POSIX
+def test_h2_globs_are_expanded_relative_to_cwd_even_with_metacharacters_in_its_path(tmp_path: Path) -> None:
+    root = tmp_path / "proj[1]"
+    root.mkdir()
+    (root / ".env").write_text("SECRET=1\n")
+    assert Bash().permission(BashInput(command="cat .e*"), _ctx(root)).decision is Decision.ASK
 
 
 def test_m12_unresolvable_tildes_are_unknown_not_errors(tmp_path: Path) -> None:
