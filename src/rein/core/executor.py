@@ -143,7 +143,9 @@ class ToolExecutor:
             feedback = "\n".join(f"<hook-feedback>{x}</hook-feedback>" for x in extra)
             if extra and isinstance(res.content, str):
                 res.content += "\n\n" + feedback
-            elif extra and not any(isinstance(b, dict) and b.get("type") == "search_result" for b in res.content):
+            elif extra and not any(
+                isinstance(b, dict) and b.get("type") == "search_result" for b in res.content
+            ):
                 res.content = [*res.content, {"type": "text", "text": feedback}]  # search results stay pure
         return self._finish(call_id, name, res, emit, elapsed)
 

@@ -19,7 +19,7 @@ from typing import Any
 def group_kwargs() -> dict[str, Any]:
     """Keyword arguments for ``asyncio.create_subprocess_*`` that make the child killable as a tree."""
     if os.name == "nt":  # pragma: no cover - exercised on Windows only
-        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)}
     return {"start_new_session": True}
 
 

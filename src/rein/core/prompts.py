@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from rein import textio
 from rein.core.messages import Block
 from rein.paths import rein_home
 
@@ -171,11 +172,11 @@ def load_instructions(root: Path) -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     user_file = rein_home() / "AGENTS.md"
     if user_file.is_file():
-        found.append(("~/.rein/AGENTS.md", user_file.read_text(errors="replace")))
+        found.append(("~/.rein/AGENTS.md", _read(user_file)))
     for name in INSTRUCTION_FILES:
         f = root / name
         if f.is_file():
-            found.append((name, f.read_text(errors="replace")))
+            found.append((name, _read(f)))
     out, budget = [], _MAX_INSTRUCTIONS_CHARS
     for src, text in found:
         text = text.strip()
@@ -188,15 +189,33 @@ def load_instructions(root: Path) -> list[tuple[str, str]]:
     return out
 
 
+def _read(path: Path) -> str:
+    """Instruction files in their own encoding (UTF-8, or e.g. cp932 on Japanese Windows)."""
+    try:
+        return textio.printable(textio.read_text(path, limit=4 * _MAX_INSTRUCTIONS_CHARS).text)
+    except OSError:
+        return ""
+
+
 def _git_summary(root: Path) -> str:
     if not (root / ".git").exists():
         return "no"
     try:
         branch = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=root, capture_output=True, text=True, timeout=3
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=root,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3,
         ).stdout.strip()
         dirty = subprocess.run(
-            ["git", "status", "--porcelain"], cwd=root, capture_output=True, text=True, timeout=3
+            ["git", "status", "--porcelain"],
+            cwd=root,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3,
         ).stdout.count("\n")
         return f"yes (branch {branch or '?'}, {dirty} uncommitted change{'s' if dirty != 1 else ''} at session start)"
     except (OSError, subprocess.SubprocessError):

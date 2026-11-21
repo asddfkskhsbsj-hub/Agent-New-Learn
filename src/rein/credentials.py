@@ -223,7 +223,7 @@ def git_ignores(root: Path, rel: str) -> bool | None:
     for f in (root / ".gitignore", root / ".git" / "info" / "exclude"):
         try:
             if f.is_file():
-                lines += f.read_text(errors="replace").splitlines()
+                lines += f.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             continue
     return pathspec.GitIgnoreSpec.from_lines(lines).match_file(rel)

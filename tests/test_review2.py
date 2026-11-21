@@ -1,0 +1,667 @@
+"""Regression tests for the second external review (REVIEW-2.md).
+
+Each test reproduces a failure scenario from the review; the IDs (H1, M3, ...) refer to its tables.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import logging
+import os
+import sqlite3
+import threading
+from pathlib import Path
+from typing import Any
+
+import httpx2
+import pytest
+from pydantic import BaseModel
+
+from rein import textio
+from rein.config import Settings, load_settings
+from rein.core import events as E
+from rein.core.messages import validate_history
+from rein.core.permissions import Decision, PermissionEngine, _path_matches
+from rein.core.prompts import load_instructions
+from rein.core.session import Session, SessionStore
+from rein.llm.base import ContextOverflowError, ModelRequest
+from rein.llm.fake import FakeProvider, FakeTurn, text, tool
+from rein.paths import expand_user
+from rein.tools.base import FileTracker, Services, Tool, ToolContext, ToolRegistry, ToolResult
+from rein.tools.fs import (
+    EditFile,
+    EditFileInput,
+    Glob,
+    GlobInput,
+    Grep,
+    GrepInput,
+    ReadFile,
+    ReadFileInput,
+    WriteFile,
+    WriteFileInput,
+)
+from rein.tools.shell import Bash, BashInput, find_bash, wrap_command
+
+from .conftest import Approvals, collect, write_config
+
+POSIX = pytest.mark.skipif(os.name == "nt", reason="POSIX shell semantics")
+
+
+def _ctx(root: Path, settings: Settings | None = None, mode: str = "default") -> ToolContext:
+    s = settings or Settings()
+    perms = PermissionEngine(s, root, persist=False)
+    perms.mode = mode  # type: ignore[assignment]
+    return ToolContext(
+        root=root,
+        settings=s,
+        session=Session("s", str(root), "m", 0.0),
+        files=FileTracker(),
+        services=Services(),
+        permissions=perms,
+        tool_use_id="toolu_review2",
+    )
+
+
+@pytest.fixture
+def cp932_locale(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Simulate Japanese Windows, whose preferred (locale) encoding is cp932."""
+    monkeypatch.setattr(textio, "legacy_encodings", lambda: ["cp932"])
+
+
+# ----------------------------------------------------------------------------- H1 encodings
+
+
+async def test_h1_edit_keeps_a_cp932_file_intact(tmp_path: Path, cp932_locale: None) -> None:
+    f = tmp_path / "legacy.txt"
+    original = "名前 = 'テスト'\nvalue = 1\n".encode("cp932")
+    f.write_bytes(original)
+    ctx = _ctx(tmp_path)
+    read = await ReadFile().run(ReadFileInput(path="legacy.txt"), ctx)
+    assert "名前" in read.content and "cp932" in read.content  # decoded, and the encoding is named
+    r = await EditFile().run(
+        EditFileInput(path="legacy.txt", old_string="value = 1", new_string="value = 2"), ctx
+    )
+    assert not r.is_error, r.content
+    assert f.read_bytes() == original.replace(b"value = 1", b"value = 2")
+    r = await EditFile().run(EditFileInput(path="legacy.txt", old_string="テスト", new_string="本番"), ctx)
+    assert not r.is_error, r.content
+    assert f.read_bytes().decode("cp932") == "名前 = '本番'\nvalue = 2\n"  # still cp932
+
+
+async def test_h1_unknown_encoding_allows_only_lossless_ascii_edits(tmp_path: Path) -> None:
+    f = tmp_path / "blob.txt"
+    original = b"caf\xe9 \xff\xfe marker\nkeep = 1\n"  # not UTF-8, and no legacy codec configured
+    f.write_bytes(original)
+    ctx = _ctx(tmp_path)
+    shown = await ReadFile().run(ReadFileInput(path="blob.txt"), ctx)
+    assert "\ufffd" in shown.content and "unknown encoding" in shown.content
+    r = await EditFile().run(
+        EditFileInput(path="blob.txt", old_string="keep = 1", new_string="keep = 2"), ctx
+    )
+    assert not r.is_error, r.content
+    assert f.read_bytes() == original.replace(b"keep = 1", b"keep = 2")  # other bytes untouched
+    r = await EditFile().run(EditFileInput(path="blob.txt", old_string="keep = 2", new_string="clé = 2"), ctx)
+    assert r.is_error and "ASCII-only" in r.content
+    r = await WriteFile().run(WriteFileInput(path="blob.txt", content="caf\ufffd rewritten\n"), ctx)
+    assert r.is_error and "U+FFFD" in r.content
+    assert f.read_bytes() == original.replace(b"keep = 1", b"keep = 2")
+
+
+async def test_h1_bom_and_crlf_survive_an_edit(tmp_path: Path) -> None:
+    f = tmp_path / "bom.txt"
+    f.write_bytes(b"\xef\xbb\xbfline one\r\nline two\r\n")
+    ctx = _ctx(tmp_path)
+    await ReadFile().run(ReadFileInput(path="bom.txt"), ctx)
+    r = await EditFile().run(EditFileInput(path="bom.txt", old_string="line one", new_string="first"), ctx)
+    assert not r.is_error, r.content
+    assert f.read_bytes() == b"\xef\xbb\xbffirst\r\nline two\r\n"
+
+
+async def test_h1_write_keeps_the_legacy_encoding_or_refuses(tmp_path: Path, cp932_locale: None) -> None:
+    f = tmp_path / "jp.txt"
+    f.write_bytes("古い\n".encode("cp932"))
+    ctx = _ctx(tmp_path)
+    await ReadFile().run(ReadFileInput(path="jp.txt"), ctx)
+    r = await WriteFile().run(WriteFileInput(path="jp.txt", content="新しい\n"), ctx)
+    assert not r.is_error, r.content
+    assert f.read_bytes() == "新しい\n".encode("cp932")
+    r = await WriteFile().run(WriteFileInput(path="jp.txt", content="emoji 🙂\n"), ctx)
+    assert r.is_error and "cp932" in r.content
+    assert f.read_bytes() == "新しい\n".encode("cp932")
+
+
+async def test_h1_large_files_are_streamed_not_loaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rein.tools.fs as fs
+
+    monkeypatch.setattr(fs, "WHOLE_READ_BYTES", 1000)
+    f = tmp_path / "big.log"
+    f.write_text("".join(f"line {i}\n" for i in range(1, 5001)), encoding="utf-8")
+    r = await ReadFile().run(ReadFileInput(path="big.log", offset=10, limit=3), _ctx(tmp_path))
+    assert "line 10" in r.content and "line 12" in r.content and "line 13" not in r.content
+    assert "large file" in r.content
+    r = await ReadFile().run(ReadFileInput(path="big.log", offset=4999, limit=10), _ctx(tmp_path))
+    assert "line 5000" in r.content and "of 5000" in r.content
+
+
+def test_h1_decode_helpers() -> None:
+    assert textio.decode("ü".encode()).encoding == "utf-8"
+    assert textio.decode(b"\xff\xfeh\x00i\x00").text == "hi"
+    assert not textio.looks_binary(b"\xff\xfeh\x00i\x00") and textio.looks_binary(b"a\x00b")
+    d = textio.decode(b"\xff")
+    assert not d.exact and textio.encode(d.text, d) == b"\xff"
+    assert textio.printable(d.text) == "\ufffd"
+
+
+# ----------------------------------------------------------------------------- H2 shell classifier
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat $HOME/notes.txt",
+        "cat ${HOME}/notes.txt",
+        "cat $HISTFILE",
+        "cat .e*",
+        "cat .en?",
+        "head -n 5 .[e]nv",
+        "grep KEY .*",
+        "cat .{e,x}nv",
+        "cat ~-/notes.txt",
+        "cat ~+/notes.txt",
+        "cd $HOME && cat .bash_history",
+        "cd ~- && cat notes.txt",
+        "cd */ && cat x",
+        "jq -n env",
+        "jq -n '$ENV'",
+        "jq -n 'import \"x\" as $x; $x'",
+        "date -f /etc/hostname",
+        "grep -d recurse KEY .",
+        "grep --directories=recurse KEY .",
+        "tree --fromfile notes.txt",
+        "du --files0-from=notes.txt",
+        "less +!id README.md",
+        "cat .ENV",
+        "sort --files0-from=/etc/hostname",
+    ],
+)
+@POSIX
+def test_h2_expansions_and_aliases_of_secret_reads_need_approval(tmp_path: Path, command: str) -> None:
+    (tmp_path / ".env").write_text("SECRET=1\n")
+    (tmp_path / "README.md").write_text("hi\n")
+    check = Bash().permission(BashInput(command=command), _ctx(tmp_path))
+    assert check.decision is Decision.ASK, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat README.md",
+        "cat src/*.py",
+        "grep -n 'a.*b' README.md",
+        "grep -e TODO README.md",
+        "rg -g '*.py' TODO",
+        "sed -n 1,5p README.md",
+        "jq .name package.json",
+        "jq --arg x '$v' .name package.json",
+        "head -n 3 README.md",
+        "cut -d , -f 1 README.md",
+        "echo $HOME",
+        "cd src && cat a.py",
+    ],
+)
+@POSIX
+def test_h2_ordinary_reads_still_run_without_asking(tmp_path: Path, command: str) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("x = 1\n")
+    (tmp_path / "README.md").write_text("hi\n")
+    (tmp_path / "package.json").write_text('{"name": "x"}\n')
+    check = Bash().permission(BashInput(command=command), _ctx(tmp_path))
+    assert check.decision is Decision.ALLOW, command
+
+
+def test_m12_unresolvable_tildes_are_unknown_not_errors(tmp_path: Path) -> None:
+    assert expand_user("~-/x") is None and expand_user("~+") is None
+    assert expand_user("~/x") == Path.home() / "x"
+    with pytest.raises(ValueError, match="cannot resolve"):
+        _ctx(tmp_path).resolve("~-/x")
+
+
+# ----------------------------------------------------------------------------- H3 shell execution
+
+
+@POSIX
+async def test_h3_cwd_survives_explicit_exit_and_keeps_the_status(tmp_path: Path) -> None:
+    (tmp_path / "sub").mkdir()
+    ctx = _ctx(tmp_path)
+    r = await Bash().run(BashInput(command="cd sub && exit 3"), ctx)
+    assert "Exit code: 3" in r.content
+    assert ctx.cwd == (tmp_path / "sub").resolve()
+    r = await Bash().run(BashInput(command="cd .. && echo done \\"), ctx)  # trailing backslash
+    assert "done" in r.content and ctx.cwd == tmp_path.resolve()
+
+
+def test_h3_wrap_command_records_cwd_in_a_trap() -> None:
+    script = wrap_command("echo hi", r"C:\Temp\rein-cwd-1")
+    assert "trap __rein_exit EXIT" in script and "C:/Temp/rein-cwd-1" in script
+    assert script.rstrip().endswith("echo hi")
+
+
+def test_h3_git_bash_is_found_and_wsl_launcher_is_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rein.tools.shell as shell
+
+    bash = tmp_path / "Git" / "bin" / "bash.exe"
+    bash.parent.mkdir(parents=True)
+    bash.write_text("")
+    for var in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(
+        shell.shutil, "which", lambda name: r"C:\Windows\System32\bash.exe" if name == "bash" else None
+    )
+    assert shell._git_bash() is None  # the WSL launcher runs another system: never used
+    monkeypatch.setenv("ProgramFiles", str(tmp_path))
+    assert shell._git_bash() == str(bash)
+    assert find_bash(str(bash)) == str(bash)  # shell.shell wins
+
+
+async def test_h3_missing_bash_is_a_clear_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import rein.tools.shell as shell
+
+    monkeypatch.setattr(shell, "find_bash", lambda configured=None: None)
+    r = await Bash().run(BashInput(command="ls"), _ctx(tmp_path))
+    assert r.is_error and "Git for Windows" in r.content
+
+
+def test_h3_console_output_in_the_locale_code_page_is_readable(cp932_locale: None) -> None:
+    assert textio.decode_output("エラー".encode("cp932")) == "エラー"
+    assert textio.decode_output("ok ✓".encode()) == "ok ✓"
+
+
+# ----------------------------------------------------------------------------- M1 protected paths
+
+
+@pytest.mark.parametrize(
+    "path", [".git/config", ".rein/config.toml", ".rein/permissions.local.json", ".mcp.json"]
+)
+async def test_m1_accept_edits_still_asks_for_config_that_can_run_code(tmp_path: Path, path: str) -> None:
+    ctx = _ctx(tmp_path, mode="accept-edits")
+    check = ctx.permissions.evaluate(WriteFile(), WriteFileInput(path=path, content="x"), ctx)
+    assert check.decision is Decision.ASK and check.warning, path
+    ok = ctx.permissions.evaluate(WriteFile(), WriteFileInput(path="src/app.py", content="x"), ctx)
+    assert ok.decision is Decision.ALLOW
+
+
+# ----------------------------------------------------------------------------- M2 listener leak
+
+
+async def test_m2_a_replaced_agent_no_longer_saves_mode_changes(make_runtime: Any) -> None:
+    rt = await make_runtime([])
+    a = rt.agent_for(rt.new_session())
+    b_session = rt.new_session()
+    a.detach()
+    b = rt.agent_for(b_session)
+    b.set_mode("bypass")
+    assert a.session.state.get("permission_mode") == "default"
+    assert b.session.state["permission_mode"] == "bypass"
+    assert rt.store.load(a.session.id).state.get("permission_mode") != "bypass"
+
+
+# ----------------------------------------------------------------------------- M3 / M4 runtime
+
+
+async def test_m3_subagents_run_the_users_tool_policy_hooks(make_runtime: Any, project: Path) -> None:
+    write_config(
+        project,
+        '[[hooks]]\nevent = "PreToolUse"\ncommand = "true"\n\n[[hooks]]\nevent = "UserPromptSubmit"\ncommand = "true"\n',
+    )
+    rt = await make_runtime([])
+    child = rt._build_subagent(rt.new_session())
+    assert child.hooks.has("PreToolUse") and not child.hooks.has("UserPromptSubmit")
+
+
+async def test_m4_colliding_mcp_tool_names_are_skipped_not_fatal(make_runtime: Any) -> None:
+    from rein.config import McpConfig
+    from rein.tools.mcp import McpManager, McpServerSpec, McpTool
+
+    class FakeTool:
+        def __init__(self, name: str) -> None:
+            self.name, self.description, self.input_schema, self.annotations = name, "d", {}, None
+
+    rt = await make_runtime([])
+    spec = McpServerSpec("srv", command="x")
+    mgr = McpManager({"srv": spec}, McpConfig(), rt.root)
+    mgr.tools = lambda: [McpTool(mgr, spec, FakeTool("a.b")), McpTool(mgr, spec, FakeTool("a_b"))]  # type: ignore[method-assign]
+    rt.services.mcp = mgr
+    reg = rt._build_registry()
+    assert [n for n in reg.names() if n.startswith("mcp__")] == ["mcp__srv__a_b"]
+
+
+# ----------------------------------------------------------------------------- M5 session ids
+
+
+def test_m5_colliding_session_ids_are_redrawn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import rein.core.session as session_mod
+    from rein.storage.db import Database
+
+    store = SessionStore(Database(tmp_path / "s.db"))
+    ids = iter(["20261121-000000-abcd", "20261121-000000-abcd", "20261121-000000-ef01"])
+    monkeypatch.setattr(session_mod, "new_session_id", lambda: next(ids))
+    assert store.create("p", "m").id == "20261121-000000-abcd"
+    assert store.create("p", "m").id == "20261121-000000-ef01"
+
+
+# ----------------------------------------------------------------------------- M6 effort
+
+
+async def test_m6_effort_follows_a_switch_to_another_provider(make_runtime: Any) -> None:
+    rt = await make_runtime([], overrides={"model": {"name": "claude-opus-5-5", "effort": "medium"}})
+    agent = rt.agent_for(rt.new_session())
+    agent.provider.features = type("F", (), {"message_effort": True, "compaction": False})()  # type: ignore[attr-defined]
+    agent.set_effort("high")
+    assert agent.request().effort == "medium"  # Claude: the per-message marker carries "high"
+    agent.set_model("deepseek-flash")
+    assert agent.request().effort == "high"  # no marker support: top-level effort follows the change
+
+
+# ----------------------------------------------------------------------------- M7 compaction
+
+
+class _FailingCompaction(FakeProvider):
+    def __init__(self, script: list[Any]) -> None:
+        super().__init__(script)
+        self.compactions = 0
+
+    async def stream(self, request: ModelRequest):  # type: ignore[override]
+        if request.purpose == "compaction":
+            self.compactions += 1
+            raise ContextOverflowError("prompt is too long")
+        async for ev in super().stream(request):
+            yield ev
+
+
+async def test_m7_failed_auto_compaction_is_not_retried_every_round(make_runtime: Any) -> None:
+    provider = _FailingCompaction([[tool("todo_write", todos=[])] for _ in range(4)] + [[text("done")]])
+    rt = await make_runtime(provider=provider, overrides={"context": {"compaction": "client"}})
+    agent = rt.agent_for(rt.new_session(), approver=Approvals())
+    agent.context.should_compact = lambda: True  # type: ignore[method-assign]
+    evs = await collect(agent.run("go"))
+    assert sum(isinstance(e, E.CompactionStarted) for e in evs) == 1
+    # Turn start: 2 attempts (full window, then clipped); no more for the rest of the turn.
+    assert provider.compactions == 2
+    assert validate_history(agent.session.window()) == []
+
+
+async def test_m7_overflowing_window_is_summarized_from_a_clipped_copy(make_runtime: Any) -> None:
+    class Picky(FakeProvider):
+        async def stream(self, request: ModelRequest):  # type: ignore[override]
+            if request.purpose == "compaction" and "x" * 10_000 in json.dumps(request.messages):
+                raise ContextOverflowError("prompt is too long")
+            async for ev in super().stream(request):
+                yield ev
+
+    big = "x" * 50_000
+    provider = Picky(
+        [[tool("echo_big")], [text("first answer")], [text("Summary: big output seen.")], [text("ok")]]
+    )
+
+    class NoInput(BaseModel):
+        pass
+
+    class EchoBig(Tool):
+        name, description, read_only = "echo_big", "test", True
+        Input = NoInput
+
+        async def run(self, args: Any, ctx: Any) -> ToolResult:
+            return ToolResult(big)
+
+    rt = await make_runtime(
+        provider=provider,
+        overrides={"context": {"compaction": "client", "tool_result_max_chars": 1_000_000}},
+    )
+    rt.registry.add(EchoBig())
+    agent = rt.agent_for(rt.new_session())
+    await collect(agent.run("first"))
+    res = await agent.context.compact(agent.request())
+    assert res.ok, res.error
+    assert "big output" in res.summary
+
+
+async def test_m7_mode_note_after_mid_turn_compaction_is_sent_in_the_same_turn(make_runtime: Any) -> None:
+    rt = await make_runtime(
+        [[tool("todo_write", todos=[])], [text("Summary.")], [text("done")]],
+        overrides={"context": {"compaction": "client"}},
+    )
+    agent = rt.agent_for(rt.new_session(), approver=Approvals())
+    agent.set_mode("plan")
+    agent.context.should_compact = lambda: len(agent.session.messages) > 3  # type: ignore[method-assign]
+    await collect(agent.run("go"))
+    window = agent.session.window()
+    assert any(m.get("role") == "system" and "Plan mode" in str(m.get("content")) for m in window)
+    assert validate_history(window) == []
+
+
+# ----------------------------------------------------------------------------- M8 CLI on Windows
+
+
+def test_m8_piped_stdin_is_read_without_select() -> None:
+    from rein.cli import _read_pipe_windows
+
+    assert (
+        _read_pipe_windows(io.BufferedReader(io.BytesIO("diff --git ✓\n".encode())), 1.0) == "diff --git ✓\n"
+    )
+    r, w = os.pipe()
+    try:  # a pipe nobody writes to: give up after the grace period instead of blocking forever
+        with os.fdopen(r, "rb", buffering=0) as idle:
+            assert _read_pipe_windows(idle, 0.1) == ""
+    finally:
+        os.close(w)
+
+
+def test_m8_redirected_output_never_raises_on_unencodable_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    from rein.cli import _configure_stdio
+
+    buf = io.BytesIO()
+    stream = io.TextIOWrapper(buf, encoding="cp932")
+    monkeypatch.setattr("sys.stdout", stream)
+    _configure_stdio()
+    print("ok ✔ 🙂")
+    stream.flush()
+    assert buf.getvalue()
+
+
+# ----------------------------------------------------------------------------- M9 encodings of config files
+
+
+def test_m9_instructions_in_the_locale_encoding_are_read(tmp_path: Path, cp932_locale: None) -> None:
+    (tmp_path / "AGENTS.md").write_bytes("# 規約\nテストを書く\n".encode("cp932"))
+    assert "テストを書く" in dict(load_instructions(tmp_path))["AGENTS.md"]
+
+
+def test_m9_config_with_a_byte_order_mark_loads(project: Path) -> None:
+    (project / ".rein").mkdir()
+    (project / ".rein" / "config.toml").write_bytes(b'\xef\xbb\xbf[model]\nname = "deepseek-flash"\n')
+    assert load_settings(project).model.name == "deepseek-flash"
+
+
+# ----------------------------------------------------------------------------- M10 rules
+
+
+def test_m10_absolute_rules_cover_the_directory_itself(tmp_path: Path) -> None:
+    outside = tmp_path / "data"
+    assert _path_matches(f"{outside.as_posix()}/**", outside, tmp_path / "proj")
+    assert _path_matches(f"{outside.as_posix()}/**", outside / "a" / "b.txt", tmp_path / "proj")
+    assert not _path_matches(f"{outside.as_posix()}/**", tmp_path / "database", tmp_path / "proj")
+
+
+def test_m10_glob_suggests_a_glob_rule(tmp_path: Path) -> None:
+    root, other = tmp_path / "proj", tmp_path / "other"
+    root.mkdir()
+    other.mkdir()
+    check = Glob().permission(GlobInput(pattern="*", path=str(other)), _ctx(root))
+    assert check.suggest == f"glob({other.as_posix()}/**)"
+    engine = PermissionEngine(Settings(permissions={"allow": [check.suggest]}), root, persist=False)
+    assert (
+        engine.evaluate(Glob(), GlobInput(pattern="*", path=str(other)), _ctx(root)).decision
+        is Decision.ALLOW
+    )
+
+
+# ----------------------------------------------------------------------------- M11 bounded grep
+
+
+def test_m11_python_grep_stops_when_told(tmp_path: Path) -> None:
+    for i in range(5):
+        (tmp_path / f"f{i}.txt").write_text("needle\n")
+    stop = threading.Event()
+    stop.set()
+    lines, stopped = Grep()._py(GrepInput(pattern="needle"), tmp_path, _ctx(tmp_path), stop)  # type: ignore[misc]
+    assert stopped and lines == []
+    lines, stopped = Grep()._py(GrepInput(pattern="needle"), tmp_path, _ctx(tmp_path), None)  # type: ignore[misc]
+    assert not stopped and len(lines) == 5
+
+
+# ----------------------------------------------------------------------------- M13 negotiation
+
+
+def test_m13_rejected_schema_does_not_disable_effort() -> None:
+    from rein.llm.anthropic_provider import AnthropicProvider
+
+    p = AnthropicProvider(Settings())
+    params = {"output_config": {"effort": "low", "format": {"type": "json_schema", "schema": {}}}}
+    msg = "output_config.format.schema: unsupported keyword 'patternProperties'"
+    assert p._feature_from_error(msg, {"effort"}, params) is None
+    assert p._feature_from_error("output_config: effort is not supported", {"effort"}, params) == "effort"
+
+
+# ----------------------------------------------------------------------------- low
+
+
+def test_low_readonly_sqlite_path_with_special_characters(tmp_path: Path) -> None:
+    from rein.config import SqlConnection
+    from rein.tools.sql import SqlManager
+
+    db = tmp_path / "data #1 100%.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE t (x INTEGER)")
+    con.execute("INSERT INTO t VALUES (7)")
+    con.commit()
+    con.close()
+    mgr = SqlManager({"d": SqlConnection(url=f"sqlite:///{db}")}, tmp_path)
+    assert mgr.run_sync("d", "SELECT x FROM t", max_rows=5, allow_write=False, timeout_s=5).rows == [(7,)]
+    with pytest.raises(Exception, match=r"readonly|read-only|query_only"):
+        mgr.run_sync("d", "INSERT INTO t VALUES (8)", max_rows=5, allow_write=True, timeout_s=5)
+    mgr.close()
+
+
+async def test_low_openai_compatible_server_answering_without_streaming() -> None:
+    from rein.llm.openai_compat import OpenAICompatProvider
+    from rein.providers import profiles
+
+    def api(request: httpx2.Request) -> httpx2.Response:
+        body = {"choices": [{"message": {"content": "plain"}, "finish_reason": "stop"}], "model": "m"}
+        return httpx2.Response(200, json=body)
+
+    s = Settings()
+    p = OpenAICompatProvider(profiles(s)["ollama"], s, api_key=None, transport=httpx2.MockTransport(api))
+    req = ModelRequest(model="ollama/llama3", system=[], messages=[{"role": "user", "content": "hi"}])
+    events = [ev async for ev in p.stream(req)]
+    assert events[-1].response is not None and events[-1].response.content == [
+        {"type": "text", "text": "plain"}
+    ]
+    await p.close()
+
+
+async def test_low_router_closes_every_backend() -> None:
+    from rein.llm.router import ProviderRouter
+
+    closed: list[str] = []
+
+    class B:
+        def __init__(self, name: str, fail: bool) -> None:
+            self.name, self.fail = name, fail
+
+        async def close(self) -> None:
+            closed.append(self.name)
+            if self.fail:
+                raise RuntimeError("boom")
+
+    r = ProviderRouter(Settings())
+    r._backends = {"a": B("a", True), "b": B("b", False)}
+    await r.close()
+    assert closed == ["a", "b"]
+
+
+def test_low_memory_operations_tolerate_code_fences() -> None:
+    from rein.memory.store import _operations
+
+    assert _operations('```json\n{"operations": [{"op": "add"}]}\n```') == [{"op": "add"}]
+    assert _operations("[1, 2]") is None and _operations("nope") is None
+
+
+def test_low_log_handler_never_prints_tracebacks(capsys: pytest.CaptureFixture[str]) -> None:
+    from rein.logging_setup import _QuietRotatingFileHandler
+
+    h = _QuietRotatingFileHandler(os.devnull)
+    h.handleError(logging.makeLogRecord({"msg": "x"}))
+    assert capsys.readouterr().err == ""
+    h.close()
+
+
+def test_low_hook_payload_is_ascii(tmp_path: Path) -> None:
+    from rein.config import HookConfig
+    from rein.core.hooks import HookManager
+
+    script = tmp_path / "hook.py"
+    script.write_text(
+        "import sys\nraw = sys.stdin.buffer.read()\nraw.decode('ascii')\nprint('ok' if b'\\\\u' in raw else 'no')\n"
+    )
+    import sys
+
+    mgr = HookManager(
+        [HookConfig(event="UserPromptSubmit", command=f'"{sys.executable}" "{script}"')], tmp_path
+    )
+    res = asyncio.run(mgr.run("UserPromptSubmit", {"prompt": "日本語"}))
+    assert res.context == ["ok"], res.warnings
+
+
+async def test_low_post_tool_use_feedback_reaches_multi_block_results(make_runtime: Any) -> None:
+    from rein.core.hooks import HookResult
+
+    class Blocks(Tool):
+        name, description, read_only = "blocks", "test", True
+        Input = GlobInput
+
+        async def run(self, args: Any, ctx: Any) -> ToolResult:
+            return ToolResult([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}])
+
+    rt = await make_runtime([[tool("blocks", pattern="*")], [text("ok")]])
+    rt.registry.add(Blocks())
+    agent = rt.agent_for(rt.new_session())
+    agent.hooks.register("PostToolUse", lambda ev, body: HookResult(context=["checked"]))
+    await collect(agent.run("go"))
+    result = next(m for m in agent.session.messages if m["role"] == "user" and "tool_result" in str(m))
+    assert "checked" in json.dumps(result)
+
+
+async def test_low_model_switch_updates_server_tools(make_runtime: Any) -> None:
+    from rein.llm.anthropic_provider import server_tool_definitions
+    from rein.models import get_model
+
+    rt = await make_runtime([], overrides={"model": {"name": "deepseek-flash"}})
+    agent = rt.agent_for(rt.new_session())
+    assert agent.server_tools == []
+    agent.set_model(
+        "claude-opus-5-5", server_tools=server_tool_definitions(rt.settings, get_model("claude-opus-5-5"))
+    )
+    assert {t["name"] for t in agent.server_tools} == {"web_search", "web_fetch"}
+
+
+def test_low_registry_and_events_unaffected() -> None:
+    # Sanity: helpers used above keep their public shapes.
+    assert ToolRegistry().names() == [] and E.Notice("info", "x").text == "x"
+    assert isinstance(FakeTurn([]), FakeTurn)

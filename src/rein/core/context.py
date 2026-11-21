@@ -62,7 +62,10 @@ def _shrink_block(b: Block, limit: int) -> Block:
         c = b.get("content")
         if isinstance(c, str):
             return {**b, "content": _clip(c, limit)}
-        return {**b, "content": [_shrink_block(x, limit) for x in c or [] if isinstance(x, dict)] or "(omitted)"}
+        return {
+            **b,
+            "content": [_shrink_block(x, limit) for x in c or [] if isinstance(x, dict)] or "(omitted)",
+        }
     if t == "search_result":
         return {**b, "content": [_shrink_block(x, limit // 2) for x in b.get("content") or []]}
     return b

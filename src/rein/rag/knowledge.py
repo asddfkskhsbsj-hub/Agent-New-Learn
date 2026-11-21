@@ -24,6 +24,7 @@ from pathlib import Path
 
 import numpy as np
 
+from rein import textio
 from rein.config import RagConfig
 from rein.rag.chunking import TEXT_EXT, Chunk, chunk_document
 from rein.rag.embeddings import Embedder
@@ -409,6 +410,6 @@ def _read_text(f: Path) -> str | None:
         reader = PdfReader(str(f))
         return "\n\n".join((p.extract_text() or "") for p in reader.pages)
     with open(f, "rb") as fh:
-        if b"\x00" in fh.read(8192):
+        if textio.looks_binary(fh.read(8192)):
             return None
-    return f.read_text("utf-8", "replace")
+    return textio.printable(textio.read_text(f).text)  # its own encoding (UTF-8, cp932, ...)

@@ -18,6 +18,7 @@ import asyncio
 import datetime as dt
 import decimal
 import re
+import sqlite3
 import threading
 import time
 from dataclasses import dataclass
@@ -28,6 +29,7 @@ import sqlglot
 from pydantic import BaseModel, Field
 from sqlalchemy import create_engine, event, inspect
 from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.pool import QueuePool
 from sqlglot import exp
 
 from rein.config import Lookup, SqlConnection, expand_env
@@ -181,11 +183,23 @@ class SqlManager:
             u = make_url(url)
             kwargs: dict[str, Any] = {"pool_pre_ping": True}
             if u.get_backend_name() == "sqlite":
-                if conn.read_only and u.database and u.database != ":memory:":
-                    if not Path(u.database).exists():
-                        raise FileNotFoundError(f"SQLite database not found: {u.database}")
-                    url = f"sqlite:///file:{u.database}?mode=ro&uri=true"
                 kwargs["connect_args"] = {"check_same_thread": False}
+                if (
+                    conn.read_only
+                    and u.database
+                    and u.database != ":memory:"
+                    and not u.database.startswith("file:")
+                ):
+                    db = Path(u.database)
+                    if not db.exists():
+                        raise FileNotFoundError(f"SQLite database not found: {u.database}")
+                    # Path.as_uri() percent-encodes ? # % and spaces and handles drive letters,
+                    # which naive "file:{path}" concatenation gets wrong.
+                    uri = db.resolve().as_uri() + "?mode=ro"
+                    kwargs["creator"] = lambda: sqlite3.connect(uri, uri=True, check_same_thread=False)
+                    kwargs["poolclass"] = QueuePool
+                    kwargs.pop("connect_args")
+                    url = "sqlite://"
             eng = create_engine(url, **kwargs)
             if eng.dialect.name == "sqlite" and conn.read_only:
 

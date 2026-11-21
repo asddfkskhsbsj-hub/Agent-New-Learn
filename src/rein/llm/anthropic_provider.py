@@ -426,9 +426,16 @@ class AnthropicProvider:
 
     # ------------------------------------------------------------------ stream
 
-    def _feature_from_error(self, msg: str, used: set[str]) -> str | None:
+    def _feature_from_error(
+        self, msg: str, used: set[str], params: dict[str, Any] | None = None
+    ) -> str | None:
         low = msg.lower()
+        structured = bool(params and "format" in (params.get("output_config") or {}))
         for name, sigs in _FEATURE_SIGNATURES:
+            if name == "effort" and structured:
+                # A rejected output_config.format (a schema the API won't take) also says
+                # "output_config"; only a message naming effort itself disables effort.
+                sigs = ("effort",)
             if name in used and any(s in low for s in sigs):
                 return name
         return None
@@ -473,7 +480,7 @@ class AnthropicProvider:
                         yield StreamEvent("reset", text="conversation prefix changed")
                     yield StreamEvent("retry", text="conversation prefix changed; dropping stale thinking")
                     continue
-                name = self._feature_from_error(msg, used)
+                name = self._feature_from_error(msg, used, params)
                 if name and renegotiations < 8 and self.features.disable(name, msg[:300]):
                     renegotiations += 1
                     log.warning("API rejected feature %s; disabling for this session: %s", name, msg)

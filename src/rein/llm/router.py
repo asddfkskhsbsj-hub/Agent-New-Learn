@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
@@ -24,6 +25,8 @@ from rein.llm.anthropic_provider import AnthropicProvider
 from rein.llm.base import AuthError, ModelRequest, Provider, StreamEvent
 from rein.llm.openai_compat import OpenAICompatProvider
 from rein.providers import ProviderProfile, profiles, route
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,5 +147,8 @@ class ProviderRouter:
         return await info(api_model) if info is not None else None
 
     async def close(self) -> None:
-        for b in self._backends.values():
-            await b.close()
+        for name, b in self._backends.items():
+            try:
+                await b.close()
+            except Exception:  # close the others regardless
+                log.warning("closing the %s backend failed", name, exc_info=True)

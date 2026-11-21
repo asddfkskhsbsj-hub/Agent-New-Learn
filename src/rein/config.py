@@ -263,9 +263,12 @@ def _read_toml(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
-        return tomllib.loads(path.read_text(encoding="utf-8"))
+        # utf-8-sig: Windows editors may save a byte-order mark, which TOML parsers reject.
+        return tomllib.loads(path.read_text(encoding="utf-8-sig"))
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"{path}: {e}") from e
+    except UnicodeDecodeError as e:
+        raise ConfigError(f"{path}: not UTF-8 text ({e})") from e
 
 
 Lookup = Callable[[str], "str | None"]
@@ -328,9 +331,9 @@ def _granted_permissions(project_root: Path) -> dict[str, Any]:
     if not f.is_file():
         return {}
     try:
-        allow = json.loads(f.read_text()).get("allow", [])
+        allow = json.loads(f.read_text(encoding="utf-8-sig")).get("allow", [])
         return {"permissions": {"allow": [str(r) for r in allow]}}
-    except (OSError, ValueError):
+    except (OSError, ValueError, AttributeError):
         return {}
 
 
@@ -338,12 +341,13 @@ def persist_allow_rule(project_root: Path, rule: str) -> None:
     project_state_dir(project_root)
     f = _grants_file(project_root)
     try:
-        current = json.loads(f.read_text()) if f.is_file() else {}
-    except ValueError:
+        current = json.loads(f.read_text(encoding="utf-8-sig")) if f.is_file() else {}
+    except (OSError, ValueError):
         current = {}
-    allow = list(dict.fromkeys([*current.get("allow", []), rule]))
+    previous = current.get("allow", []) if isinstance(current, dict) else []
+    allow = list(dict.fromkeys([*(str(r) for r in previous), rule]))
     tmp = f.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"allow": allow}, indent=2) + "\n")
+    tmp.write_text(json.dumps({"allow": allow}, indent=2) + "\n", encoding="utf-8")
     tmp.replace(f)  # atomic on POSIX and Windows
 
 

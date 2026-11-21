@@ -347,9 +347,8 @@ class MemoryStore:
         )
         resp = await complete(provider, req)
         text = "".join(b.get("text", "") for b in resp.content if b.get("type") == "text")
-        try:
-            ops = json.loads(text).get("operations", [])
-        except ValueError:
+        ops = _operations(text)
+        if ops is None:
             log.warning("memory extraction returned invalid JSON")
             return []
         visible = {m.id for m, _ in related}
@@ -379,6 +378,22 @@ class MemoryStore:
             except (KeyError, ValueError, TypeError) as e:
                 log.info("skipping memory op %s: %s", op, e)
         return changes
+
+
+def _operations(text: str) -> list[Any] | None:
+    """The ``operations`` list from the extractor's answer, also when wrapped in a code fence
+    (common in JSON mode without a schema); None when there is no usable JSON object."""
+    candidates = [text.strip()]
+    if (m := re.search(r"\{.*\}", text, re.S)) is not None:
+        candidates.append(m.group(0))
+    for c in candidates:
+        try:
+            data = json.loads(c)
+        except ValueError:
+            continue
+        if isinstance(data, dict) and isinstance(data.get("operations", []), list):
+            return [op for op in data.get("operations", []) if isinstance(op, dict)]
+    return None
 
 
 def _jaccard(a: str, b: str) -> float:

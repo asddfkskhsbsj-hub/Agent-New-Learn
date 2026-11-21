@@ -763,9 +763,33 @@ class OpenAICompatProvider:
                         raw = await resp.aread()
                         raise _HTTPStatus(resp.status_code, _loads(raw), resp.headers)
                     asm.request_id = resp.headers.get("x-request-id") or resp.headers.get("request-id")
-                    async for ev in self._events(resp, asm):
-                        emitted = emitted or ev.kind in ("text", "thinking", "thinking_start", "tool_start")
-                        yield ev
+                    if "json" in resp.headers.get(
+                        "content-type", ""
+                    ) and "event-stream" not in resp.headers.get("content-type", ""):
+                        # A server that ignores "stream": true and answers with one JSON object.
+                        whole = _loads(await resp.aread())
+                        if isinstance(whole, dict) and whole.get("error"):
+                            raise _StreamError(whole)
+                        if not isinstance(whole, dict) or not whole.get("choices"):
+                            raise httpx2.RemoteProtocolError("unexpected non-streaming response")
+                        for ev in asm.feed(whole):
+                            emitted = emitted or ev.kind in (
+                                "text",
+                                "thinking",
+                                "thinking_start",
+                                "tool_start",
+                            )
+                            yield ev
+                        asm.saw_done = True
+                    else:
+                        async for ev in self._events(resp, asm):
+                            emitted = emitted or ev.kind in (
+                                "text",
+                                "thinking",
+                                "thinking_start",
+                                "tool_start",
+                            )
+                            yield ev
                 if not asm.complete:
                     # The connection ended without finish_reason or [DONE]: tool input may be cut
                     # off mid-JSON. Never hand that to the executor; retry like a dropped connection.
@@ -802,7 +826,7 @@ class OpenAICompatProvider:
                     ) from e
                 attempt += 1
                 delay, reason = backoff_delay(attempt, None), "stream error"
-            except httpx2.TransportError as e:  # connection reset, DNS, timeouts
+            except (httpx2.TransportError, httpx2.DecodingError) as e:  # reset, DNS, timeouts, bad gzip
                 if attempt >= max_retries:
                     raise ProviderError(
                         f"{self.profile.label}: connection error: {type(e).__name__}: {e}", retryable=True

@@ -65,7 +65,7 @@ class FakeProvider:
     def from_json(cls, path: str | Path, **kw: Any) -> FakeProvider:
         """``[{"text": "...", "thinking": "...", "tools": [{"name": n, "input": {...}}], "delay": 0.02}]``"""
         steps: list[Step] = []
-        for t in json.loads(Path(path).read_text()):
+        for t in json.loads(Path(path).read_text(encoding="utf-8")):
             bl: list[Block] = []
             if t.get("thinking"):
                 bl.append(thinking(t["thinking"]))

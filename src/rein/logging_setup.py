@@ -38,13 +38,24 @@ class _RedactingFormatter(logging.Formatter):
         return redact(super().format(record))
 
 
+class _QuietRotatingFileHandler(RotatingFileHandler):
+    """Drops a record it can't write instead of printing a traceback to stderr, which the TUI owns.
+
+    On Windows a rollover fails while another rein process has the log open."""
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        return None
+
+
 def setup_logging(debug: bool = False) -> None:
     level = logging.DEBUG if debug or os.environ.get("REIN_DEBUG") else logging.INFO
     log_dir = logs_dir()
-    handler = RotatingFileHandler(log_dir / "rein.log", maxBytes=5_000_000, backupCount=3, encoding="utf-8")
+    handler = _QuietRotatingFileHandler(
+        log_dir / "rein.log", maxBytes=5_000_000, backupCount=3, encoding="utf-8"
+    )
     handler.setFormatter(_RedactingFormatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     root = logging.getLogger()
     root.handlers[:] = [handler]
     root.setLevel(level)
-    for noisy in ("httpx2", "httpcore", "anthropic._base_client", "mcp", "asyncio"):
+    for noisy in ("httpx2", "httpcore", "httpcore2", "anthropic._base_client", "mcp", "asyncio"):
         logging.getLogger(noisy).setLevel(logging.WARNING)

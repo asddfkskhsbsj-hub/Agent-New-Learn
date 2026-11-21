@@ -107,8 +107,9 @@ class ReinApp:
     # ------------------------------------------------------------------ session
 
     def use_session(self, session: Session) -> None:
-        if getattr(self, "agent", None) is not None:
-            self.agent.detach()  # the old agent must not save later mode changes into its session
+        old = self.__dict__.get("agent")
+        if old is not None:
+            old.detach()  # the old agent must not save later mode changes into its session
         self.session = session
         self.agent = self.rt.agent_for(session, approver=self.approve)
         self.last_usage = None
@@ -215,7 +216,9 @@ class ReinApp:
             else:
                 with open(p, "rb") as f:
                     if textio.looks_binary(f.read(8192)):
-                        self.console.print(Text(f"  {ELBOW}  not attached: {rel} is a binary file", style="warn"))
+                        self.console.print(
+                            Text(f"  {ELBOW}  not attached: {rel} is a binary file", style="warn")
+                        )
                         continue
                 # Bounded read: a multi-gigabyte log must not be loaded to show 100,000 characters.
                 content = textio.printable(textio.read_text(p, limit=_MENTION_MAX_BYTES).text)

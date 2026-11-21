@@ -111,23 +111,78 @@ def _read_piped_stdin(grace_s: float = 0.3) -> str:
 
     A non-TTY stdin that nobody writes to (CI runners, IDE tasks, agent sandboxes)
     would block ``read()`` forever, so wait briefly for data before committing.
+    Bytes are decoded as UTF-8 (``git diff`` output), else in the system's encoding.
     """
     try:
         if sys.stdin is None or sys.stdin.isatty():
             return ""
         import stat
 
+        from rein import textio
+
+        stream = getattr(sys.stdin, "buffer", None)
+        if stream is None:
+            return ""
         mode = os.fstat(sys.stdin.fileno()).st_mode
         if stat.S_ISREG(mode):
-            return sys.stdin.read()
-        if os.name != "nt" and stat.S_ISFIFO(mode):
+            return textio.printable(textio.decode(stream.read()).text)
+        if not stat.S_ISFIFO(mode):
+            return ""
+        if os.name != "nt":
             import select
 
             ready, _, _ = select.select([sys.stdin], [], [], grace_s)
-            return sys.stdin.read() if ready else ""
+            return textio.printable(textio.decode(stream.read()).text) if ready else ""
+        return _read_pipe_windows(stream, grace_s)
     except (OSError, ValueError):
         return ""
-    return ""
+
+
+def _read_pipe_windows(stream: Any, grace_s: float) -> str:
+    """Windows can't select() on a pipe: read in a thread, give up if nothing arrives in time."""
+    import threading
+
+    from rein import textio
+
+    chunks: list[bytes] = []
+    first = threading.Event()
+    done = threading.Event()
+
+    def reader() -> None:
+        try:
+            while chunk := stream.read1(65536) if hasattr(stream, "read1") else stream.read(65536):
+                chunks.append(chunk)
+                first.set()
+        except (OSError, ValueError):
+            pass
+        finally:
+            first.set()
+            done.set()
+
+    threading.Thread(target=reader, daemon=True, name="rein-stdin").start()
+    if not first.wait(grace_s) or not chunks:
+        return ""  # nobody is writing; the daemon thread is abandoned at exit
+    done.wait()
+    return textio.printable(textio.decode(b"".join(chunks)).text)
+
+
+def _configure_stdio() -> None:
+    """Never crash on output a console code page can't encode (cp932, cp1252, or LANG=C).
+
+    Redirected output on Windows is written as UTF-8 (JSON output and the model's text are
+    Unicode); a console keeps its own encoding, with unencodable characters replaced.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            if os.name == "nt" and not stream.isatty():
+                reconfigure(encoding="utf-8", errors="replace")
+            else:
+                reconfigure(errors="replace")
+        except (ValueError, OSError):
+            pass
 
 
 async def _headless(a: argparse.Namespace) -> int:
@@ -223,10 +278,13 @@ async def _subcommand(argv: list[str]) -> int:
                         "No [rag] paths configured. Pass paths (rein index docs/) or set rag.paths in .rein/config.toml."
                     )
                     return 2
-                kb = KnowledgeBase(
+                from rein.paths import project_state_dir
+
+                project_state_dir(rt.root)  # .rein/.gitignore keeps knowledge.db out of git
+                kb = rt.services.knowledge = KnowledgeBase(  # owned by rt from here: closed by aclose()
                     rt.root,
                     RagConfig(**{**rt.settings.rag.model_dump(), "paths": paths}),
-                    make_embedder(rt.settings.rag),
+                    rt.embedder or make_embedder(rt.settings.rag, rt.credentials.get),
                 )
             rep = await kb.index(
                 paths, force=force, progress=lambda p, i, n: print(f"\r[{i}/{n}] {p[:70]:<70}", end="")
@@ -265,7 +323,7 @@ async def _subcommand(argv: list[str]) -> int:
                     print(f"{s:.2f}  {m.render()}")
             elif sub == "add" and len(rest) > 1:
                 print(await mem.add(" ".join(rest[1:])))
-            elif sub in ("forget", "delete") and len(rest) > 1:
+            elif sub in ("forget", "delete") and len(rest) > 1 and rest[1].lstrip("#").isdigit():
                 print("deleted" if mem.delete(int(rest[1].lstrip("#"))) else "not found")
             elif sub == "export":
                 print(json.dumps([m.__dict__ for m in [*mem.list(limit=10_000)]], indent=1, default=str))
@@ -403,6 +461,7 @@ def _run(coro_fn: Any) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_stdio()
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] in SUBCOMMANDS:
         setup_logging("--debug" in argv)
@@ -410,7 +469,9 @@ def main(argv: list[str] | None = None) -> int:
         return _run(lambda: _subcommand(args))
     a = _parser().parse_args(argv)
     setup_logging(a.debug)
-    if not a.headless and (not sys.stdin.isatty() or not sys.stdout.isatty()):
+    if not a.headless and (
+        sys.stdin is None or sys.stdout is None or not sys.stdin.isatty() or not sys.stdout.isatty()
+    ):
         print("rein: interactive mode needs a terminal; use -p for headless runs.", file=sys.stderr)
         return 2
     return _run(lambda: _headless(a) if a.headless else _interactive(a))

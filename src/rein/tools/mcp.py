@@ -71,11 +71,16 @@ def load_mcp_specs(root: Path, lookup: Lookup | None = None) -> dict[str, McpSer
         if not f.is_file():
             continue
         try:
-            servers = json.loads(f.read_text()).get("mcpServers", {})
-        except (OSError, ValueError) as e:
+            servers = json.loads(f.read_text(encoding="utf-8-sig")).get("mcpServers", {})
+            if not isinstance(servers, dict):
+                raise ValueError("mcpServers must be an object")
+        except (OSError, ValueError, AttributeError) as e:
             log.warning("ignoring %s: %s", f, e)
             continue
         for name, raw in servers.items():
+            if not isinstance(raw, dict):
+                log.warning("ignoring MCP server %r in %s: not an object", name, f)
+                continue
             t = raw.get("type") or ("http" if raw.get("url") else "stdio")
             specs[name] = McpServerSpec(
                 name=name,

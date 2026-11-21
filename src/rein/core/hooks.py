@@ -121,7 +121,9 @@ class HookManager:
         )
         try:
             # ASCII JSON: a hook that reads stdin with its locale codec (Windows) still parses it.
-            out, err = await asyncio.wait_for(proc.communicate(json.dumps(body).encode()), timeout=h.timeout_s)
+            out, err = await asyncio.wait_for(
+                proc.communicate(json.dumps(body).encode()), timeout=h.timeout_s
+            )
         except TimeoutError:
             await _kill_group(proc)
             return HookResult(warnings=[f"hook timed out after {h.timeout_s:.0f}s: {h.command}"])
