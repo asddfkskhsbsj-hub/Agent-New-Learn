@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from pydantic import BaseModel, ValidationError
 
 from rein.core.messages import Block
+from rein.paths import expand_user
 
 if TYPE_CHECKING:
     from rein.config import Settings
@@ -105,7 +106,9 @@ class ToolContext:
         self.shared["cwd"] = value
 
     def resolve(self, path: str) -> Path:
-        p = Path(path).expanduser()
+        p = expand_user(path)
+        if p is None:
+            raise ValueError(f"cannot resolve {path!r}: use an absolute path or one relative to the project")
         return (p if p.is_absolute() else self.cwd / p).resolve()
 
 

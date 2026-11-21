@@ -158,7 +158,9 @@ async def cmd_model(app: ReinApp, arg: str) -> None:
                 f"Note: {arg} is not in the catalog; using {new.label}'s conservative defaults.", style="warn"
             )
         )
-    app.agent.set_model(arg)
+    from rein.llm.anthropic_provider import server_tool_definitions
+
+    app.agent.set_model(arg, server_tools=server_tool_definitions(app.rt.settings, get_model(arg)))
     note = "Switching models resets the prompt cache."
     if old.name != new.name:
         note += (
@@ -607,7 +609,7 @@ def custom_commands(root: Path) -> dict[str, Command]:
         if not d.is_dir():
             continue
         for f in sorted(d.glob("*.md")):
-            text = f.read_text(errors="replace")
+            text = f.read_text(encoding="utf-8", errors="replace")
             desc, body = f"Custom command ({f.parent.parent.name}/{f.name})", text
             if text.startswith("---"):
                 _, front, body = text.split("---", 2) if text.count("---") >= 2 else ("", "", text)

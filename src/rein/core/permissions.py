@@ -22,6 +22,7 @@ gitignore-style path globs (``edit_file(src/**)``), domains
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -31,6 +32,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import pathspec
 
 from rein.config import PermissionMode, Settings, persist_allow_rule
+from rein.paths import expand_user
 
 if TYPE_CHECKING:
     from rein.tools.base import Tool, ToolContext
@@ -117,13 +119,21 @@ class Rule:
 
 
 def _path_matches(pattern: str, path: Path, root: Path) -> bool:
-    if pattern.startswith(("~", "/")):
-        expanded = str(Path(pattern).expanduser()) if pattern.startswith("~") else pattern
-        if expanded.startswith("//"):  # "//abs/path" means an absolute path (as in Claude Code)
-            expanded = expanded[1:]
-        return fnmatch.fnmatchcase(str(path), expanded) or fnmatch.fnmatchcase(
-            str(path), expanded.rstrip("/") + "/**"
-        )
+    expanded = pattern
+    if pattern.startswith("~"):
+        home = expand_user(pattern)
+        if home is None:
+            return False
+        expanded = str(home)
+    if expanded.startswith("//") and os.name != "nt":  # "//abs/path": an absolute path (as in Claude Code)
+        expanded = expanded[1:]
+    if expanded.startswith("/") or os.path.isabs(expanded):
+        # Absolute patterns compare as forward-slash paths; Windows paths case-insensitively.
+        pat, subj = expanded.replace("\\", "/"), path.as_posix()
+        if os.name == "nt":
+            pat, subj = pat.lower(), subj.lower()
+        base = pat.removesuffix("/**").rstrip("/")
+        return subj == base or fnmatch.fnmatchcase(subj, pat) or fnmatch.fnmatchcase(subj, base + "/**")
     try:
         rel = path.resolve().relative_to(root.resolve()).as_posix()
     except ValueError:
@@ -142,6 +152,9 @@ class PermissionEngine:
 
     def subscribe(self, callback: Any) -> None:
         self._listeners.append(callback)
+
+    def unsubscribe(self, callback: Any) -> None:
+        self._listeners = [cb for cb in self._listeners if cb != callback]
 
     def set_mode(self, mode: PermissionMode) -> None:
         if mode == self.mode:

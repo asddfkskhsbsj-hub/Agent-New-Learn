@@ -25,10 +25,11 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import glob as globlib
 import os
 import re
 import shlex
-import signal
+import shutil
 import tempfile
 import time
 from collections.abc import Callable
@@ -37,9 +38,11 @@ from typing import BinaryIO
 
 from pydantic import BaseModel, Field
 
+from rein import textio
 from rein.core.events import ToolProgress
 from rein.core.permissions import Decision, PermissionCheck
-from rein.paths import is_within, outputs_dir
+from rein.paths import expand_user, is_within, outputs_dir
+from rein.procutil import group_kwargs, kill_tree
 from rein.providers import all_key_envs
 from rein.tools.base import Tool, ToolContext, ToolResult, error
 from rein.tools.walk import looks_secret
@@ -183,6 +186,17 @@ NO_STANDING_RULE = {"rm", "rmdir", "dd", "mkfs", "shred", "truncate", "chmod", "
 NO_STANDING_RULE |= {"killall", "sudo", "su", "doas", "mv"}
 SAFE_GIT_GLOBAL = {"--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs", "--no-replace-objects"}
 _SECRET_VAR = re.compile(r"\$\{?[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSW|CREDENTIAL|AUTH)[A-Za-z0-9_]*", re.I)
+# Commands whose first operand is a pattern, script or filter rather than a file name, and the
+# options that supply it instead (then every operand is a file).
+PATTERN_FIRST = {"grep", "egrep", "fgrep", "rg", "ag", "sed", "jq"}
+_PATTERN_OPTS = {"-e", "--regexp", "--expression", "-f", "--file", "--from-file"}
+_PATTERN_VALUE_OPTS = {"-e", "--regexp", "--expression"}  # their value is a pattern, not a file
+_JQ_NAME_VALUE = {"--arg", "--argjson"}  # --arg NAME VALUE: neither is a file
+_JQ_NAME_FILE = {"--slurpfile", "--rawfile"}  # --rawfile NAME FILE: FILE is read
+# jq filters that read the environment (printenv in disguise) or load other files.
+_JQ_UNSAFE = re.compile(r"\benv\b|\$ENV|\binput_filename\b|\bimport\b|\binclude\b")
+_BRACE_EXPANSION = re.compile(r"\{[^{}]*(?:,|\.\.)[^{}]*\}")
+_MAX_GLOB_MATCHES = 1000
 TWO_WORD_TOOLS = {
     "npm",
     "pnpm",
@@ -366,20 +380,86 @@ def _positional(args: list[str]) -> list[str]:
     return [a for a in args if not a.startswith("-")]
 
 
-def _path_like(tok: str) -> str | None:
-    """The path inside a token, if it could name a file outside the working directory."""
-    if tok.startswith("-"):
-        if "=" not in tok:
+def _file_operands(cmd: str, args: list[str]) -> list[str] | None:
+    """Tokens a content reader may open as files (conservatively: when unsure, a token counts).
+
+    Returns None when the command can't be judged (e.g. a jq filter that reads the environment).
+    """
+    out: list[str] = []
+    pattern_given = cmd in PATTERN_FIRST and any(
+        a in _PATTERN_OPTS or a.startswith(tuple(o + "=" for o in _PATTERN_OPTS if o.startswith("--")))
+        for a in args
+    )
+    need_pattern = cmd in PATTERN_FIRST and not pattern_given
+    i, only_operands = 0, False
+    while i < len(args):
+        a = args[i]
+        if cmd == "jq" and _JQ_UNSAFE.search(a):
             return None
-        tok = tok.split("=", 1)[1]
-    return tok if ("/" in tok or tok.startswith("~")) else None
+        if not only_operands and a == "--":
+            only_operands = True
+        elif not only_operands and a.startswith("-") and a != "-":
+            if cmd == "jq" and a in _JQ_NAME_VALUE:
+                i += 2  # --arg NAME VALUE
+            elif cmd == "jq" and a in _JQ_NAME_FILE:
+                if i + 2 < len(args):
+                    out.append(args[i + 2])
+                i += 2
+            elif cmd in PATTERN_FIRST and a in _PATTERN_VALUE_OPTS:
+                i += 1  # -e PATTERN
+            elif "=" in a and a.startswith("--"):
+                name, value = a.split("=", 1)
+                if not (cmd in PATTERN_FIRST and name in _PATTERN_VALUE_OPTS):
+                    out.append(value)
+        elif need_pattern:
+            need_pattern = False  # the pattern / script / filter itself
+        elif a != "-":
+            out.append(a)
+        i += 1
+    return out
 
 
-def is_read_only(tokens: list[str], path_ok: Callable[[str], bool] | None = None) -> bool:
+def _expansion_unsafe(tok: str) -> bool:
+    """Shell expansions the classifier can't evaluate: variables, command substitution, braces."""
+    return "$" in tok or "`" in tok or bool(_BRACE_EXPANSION.search(tok))
+
+
+def _vet_operand(tok: str, cwd: Path, path_ok: Callable[[str], bool] | None) -> bool:
+    """Whether reading ``tok`` as a file is provably harmless (no secrets, inside the workspace)."""
+    if _expansion_unsafe(tok):
+        return False  # cat $HOME/x, cat {.e,x}nv
+    if tok.startswith("~") and expand_user(tok) is None:
+        return False  # ~- / ~+ are $OLDPWD / $PWD: somewhere we can't see
+    candidates = [tok]
+    if any(c in tok for c in "*?["):
+        expanded = tok
+        if tok.startswith("~"):
+            home = expand_user(tok)
+            expanded = str(home) if home is not None else tok
+        try:
+            pattern = expanded if os.path.isabs(expanded) else str(cwd / expanded)
+            matches = globlib.glob(pattern, include_hidden=True)
+        except (OSError, ValueError, re.error):
+            return False
+        if len(matches) > _MAX_GLOB_MATCHES:
+            return False
+        candidates += matches  # `cat .e*` reads .env: every match must pass on its own
+    for c in candidates:
+        if looks_secret(c) or ("/proc/" in c.replace("\\", "/") and "environ" in c):
+            return False
+        if path_ok is not None and not path_ok(c):
+            return False
+    return True
+
+
+def is_read_only(
+    tokens: list[str], path_ok: Callable[[str], bool] | None = None, cwd: Path | None = None
+) -> bool:
     """Whether a simple command provably has no side effects (and reads nothing sensitive).
 
     ``path_ok`` vets path arguments of commands that print file contents (the bash
     tool passes a check against the workspace); without it only names are checked.
+    ``cwd`` is where relative paths and globs are resolved (the tracked working directory).
     """
     tokens, writes = strip_redirects(tokens)
     if not tokens or writes:
@@ -416,8 +496,8 @@ def is_read_only(tokens: list[str], path_ok: Callable[[str], bool] | None = None
         if len(_positional(args)) > 1:
             return False  # `uniq IN OUT` overwrites OUT
     elif cmd == "tree":
-        if any(a == "-o" or a.startswith("-o") for a in args):
-            return False
+        if any(a == "-o" or a.startswith("-o") or a.startswith("--fromfile") for a in args):
+            return False  # -o writes a file; --fromfile prints another file's lines
     elif cmd == "rg":
         if any(a.startswith("--pre") for a in args):
             return False  # --pre runs a program on every file
@@ -428,17 +508,24 @@ def is_read_only(tokens: list[str], path_ok: Callable[[str], bool] | None = None
             return False
     elif cmd in ("grep", "egrep", "fgrep"):
         if any(
-            a in ("--recursive", "--dereference-recursive")
+            a in ("--recursive", "--dereference-recursive", "-d", "-D")
+            or a.startswith(("--directories", "--devices"))
             or (a.startswith("-") and not a.startswith("--") and ("r" in a or "R" in a))
             for a in args
         ):
-            return False  # recursive grep doesn't honour .gitignore and reads .env files
+            return False  # recursive grep (also `-d recurse`) doesn't honour .gitignore and reads .env
     elif cmd == "hostname":
         if _positional(args):
             return False  # sets the host name
     elif cmd == "date":
-        if any(a == "-s" or a.startswith("--set") for a in args):
-            return False
+        if any(a in ("-s", "-f") or a.startswith(("--set", "--file")) for a in args):
+            return False  # -f FILE prints the file's lines in its error messages
+    elif cmd == "du":
+        if any(a.startswith("--files0-from") for a in args):
+            return False  # names read from a file are echoed back in error messages
+    elif cmd in ("less", "more"):
+        if any(a.startswith("+") for a in args):
+            return False  # +cmd runs pager commands, which include `!shell-command`
     elif cmd == "file":
         if any(a == "-C" or a == "--compile" for a in args):
             return False
@@ -449,11 +536,13 @@ def is_read_only(tokens: list[str], path_ok: Callable[[str], bool] | None = None
         return len(args) == 1 and args[0] in VERSION_FLAGS
     if cmd not in SAFE_COMMANDS and cmd not in ("git", "find", "sed"):  # those passed their own checks
         return False
-    if path_ok is not None and cmd in CONTENT_READERS:
-        for a in args:
-            p = _path_like(a)
-            if p is not None and not path_ok(p):
-                return False
+    if cmd in CONTENT_READERS:
+        operands = _file_operands(cmd, args)
+        if operands is None:
+            return False
+        base = cwd or Path.cwd()
+        if not all(_vet_operand(op, base, path_ok) for op in operands):
+            return False
     return True
 
 
@@ -540,33 +629,28 @@ class Bash(Tool):
         if cfg.scrub_env:  # the harness's own API keys are none of the command's business
             for name in all_key_envs(ctx.settings):
                 env.pop(name, None)
+        if os.name == "nt":  # Python children print UTF-8 to the pipe instead of the ANSI code page
+            env.setdefault("PYTHONIOENCODING", "utf-8")
+        shell = find_bash(cfg.shell)
+        if shell is None:
+            return error(NO_BASH_HELP, summary="bash not found")
         fd, marker = tempfile.mkstemp(prefix="rein-cwd-")
         os.close(fd)
-        if os.name == "nt":  # pragma: no cover - best effort; WSL recommended
-            proc = await asyncio.create_subprocess_shell(
-                args.command,
-                cwd=cwd,
-                env=env,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-            )
-        else:
-            shell = cfg.shell or _default_shell()
-            script = (
-                f"{args.command}\n__rein_ec=$?\npwd -P > {shlex.quote(marker)} 2>/dev/null\nexit $__rein_ec"
-            )
+        try:
             proc = await asyncio.create_subprocess_exec(
                 shell,
                 "-c",
-                script,
+                wrap_command(args.command, marker),
                 cwd=cwd,
                 env=env,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-                start_new_session=True,
+                **group_kwargs(),
             )
+        except OSError as e:
+            _read_marker(marker)  # removes it
+            return error(f"Could not start {shell}: {e}. {NO_BASH_HELP}", summary="shell failed to start")
         capture = _Capture(ctx, args)
         timed_out = False
         t0 = time.monotonic()
@@ -659,10 +743,10 @@ class _Capture:
             log.write(c)
 
     def render(self) -> str:
-        head = bytes(self.head).decode(errors="replace")
         tail = b"".join(self.tail)
         if self.total <= self.HEAD + self.TAIL:
-            return head + tail.decode(errors="replace")
+            return textio.decode_output(bytes(self.head) + tail)
+        head = textio.decode_output(bytes(self.head))
         tail = tail[-self.TAIL :]  # the deque may hold up to one extra read chunk
         omitted = self.total - len(self.head) - len(tail)
         where = (
@@ -671,8 +755,7 @@ class _Capture:
             else ""
         )
         return (
-            f"{head}\n\n[... {omitted:,} bytes of output omitted.{where} ...]\n\n"
-            f"{tail.decode(errors='replace')}"
+            f"{head}\n\n[... {omitted:,} bytes of output omitted.{where} ...]\n\n{textio.decode_output(tail)}"
         )
 
 
@@ -685,25 +768,37 @@ def _unsafe_parts(parts: list[list[str]], ctx: ToolContext) -> list[list[str]]:
         return any(is_within(p, r) for r in roots)
 
     def path_ok(raw: str) -> bool:
-        p = Path(raw).expanduser()
-        return inside(p if p.is_absolute() else cwd / p)
+        p = expand_user(raw)
+        return p is not None and inside(p if p.is_absolute() else cwd / p)
 
     unsafe = []
     for part in parts:
         if os.path.basename(part[0]) == "cd":
             target = [a for a in part[1:] if not a.startswith("-")]
-            if len(target) != 1:  # `cd`, `cd -`: somewhere we can't see
+            raw = target[0] if len(target) == 1 else ""
+            # `cd`, `cd -`, `cd $HOME`, `cd ~-`, `cd */`: somewhere we can't see
+            dest = (
+                None
+                if not raw or _expansion_unsafe(raw) or any(c in raw for c in "*?[")
+                else expand_user(raw)
+            )
+            if dest is None:
                 unsafe.append(part)
                 continue
-            dest = Path(target[0]).expanduser()
             dest = dest if dest.is_absolute() else cwd / dest
             if not inside(dest):
                 unsafe.append(part)
                 continue
             cwd = dest
-        if not is_read_only(part, path_ok):
+        if not is_read_only(part, path_ok, cwd):
             unsafe.append(part)
     return unsafe
+
+
+NO_BASH_HELP = (
+    "The bash tool needs a bash shell. On Windows, install Git for Windows (it provides Git Bash) or set "
+    'shell.shell = "C:/path/to/bash.exe" in .rein/config.toml; WSL users can run rein inside WSL.'
+)
 
 
 def _default_shell() -> str:
@@ -713,26 +808,56 @@ def _default_shell() -> str:
     return "/bin/bash" if Path("/bin/bash").exists() else "/bin/sh"
 
 
+def find_bash(configured: str | None = None) -> str | None:
+    """The shell for the bash tool: ``shell.shell``, else $SHELL or /bin/bash, else Git Bash on Windows."""
+    if configured:
+        p = expand_user(configured)
+        if p is not None and p.is_file():
+            return str(p)
+        return shutil.which(configured)
+    if os.name != "nt":
+        return _default_shell()
+    return _git_bash()
+
+
+def _git_bash() -> str | None:
+    """Git for Windows' bash (never the WSL launcher in System32, which runs a different system)."""
+    candidates: list[Path] = []
+    for var in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"):
+        if base := os.environ.get(var):
+            candidates.append(Path(base) / "Git" / "bin" / "bash.exe")
+    if local := os.environ.get("LOCALAPPDATA"):
+        candidates.append(Path(local) / "Programs" / "Git" / "bin" / "bash.exe")
+    if git := shutil.which("git"):  # <git>/cmd/git.exe or <git>/mingw64/bin/git.exe
+        candidates += [up / "bin" / "bash.exe" for up in Path(git).resolve().parents[:3]]
+    if found := shutil.which("bash"):
+        low = found.lower().replace("/", "\\")
+        if "\\windows\\system32\\" not in low and "\\windowsapps\\" not in low:
+            candidates.append(Path(found))
+    return next((str(c) for c in candidates if c.is_file()), None)
+
+
+def wrap_command(command: str, marker: str) -> str:
+    """The script the shell runs: the command, plus an EXIT trap that records the final directory.
+
+    A trap still fires after ``exit N``, ``set -e`` or a trailing backslash in the command, and keeps
+    the command's exit status. Git Bash's ``pwd -W`` prints a Windows path (``C:/...``).
+    """
+    where = shlex.quote(marker.replace("\\", "/"))
+    pwd = "{ pwd -W 2>/dev/null || pwd -P; }" if os.name == "nt" else "pwd -P"
+    return (
+        f"__rein_exit() {{ __rein_ec=$?; {pwd} > {where} 2>/dev/null; exit $__rein_ec; }}\n"
+        f"trap __rein_exit EXIT\n{command}\n"
+    )
+
+
 async def _kill_tree(proc: asyncio.subprocess.Process) -> None:
-    if proc.returncode is not None:
-        return
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        if os.name == "nt":  # pragma: no cover
-            proc.kill()
-        else:
-            os.killpg(proc.pid, signal.SIGTERM)
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=2)
-    except TimeoutError:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(proc.pid, signal.SIGKILL) if os.name != "nt" else proc.kill()
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(proc.wait(), timeout=2)
+    await kill_tree(proc, grace=2.0)
 
 
 def _read_marker(marker: str) -> Path | None:
     try:
-        text = Path(marker).read_text().strip()
+        text = textio.decode(Path(marker).read_bytes()).text.strip()
         return Path(text) if text else None
     except OSError:
         return None

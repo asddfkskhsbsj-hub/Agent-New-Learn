@@ -13,6 +13,7 @@ from __future__ import annotations
 import builtins
 import json
 import secrets
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -88,11 +89,19 @@ class SessionStore:
             title=title,
         )
         if self.db:
-            self.db.execute(
-                "INSERT INTO sessions(id, project, title, model, parent_id, created_at, updated_at, state_json)"
-                " VALUES (?,?,?,?,?,?,?,?)",
-                (s.id, project, title, model, parent_id, s.created_at, s.created_at, "{}"),
-            )
+            for attempt in range(8):
+                try:
+                    self.db.execute(
+                        "INSERT INTO sessions(id, project, title, model, parent_id, created_at, updated_at,"
+                        " state_json) VALUES (?,?,?,?,?,?,?,?)",
+                        (s.id, project, title, model, parent_id, s.created_at, s.created_at, "{}"),
+                    )
+                    break
+                except sqlite3.IntegrityError:
+                    # Same second, same random suffix (parallel sub-agents): draw another id.
+                    if attempt == 7:
+                        raise
+                    s.id = new_session_id()
         return s
 
     def append(self, s: Session, msg: Message, kind: str = "message") -> None:

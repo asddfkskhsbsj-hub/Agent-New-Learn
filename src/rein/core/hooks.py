@@ -11,19 +11,18 @@ exit code is a non-blocking error.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import inspect
 import json
 import logging
 import os
 import re
-import signal
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from rein.config import HookConfig
+from rein.procutil import group_kwargs, kill_tree
 
 log = logging.getLogger(__name__)
 
@@ -118,12 +117,11 @@ class HookManager:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
+            **group_kwargs(),
         )
         try:
-            out, err = await asyncio.wait_for(
-                proc.communicate(json.dumps(body, ensure_ascii=False).encode()), timeout=h.timeout_s
-            )
+            # ASCII JSON: a hook that reads stdin with its locale codec (Windows) still parses it.
+            out, err = await asyncio.wait_for(proc.communicate(json.dumps(body).encode()), timeout=h.timeout_s)
         except TimeoutError:
             await _kill_group(proc)
             return HookResult(warnings=[f"hook timed out after {h.timeout_s:.0f}s: {h.command}"])
@@ -155,13 +153,5 @@ class HookManager:
 
 
 async def _kill_group(proc: asyncio.subprocess.Process) -> None:
-    """Kill the hook's whole process group (it runs in its own session), not just the shell."""
-    if proc.returncode is not None:
-        return
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        if os.name == "nt":  # pragma: no cover
-            proc.kill()
-        else:
-            os.killpg(proc.pid, signal.SIGKILL)
-    with contextlib.suppress(Exception):
-        await asyncio.wait_for(proc.wait(), timeout=5)
+    """Kill the hook's whole process tree, not just the shell that started it."""
+    await kill_tree(proc, grace=0)

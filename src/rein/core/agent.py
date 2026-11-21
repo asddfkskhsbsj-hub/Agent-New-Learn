@@ -170,6 +170,7 @@ class Agent:
         permissions.subscribe(self._on_mode_change)
         self._pending: dict[str, Message] = {}
         self._compaction_ok = False
+        self._auto_compact_blocked = False  # an automatic compaction failed this turn: don't retry each round
         self._interrupted_partial: str | None = None
         self._partial: list[str] = []
         self._emit_queue: asyncio.Queue[Event] | None = None
@@ -240,6 +241,10 @@ class Agent:
         self._pending["mode"] = {"role": "system", "content": MODE_NOTES[mode]}
         self.permissions.set_mode(mode)  # type: ignore[arg-type]
 
+    def detach(self) -> None:
+        """Stop following the shared permission engine (call when this agent is replaced)."""
+        self.permissions.unsubscribe(self._on_mode_change)
+
     def _on_mode_change(self, mode: str) -> None:
         # Fires for user-driven changes and for tool-driven ones (plan approval,
         # "accept all edits"); the latter are already visible to the model in a tool result.
@@ -247,17 +252,22 @@ class Agent:
         self.store.save_state(self.session)
         self._emit(ModeChanged(mode))
 
+    def _message_effort_ok(self) -> bool:
+        """Whether the current model takes effort as a per-message marker (no cache reset)."""
+        spec = get_model(self.session.model)
+        features = getattr(self.provider, "features", None)
+        return bool(
+            spec.system_messages
+            and spec.thinking != "budget"
+            and features is not None
+            and getattr(features, "message_effort", False)
+        )
+
     def set_effort(self, level: str) -> str:
         """Change effort without a cache reset when the model supports per-message effort."""
         spec = get_model(self.session.model)
         eff = normalize_effort(spec, level) or level
-        features = getattr(self.provider, "features", None)
-        if (
-            spec.system_messages
-            and spec.thinking != "budget"
-            and features is not None
-            and features.message_effort
-        ):
+        if self._message_effort_ok():
             self._pending["effort"] = {"role": "system", "content": [], "output_config": {"effort": eff}}
             self.session.state["effort_current"] = eff
         else:
@@ -271,8 +281,11 @@ class Agent:
     def current_effort(self) -> str:
         return str(self.session.state.get("effort_current") or self.effort)
 
-    def set_model(self, model: str) -> None:
+    def set_model(self, model: str, server_tools: list[dict[str, Any]] | None = None) -> None:
+        """Switch models; ``server_tools`` are the new model's server-side tools (its versions)."""
         self.session.model = model
+        if server_tools is not None:
+            self.server_tools = list(server_tools)
         self.store.save_state(self.session)
 
     def _append(self, msg: Message, kind: str = "message") -> None:
@@ -294,7 +307,9 @@ class Agent:
             tools=self.tool_defs,
             server_tools=self.server_tools,
             max_tokens=self.settings.model.max_tokens,
-            effort=self.effort,
+            # A per-message effort marker only works where the model and API take it; elsewhere
+            # (another provider after /model, or the marker negotiated off) the effort travels top-level.
+            effort=self.effort if self._message_effort_ok() else self.current_effort,
             thinking_display=self.settings.model.thinking_display,
             context_editing=self.context.editing_config(),
             purpose=self.purpose,
@@ -317,9 +332,11 @@ class Agent:
                 return
             hook_context = hr.context
 
+        self._auto_compact_blocked = False
         if self.context.should_compact():
             async for ev in self._compact():
                 yield ev
+            self._auto_compact_blocked = not self._compaction_ok
 
         preamble: list[Block] = []
         if self._interrupted_partial is not None:
@@ -351,11 +368,7 @@ class Agent:
             self._pending["date"] = {"role": "system", "content": f"The current date is now {today}."}
 
         self._append(user_message(*preamble, *content))
-        # Operator-level changes ride as mid-conversation system messages right after
-        # the user turn (the provider turns them into reminders on models without them).
-        for key in ("date", "mode", "effort"):
-            if key in self._pending:
-                self._append(self._pending.pop(key), kind="meta")
+        self._flush_pending()
         try:
             async for ev in self._loop(stats):
                 yield ev
@@ -367,6 +380,17 @@ class Agent:
             self._answer_dangling("This tool call failed: the turn ended with an internal error.")
             self.store.save_state(self.session)
             raise
+
+    def _flush_pending(self) -> None:
+        """Operator-level changes ride as mid-conversation system messages right after a user
+        turn (the provider turns them into reminders on models without them)."""
+        for key in ("date", "mode", "effort"):
+            if key in self._pending:
+                self._append(self._pending.pop(key), kind="meta")
+
+    def _continue_after_compaction(self) -> None:
+        self._append(user_message(CONTINUE_AFTER_COMPACTION))
+        self._flush_pending()  # e.g. the permission-mode note scheduled by the compaction
 
     def _answer_dangling(self, reason: str) -> None:
         pending = pending_tool_use_ids(self.session.window())
@@ -388,11 +412,13 @@ class Agent:
                 yield Notice("warning", f"Stopped after {stats.iterations} model calls (context.max_turns).")
                 final_stop = "max_turns"
                 break
-            if stats.iterations > 0 and self.context.should_compact():
+            if stats.iterations > 0 and not self._auto_compact_blocked and self.context.should_compact():
                 async for ev in self._compact():
                     yield ev
                 if self._compaction_ok:
-                    self._append(user_message(CONTINUE_AFTER_COMPACTION))
+                    self._continue_after_compaction()
+                else:
+                    self._auto_compact_blocked = True  # retry at the next turn, not every round
 
             stats.iterations += 1
             req = self.request()
@@ -416,7 +442,7 @@ class Agent:
                     async for ev in self._compact():
                         yield ev
                     if self._compaction_ok:
-                        self._append(user_message(CONTINUE_AFTER_COMPACTION))
+                        self._continue_after_compaction()
                         continue
                 yield Notice("error", str(e))
                 final_stop = "error"
@@ -465,7 +491,7 @@ class Agent:
                     async for ev in self._compact():
                         yield ev
                     if self._compaction_ok:
-                        self._append(user_message(CONTINUE_AFTER_COMPACTION))
+                        self._continue_after_compaction()
                         continue
                 if not calls:
                     self._append(user_message(CONTINUE_AFTER_LIMIT))

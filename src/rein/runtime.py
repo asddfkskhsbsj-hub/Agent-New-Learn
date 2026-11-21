@@ -44,6 +44,7 @@ from rein.tools.task import SubagentRunner, Task
 log = logging.getLogger(__name__)
 
 SUBAGENT_EXCLUDE = {"task", "todo_write", "exit_plan_mode", "memory_save", "memory_delete"}
+TOOL_HOOK_EVENTS = {"PreToolUse", "PostToolUse"}  # policy hooks that also apply inside sub-agents
 
 
 @dataclass
@@ -133,9 +134,15 @@ class Runtime:
             tools.append(KnowledgeSearch())
         if s.memory is not None:
             tools += [MemorySave(), MemorySearch(), MemoryDelete()]
-        if s.mcp is not None:
-            tools += s.mcp.tools()
-        return ToolRegistry(tools)
+        registry = ToolRegistry(tools)
+        for t in s.mcp.tools() if s.mcp is not None else []:
+            # Two MCP tools can sanitize to the same API name ("a.b" and "a_b"): keep the first,
+            # never crash at startup over it.
+            if registry.get(t.name) is not None:
+                log.warning("skipping MCP tool %s from %s: duplicate tool name", t.tool.name, t.spec.name)
+                continue
+            registry.add(t)
+        return registry
 
     def resources(self) -> list[str]:
         s, lines = self.services, []
@@ -261,7 +268,9 @@ class Runtime:
             store=self.store,
             tools=tools,
             permissions=perms,
-            hooks=HookManager([], self.root, child.id),
+            # The user's tool policy hooks (e.g. a PreToolUse guard on bash) apply here too; prompt and
+            # session hooks belong to the lead agent's conversation.
+            hooks=HookManager([h for h in cfg.hooks if h.event in TOOL_HOOK_EVENTS], self.root, child.id),
             services=self.services,
             root=self.root,
             system=system,

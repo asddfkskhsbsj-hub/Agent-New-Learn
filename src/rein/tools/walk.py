@@ -38,11 +38,14 @@ SECRET_DIRS = {".ssh", ".aws", ".gnupg", ".kube", ".docker"}
 
 
 def looks_secret(p: PurePath | str) -> bool:
+    """Whether a path names a credentials file. Case-insensitive: ``.ENV`` is ``.env`` on Windows/macOS."""
     path = PurePath(p)
-    name = path.name
+    name = path.name.lower()
     if name in SECRET_ALLOW:
         return False
-    return any(fnmatch.fnmatch(name, pat) for pat in SECRET_PATTERNS) or bool(SECRET_DIRS & set(path.parts))
+    if any(fnmatch.fnmatchcase(name, pat) for pat in SECRET_PATTERNS):
+        return True
+    return bool(SECRET_DIRS & {part.lower() for part in path.parts})
 
 
 ALWAYS_SKIP_DIRS = {
@@ -76,12 +79,15 @@ def _load_spec(d: Path) -> pathspec.PathSpec | None:
         f = d / name
         if f.is_file():
             try:
-                lines += f.read_text(errors="replace").splitlines()
+                lines += f.read_text(encoding="utf-8", errors="replace").splitlines()
             except OSError:
                 pass
     git_exclude = d / ".git" / "info" / "exclude"
     if git_exclude.is_file():
-        lines += git_exclude.read_text(errors="replace").splitlines()
+        try:
+            lines += git_exclude.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            pass
     return pathspec.GitIgnoreSpec.from_lines(lines) if lines else None
 
 

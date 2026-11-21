@@ -4,20 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import difflib
 import os
 import re
 import shutil
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from rein import textio
 from rein.core.permissions import Decision, PermissionCheck
-from rein.paths import display_path, is_within
+from rein.paths import display_path, expand_user, is_within
 from rein.tools.base import Tool, ToolContext, ToolResult, error
-from rein.tools.walk import SECRET_PATTERNS, glob_match, looks_secret, walk_files
+from rein.tools.walk import SECRET_DIRS, SECRET_PATTERNS, glob_match, looks_secret, walk_files
 
 MAX_LINES = 2000
 MAX_LINE_CHARS = 2000
@@ -29,17 +33,33 @@ IMAGE_TYPES = {
     ".webp": "image/webp",
 }
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
+# Files up to this size are read whole; larger ones are streamed line by line (offset/limit).
+WHOLE_READ_BYTES = 16 * 1024 * 1024
+GREP_PY_MAX_FILE_BYTES = 8 * 1024 * 1024  # the Python fallback skips bigger files (logs, dumps)
+GREP_TIMEOUT_S = 60.0
+# Writing these can run code or change rein's own permissions (git config such as core.fsmonitor
+# runs programs on `git status`; .rein/ holds config, hooks and grants; .mcp.json starts servers).
+# Edits to them always ask, even in accept-edits mode.
+PROTECTED_DIRS = {".git", ".rein"}
+PROTECTED_FILES = {".mcp.json"}
 
 
-def _allowed_roots(ctx: ToolContext) -> list[Path]:
-    return [ctx.root, *(Path(d).expanduser().resolve() for d in ctx.settings.permissions.additional_dirs)]
+def allowed_roots(ctx: ToolContext) -> list[Path]:
+    roots = [ctx.root]
+    for d in ctx.settings.permissions.additional_dirs:
+        if (p := expand_user(d)) is not None:
+            roots.append(p.resolve())
+    return roots
+
+
+_allowed_roots = allowed_roots
 
 
 def _inside_workspace(p: Path, ctx: ToolContext) -> bool:
     return any(is_within(p, r) for r in _allowed_roots(ctx))
 
 
-def _read_check(p: Path, ctx: ToolContext, verb: str = "Read") -> PermissionCheck:
+def _read_check(p: Path, ctx: ToolContext, verb: str = "Read", tool: str = "read_file") -> PermissionCheck:
     if ctx.settings.permissions.protect_secrets and looks_secret(p):
         return PermissionCheck(
             Decision.ASK,
@@ -55,19 +75,23 @@ def _read_check(p: Path, ctx: ToolContext, verb: str = "Read") -> PermissionChec
         subjects=[str(p)],
         title=f"{verb} outside the project",
         detail=str(p),
-        suggest=f"{'read_file' if verb == 'Read' else 'grep'}({p.parent}/**)",
+        suggest=f"{tool}({(p if p.is_dir() else p.parent).as_posix()}/**)",
         warning="Outside the project directory.",
     )
 
 
 def _is_binary(sample: bytes) -> bool:
-    return b"\x00" in sample
+    return textio.looks_binary(sample)
+
+
+def read_decoded(p: Path) -> textio.Decoded:
+    """A file's text in its own encoding, without newline translation (CRLF files stay CRLF)."""
+    return textio.read_text(p)
 
 
 def read_exact(p: Path) -> str:
     """Read text without newline translation, so CRLF files stay CRLF when edited."""
-    with open(p, encoding="utf-8", errors="replace", newline="") as f:
-        return f.read()
+    return textio.printable(read_decoded(p).text)
 
 
 def _numbered(lines: list[str], start: int) -> str:
@@ -79,13 +103,13 @@ def _numbered(lines: list[str], start: int) -> str:
     return "\n".join(out)
 
 
-def _atomic_write(p: Path, text: str) -> None:
+def _atomic_write(p: Path, data: str | bytes) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
     mode = p.stat().st_mode if p.exists() else None
     fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=f".{p.name}.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
-            f.write(text)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data.encode("utf-8") if isinstance(data, str) else data)
         if mode is not None:
             os.chmod(tmp, mode)
         os.replace(tmp, p)
@@ -95,6 +119,7 @@ def _atomic_write(p: Path, text: str) -> None:
 
 
 def _diff(old: str, new: str, name: str, limit: int = 120) -> tuple[str, int, int]:
+    old, new = textio.printable(old), textio.printable(new)  # undecodable bytes: show U+FFFD
     lines = list(
         difflib.unified_diff(old.splitlines(), new.splitlines(), f"a/{name}", f"b/{name}", lineterm="", n=3)
     )
@@ -149,9 +174,10 @@ class ReadFile(Tool):
             )
         suffix = p.suffix.lower()
         if suffix in IMAGE_TYPES:
+            size = p.stat().st_size
+            if size > MAX_IMAGE_BYTES:
+                return error(f"Image is {size / 1e6:.1f} MB; the limit is 5 MB.")
             data = p.read_bytes()
-            if len(data) > MAX_IMAGE_BYTES:
-                return error(f"Image is {len(data) / 1e6:.1f} MB; the limit is 5 MB.")
             ctx.files.record(p)
             return ToolResult(
                 [
@@ -171,21 +197,36 @@ class ReadFile(Tool):
         with open(p, "rb") as f:
             if _is_binary(f.read(8192)):
                 return error(f"{p.name} looks like a binary file; not reading it as text.")
-        text = await asyncio.to_thread(p.read_text, "utf-8", "replace")
-        ctx.files.record(p)
-        lines = text.splitlines()
         start = max(1, args.offset or 1)
-        limit = args.limit or MAX_LINES
-        chunk = lines[start - 1 : start - 1 + limit]
-        if not lines:
+        limit = max(1, args.limit or MAX_LINES)
+        size = p.stat().st_size
+        total: int | None
+        if size <= WHOLE_READ_BYTES:
+            dec = await asyncio.to_thread(read_decoded, p)
+            lines = textio.printable(dec.text).splitlines()
+            total, chunk = len(lines), lines[start - 1 : start - 1 + limit]
+        else:  # stream: never hold a multi-gigabyte log in memory
+            dec, chunk, total = await asyncio.to_thread(_stream_lines, p, start, limit)
+        ctx.files.record(p)
+        if total == 0:
             return ToolResult(f"(File {p.name} is empty.)", summary="Read 0 lines")
         if not chunk:
-            return error(f"offset {start} is past the end of the file ({len(lines)} lines).")
+            where = f"({total} lines)" if total is not None else ""
+            return error(f"offset {start} is past the end of the file {where}".rstrip() + ".")
         body = _numbered(chunk, start)
         end = start + len(chunk) - 1
-        if end < len(lines) or start > 1:
+        if total is None:
             body += (
-                f"\n\n[Showing lines {start}-{end} of {len(lines)}. Use offset/limit to read other parts.]"
+                f"\n\n[Showing lines {start}-{end} of a large file ({size / 1e6:,.0f} MB). "
+                "Use offset/limit to read other parts.]"
+            )
+        elif end < total or start > 1:
+            body += f"\n\n[Showing lines {start}-{end} of {total}. Use offset/limit to read other parts.]"
+        if not dec.exact or dec.encoding not in ("utf-8", "ascii"):
+            body += f"\n[File encoding: {dec.label}. " + (
+                "Edits keep this encoding.]"
+                if dec.exact
+                else "Undecodable bytes are shown as \ufffd; only ASCII-only edits are possible.]"
             )
         return ToolResult(body, summary=f"Read {len(chunk)} line{'s' if len(chunk) != 1 else ''}")
 
@@ -202,12 +243,40 @@ class ReadFile(Tool):
         return ToolResult("\n\n".join(pages), summary=f"Read PDF ({len(reader.pages)} pages)")
 
 
+def _stream_lines(p: Path, start: int, limit: int) -> tuple[textio.Decoded, list[str], int | None]:
+    """Lines ``start``..``start+limit-1`` of a large file; the total is None when not read to the end."""
+    sample = textio.read_text(p, limit=64 * 1024)
+    enc = sample.encoding if sample.exact else "utf-8"
+    chunk: list[str] = []
+    n = 0
+    with open(p, encoding=enc, errors="replace", newline="") as f:
+        for n, line in enumerate(f, 1):
+            if n < start:
+                continue
+            if len(chunk) >= limit:
+                return sample, chunk, None
+            chunk.append(line.rstrip("\r\n"))
+    return sample, chunk, n
+
+
 # ---------------------------------------------------------------- write/edit
 
 
 class WriteFileInput(BaseModel):
     path: str = Field(description="File path, absolute or relative to the working directory.")
     content: str = Field(description="The complete new contents of the file.")
+
+
+def is_protected(p: Path, ctx: ToolContext) -> bool:
+    """Inside git internals or rein's own configuration (see PROTECTED_DIRS)."""
+    for r in allowed_roots(ctx):
+        try:
+            parts = [x.lower() for x in p.resolve().relative_to(r.resolve()).parts]
+        except ValueError:
+            continue
+        if any(x in PROTECTED_DIRS for x in parts) or (parts and parts[-1] in PROTECTED_FILES):
+            return True
+    return False
 
 
 def _edit_check(p: Path, ctx: ToolContext, title: str, display: dict | None, detail: str) -> PermissionCheck:
@@ -219,6 +288,16 @@ def _edit_check(p: Path, ctx: ToolContext, title: str, display: dict | None, det
             detail=detail,
             display=display,
             warning="Outside the project directory.",
+        )
+    if is_protected(p, ctx):
+        return PermissionCheck(
+            Decision.ASK,
+            subjects=[str(p)],
+            title=title,
+            detail=detail,
+            display=display,
+            warning="Changes git internals or rein's configuration (hooks, permissions, MCP servers), "
+            "which can make programs run later.",
         )
     if ctx.settings.permissions.protect_secrets and looks_secret(p):
         return PermissionCheck(
@@ -251,9 +330,9 @@ class WriteFile(Tool):
 
     def permission(self, args: WriteFileInput, ctx: ToolContext) -> PermissionCheck:
         p = ctx.resolve(args.path)
-        old = read_exact(p) if p.is_file() else ""
         if p.is_file() and ctx.files.check_fresh(p):
             return PermissionCheck(Decision.ALLOW)  # will fail the freshness check without side effects
+        old = read_exact(p) if p.is_file() else ""
         diff, a, r = _diff(old, args.content, display_path(p, ctx.root))
         verb = "Overwrite" if p.exists() else "Create"
         return _edit_check(
@@ -267,12 +346,17 @@ class WriteFile(Tool):
         p = ctx.resolve(args.path)
         if p.is_dir():
             return error(f"{p} is a directory.")
-        old = ""
+        old, data = "", args.content.encode("utf-8")
         if p.exists():
             if msg := ctx.files.check_fresh(p):
                 return error(msg)
-            old = read_exact(p)
-        await asyncio.to_thread(_atomic_write, p, args.content)
+            dec = read_decoded(p)
+            old = textio.printable(dec.text)
+            encoded = _encode_like(args.content, dec, p.name, whole_file=True)
+            if isinstance(encoded, str):
+                return error(encoded, summary="write failed")
+            data = encoded
+        await asyncio.to_thread(_atomic_write, p, data)
         ctx.files.record(p)
         rel = display_path(p, ctx.root)
         diff, a, r = _diff(old, args.content, rel)
@@ -305,29 +389,41 @@ class EditFile(Tool):
     rule_kind = "path"
     edits_files = True
 
-    def _apply(self, args: EditFileInput, p: Path) -> tuple[str, str, int] | str:
-        """(old_text, new_text, offset of the first change) or an error message."""
+    def _apply(self, args: EditFileInput, p: Path) -> tuple[str, str, int, bytes] | str:
+        """(old_text, new_text, offset of the first change, bytes to write) or an error message."""
         if args.old_string == args.new_string:
             return "old_string and new_string are identical; nothing to change."
         if not p.exists():
-            return ("", args.new_string, 0) if args.old_string == "" else f"File not found: {p}"
-        text = read_exact(p)
+            if args.old_string != "":
+                return f"File not found: {p}"
+            return "", args.new_string, 0, args.new_string.encode("utf-8")
+        dec = read_decoded(p)
+        text = dec.text
         old, new = args.old_string, args.new_string
         if old == "":
             return "old_string is empty but the file exists; provide the exact text to replace."
+        if not dec.exact and not (old.isascii() and new.isascii()):
+            return (
+                f"{p.name} is not valid UTF-8 (nor in the system's legacy encoding), so edit_file can only "
+                "make ASCII-only changes to it: non-ASCII text can't be matched or written without "
+                "corrupting the file. Use a script that edits the raw bytes instead."
+            )
         count = text.count(old)
         if count == 0 and "\r\n" in text and "\r\n" not in old:  # CRLF file, LF arguments
             old, new = old.replace("\n", "\r\n"), new.replace("\n", "\r\n")
             count = text.count(old)
         if count == 0:
-            return _not_found_hint(text, args.old_string, p.name)
+            return _not_found_hint(textio.printable(text), args.old_string, p.name)
         if count > 1 and not args.replace_all:
             return (
                 f"old_string occurs {count} times in {p.name}. Include more surrounding context to make it "
                 "unique, or set replace_all to true to change every occurrence."
             )
         new_text = text.replace(old, new) if args.replace_all else text.replace(old, new, 1)
-        return text, new_text, text.find(old)
+        encoded = _encode_like(new_text, dec, p.name)
+        if isinstance(encoded, str):
+            return encoded
+        return text, new_text, text.find(old), encoded
 
     def permission(self, args: EditFileInput, ctx: ToolContext) -> PermissionCheck:
         p = ctx.resolve(args.path)
@@ -351,21 +447,41 @@ class EditFile(Tool):
         res = self._apply(args, p)
         if isinstance(res, str):
             return error(res, summary="edit failed")
-        old_text, new_text, start = res
-        await asyncio.to_thread(_atomic_write, p, new_text)
+        old_text, new_text, start, data = res
+        await asyncio.to_thread(_atomic_write, p, data)
         ctx.files.record(p)
         rel = display_path(p, ctx.root)
         diff, a, r = _diff(old_text, new_text, rel)
         # Show the edited region with line numbers so the model can verify it. The text before
         # the first replacement is unchanged, so its offset is valid in the new text too.
         first = new_text.count("\n", 0, start) + 1
-        lines = new_text.splitlines()
+        lines = textio.printable(new_text).splitlines()
         lo, hi = max(1, first - 3), min(len(lines), first + args.new_string.count("\n") + 3)
         snippet = _numbered(lines[lo - 1 : hi], lo)
         created = not old_text
         summary = f"Created {rel}" if created else f"Updated {rel} (+{a} -{r})"
         return ToolResult(
             f"{summary}. Edited region:\n{snippet}", summary=summary, display={"kind": "diff", "diff": diff}
+        )
+
+
+def _encode_like(text: str, like: textio.Decoded, name: str, *, whole_file: bool = False) -> bytes | str:
+    """``text`` encoded the way the existing file is, or an error message (never a lossy write)."""
+    if not like.exact and whole_file and "\ufffd" in text:
+        return (
+            f"{name} is not valid UTF-8, and the new content contains U+FFFD replacement characters (how "
+            "read_file shows undecodable bytes). Writing them would destroy the original bytes. Edit the "
+            "file with ASCII-only edit_file changes, or convert it with a script."
+        )
+    if not like.exact and whole_file:
+        return text.encode("utf-8")  # a complete rewrite in valid text: plain UTF-8
+    try:
+        return textio.encode(text, like)
+    except UnicodeEncodeError as e:
+        bad = text[e.start : e.end]
+        return (
+            f"{name} is encoded as {like.encoding}, which can't represent {bad!r} in the new text. Use "
+            f"characters {like.encoding} supports, or convert the file to UTF-8 first."
         )
 
 
@@ -411,7 +527,7 @@ class Glob(Tool):
     rule_kind = "path"
 
     def permission(self, args: GlobInput, ctx: ToolContext) -> PermissionCheck:
-        return _read_check(ctx.resolve(args.path or "."), ctx, verb="Search")
+        return _read_check(ctx.resolve(args.path or "."), ctx, verb="Search", tool=self.name)
 
     def label(self, args: GlobInput) -> str:
         return f"glob({args.pattern}{', ' + args.path if args.path else ''})"
@@ -464,7 +580,7 @@ class Grep(Tool):
     rule_kind = "path"
 
     def permission(self, args: GrepInput, ctx: ToolContext) -> PermissionCheck:
-        return _read_check(ctx.resolve(args.path or "."), ctx, verb="Search")
+        return _read_check(ctx.resolve(args.path or "."), ctx, verb="Search", tool=self.name)
 
     def label(self, args: GrepInput) -> str:
         where = f", {args.glob}" if args.glob else (f", {args.path}" if args.path else "")
@@ -480,26 +596,37 @@ class Grep(Tool):
             # ripgrep syntax is close to Python's; reject clearly broken patterns early.
             if shutil.which("rg") is None:
                 return error(f"Invalid regular expression: {e}")
-        lines = await (
-            self._rg(args, base, ctx) if shutil.which("rg") else asyncio.to_thread(self._py, args, base, ctx)
-        )
-        if isinstance(lines, ToolResult):
-            return lines
-        if not lines:
-            return ToolResult(f"No matches for {args.pattern!r}.", summary="No matches")
         cap = max(1, args.max_results)
+        if shutil.which("rg"):
+            res = await self._rg(args, base, ctx, keep=cap * 4)
+        else:
+            stop = threading.Event()  # the thread can't be cancelled; tell it to stop instead
+            try:
+                res = await asyncio.to_thread(self._py, args, base, ctx, stop)
+            finally:
+                stop.set()
+        if isinstance(res, ToolResult):
+            return res
+        lines, stopped = res
+        if not lines:
+            note = " (the search stopped early; narrow the path)" if stopped else ""
+            return ToolResult(f"No matches for {args.pattern!r}{note}.", summary="No matches")
         body = "\n".join(lines[:cap])
-        if len(lines) > cap:
-            body += f"\n… {len(lines) - cap} more (refine the pattern or path)"
+        if len(lines) > cap or stopped:
+            more = f"{len(lines) - cap} more" if len(lines) > cap else "possibly more"
+            body += f"\n… {more}{' (search stopped early)' if stopped else ''} (refine the pattern or path)"
         unit = {"files_with_matches": "file", "content": "line", "count": "file"}[args.output_mode]
-        return ToolResult(body, summary=f"Found {len(lines)} {unit}{'s' if len(lines) != 1 else ''}")
+        plus = "+" if stopped else ""
+        return ToolResult(body, summary=f"Found {len(lines)}{plus} {unit}{'s' if len(lines) != 1 else ''}")
 
-    async def _rg(self, args: GrepInput, base: Path, ctx: ToolContext) -> list[str] | ToolResult:
+    async def _rg(
+        self, args: GrepInput, base: Path, ctx: ToolContext, keep: int
+    ) -> tuple[list[str], bool] | ToolResult:
         cmd = ["rg", "--color=never", "--no-messages", "--hidden", "--glob", "!.git"]
         if ctx.settings.permissions.protect_secrets and not base.is_file():
             for pat in SECRET_PATTERNS:  # --hidden would otherwise search .env and keys
                 cmd += ["--glob", f"!{pat}"]
-            for d in (".ssh", ".aws", ".gnupg"):
+            for d in sorted(SECRET_DIRS):
                 cmd += ["--glob", f"!{d}/"]
         if args.case_insensitive:
             cmd.append("-i")
@@ -515,40 +642,72 @@ class Grep(Tool):
                 cmd += ["-C", str(min(args.context_lines, 20))]
         cmd += ["-e", args.pattern, str(base)]
         proc = await asyncio.create_subprocess_exec(
-            *cmd, cwd=ctx.cwd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            *cmd,
+            cwd=ctx.cwd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=1 << 20,
         )
+        lines: list[str] = []
+        stopped = False
+
+        async def read() -> None:
+            nonlocal stopped
+            assert proc.stdout is not None
+            while raw := await proc.stdout.readline():
+                if len(lines) >= keep:  # enough to show: don't buffer a huge result in memory
+                    stopped = True
+                    return
+                lines.append(raw.decode(errors="replace").rstrip("\r\n"))
+
         try:
-            out, err = await asyncio.wait_for(proc.communicate(), timeout=60)
+            await asyncio.wait_for(read(), timeout=GREP_TIMEOUT_S)
         except TimeoutError:
-            proc.kill()
-            await proc.wait()
-            return error("grep timed out after 60s; narrow the path or pattern.")
-        if proc.returncode == 2 and err:
+            await _kill(proc)
+            return error(f"grep timed out after {GREP_TIMEOUT_S:.0f}s; narrow the path or pattern.")
+        except BaseException:
+            await _kill(proc)
+            raise
+        if stopped:
+            await _kill(proc)
+        err = b""
+        if proc.stderr is not None and not stopped:
+            with contextlib.suppress(Exception):
+                err = await asyncio.wait_for(proc.stderr.read(), timeout=5)
+        await proc.wait()
+        if proc.returncode == 2 and err and not lines:
             return error(f"ripgrep error: {err.decode(errors='replace').strip()[:500]}")
         root = str(ctx.root) + os.sep
-        return [ln.replace(root, "", 1) for ln in out.decode(errors="replace").splitlines()]
+        return [ln.replace(root, "", 1) for ln in lines], stopped
 
-    def _py(self, args: GrepInput, base: Path, ctx: ToolContext) -> list[str] | ToolResult:
+    def _py(
+        self, args: GrepInput, base: Path, ctx: ToolContext, stop: threading.Event | None = None
+    ) -> tuple[list[str], bool] | ToolResult:
         try:
             rx = re.compile(args.pattern, re.IGNORECASE if args.case_insensitive else 0)
         except re.error as e:
             return error(f"Invalid regular expression: {e}")
+        deadline = time.monotonic() + GREP_TIMEOUT_S
         if base.is_file():
-            files = [base]
+            files = iter([base])
         else:
             skip = ctx.settings.permissions.protect_secrets
-            files = [f for f in walk_files(base) if not (skip and looks_secret(f))]
+            files = (f for f in walk_files(base) if not (skip and looks_secret(f)))
         out: list[str] = []
         for f in files:
+            if (stop is not None and stop.is_set()) or time.monotonic() > deadline:
+                return out, True
             if args.glob and not glob_match(
                 args.glob, f.relative_to(base).as_posix() if f != base else f.name, basename_anywhere=True
             ):
                 continue
             try:
+                if f != base and f.stat().st_size > GREP_PY_MAX_FILE_BYTES:
+                    continue
                 with open(f, "rb") as fh:
                     if _is_binary(fh.read(4096)):
                         continue
-                text = f.read_text("utf-8", "replace").splitlines()
+                text = textio.printable(textio.read_text(f).text).splitlines()
             except OSError:
                 continue
             hits = [i for i, ln in enumerate(text) if rx.search(ln)]
@@ -569,5 +728,13 @@ class Grep(Tool):
                             sep = ":" if j == i or j in hits else "-"
                             out.append(f"{rel}{sep}{j + 1}{sep}{text[j][:400]}")
             if len(out) > args.max_results * 4:
-                break
-        return out
+                return out, True
+        return out, False
+
+
+async def _kill(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(proc.wait(), timeout=5)

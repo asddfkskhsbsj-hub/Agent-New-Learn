@@ -28,6 +28,7 @@ from typing import Any
 from rein.config import Settings
 from rein.core.messages import (
     Block,
+    Message,
     assistant_text,
     estimate_tokens,
     pending_tool_use_ids,
@@ -35,12 +36,53 @@ from rein.core.messages import (
 )
 from rein.core.prompts import COMPACTION_INSTRUCTIONS
 from rein.core.session import Session, SessionStore
-from rein.llm.base import ModelRequest, ModelResponse, Provider, complete
+from rein.llm.base import ContextOverflowError, ModelRequest, ModelResponse, Provider, complete
 from rein.models import ModelSpec, get_model
 
 log = logging.getLogger(__name__)
 
 NEVER_CLEAR = ["todo_write", "exit_plan_mode", "memory_save"]
+SHRUNK_TEXT_CHARS = 4_000  # per user-side block, when the window itself no longer fits
+
+
+def _clip(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    head, tail = int(limit * 0.75), int(limit * 0.2)
+    return f"{text[:head]}\n[... {len(text) - head - tail:,} characters omitted for the summary ...]\n{text[-tail:]}"
+
+
+def _shrink_block(b: Block, limit: int) -> Block:
+    t = b.get("type")
+    if t == "text":
+        return {**b, "text": _clip(str(b.get("text", "")), limit)}
+    if t in ("image", "document"):
+        return {"type": "text", "text": f"[{t} omitted for the summary]"}
+    if t == "tool_result":
+        c = b.get("content")
+        if isinstance(c, str):
+            return {**b, "content": _clip(c, limit)}
+        return {**b, "content": [_shrink_block(x, limit) for x in c or [] if isinstance(x, dict)] or "(omitted)"}
+    if t == "search_result":
+        return {**b, "content": [_shrink_block(x, limit // 2) for x in b.get("content") or []]}
+    return b
+
+
+def shrink_for_summary(messages: list[Message], limit: int = SHRUNK_TEXT_CHARS) -> list[Message]:
+    """A smaller copy of the window for a summarization request that didn't fit.
+
+    Only user-side content is clipped (tool results, pasted text, images): it is the bulk of a long
+    window, and assistant turns stay byte-identical, so their thinking blocks remain valid.
+    """
+    out: list[Message] = []
+    for m in messages:
+        c = m.get("content")
+        if m.get("role") == "user" and isinstance(c, list):
+            m = {**m, "content": [_shrink_block(b, limit) if isinstance(b, dict) else b for b in c]}
+        elif m.get("role") == "user" and isinstance(c, str):
+            m = {**m, "content": _clip(c, limit)}
+        out.append(m)
+    return out
 
 
 @dataclasses.dataclass(slots=True)
@@ -163,18 +205,28 @@ class ContextManager:
         return CompactionResult(True, "server", summary=str(block.get("content") or ""), response=resp)
 
     async def _client(self, base: ModelRequest, instr: str) -> CompactionResult:
-        req = dataclasses.replace(
-            base,
-            messages=[*base.messages, user_message(instr)],
-            context_editing=None,
-            max_tokens=16_000,
-            allow_fallbacks=False,
-            purpose="compaction",
-        )
-        try:
-            resp = await complete(self.provider, req)
-        except Exception as e:
-            return CompactionResult(False, "client", error=str(e))
+        resp: ModelResponse | None = None
+        for shrink in (False, True):
+            # A window that no longer fits can't be summarized as it is: retry with clipped tool output.
+            window = shrink_for_summary(base.messages) if shrink else base.messages
+            req = dataclasses.replace(
+                base,
+                messages=[*window, user_message(instr)],
+                context_editing=None,
+                max_tokens=16_000,
+                allow_fallbacks=False,
+                purpose="compaction",
+            )
+            try:
+                resp = await complete(self.provider, req)
+                break
+            except ContextOverflowError as e:
+                if shrink:
+                    return CompactionResult(False, "client", error=str(e))
+                log.warning("the window is too large to summarize as is; retrying with clipped tool output")
+            except Exception as e:
+                return CompactionResult(False, "client", error=str(e))
+        assert resp is not None
         summary = assistant_text(resp.content).strip()
         if not summary or resp.stop_reason not in ("end_turn", "stop_sequence"):
             return CompactionResult(

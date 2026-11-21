@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 
@@ -57,6 +58,23 @@ def outputs_dir(root: Path) -> Path:
     d = project_state_dir(root) / "outputs"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def expand_user(raw: str) -> Path | None:
+    """``raw`` with a leading ``~`` or ``~user`` expanded; None when it can't be resolved.
+
+    ``Path.expanduser`` raises ``RuntimeError`` for ``~-``, ``~+`` (bash's OLDPWD/PWD) and unknown
+    users; callers that vet paths must treat those as "unknown location", never as relative paths.
+    """
+    if not raw.startswith("~"):
+        return Path(raw)
+    head = re.split(r"[/\\]", raw, maxsplit=1)[0]
+    if head == "~":
+        return Path.home() / raw[2:] if len(raw) > 1 else Path.home()
+    if not re.fullmatch(r"~[A-Za-z0-9_][A-Za-z0-9_.\-]*", head):
+        return None  # ~-, ~+, ~1: directory-stack forms
+    expanded = os.path.expanduser(raw)
+    return None if expanded.startswith("~") else Path(expanded)
 
 
 def is_within(path: Path, root: Path) -> bool:

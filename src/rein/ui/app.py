@@ -19,6 +19,7 @@ from rich.table import Table
 from rich.text import Text
 
 import rein
+from rein import textio
 from rein.config import Settings
 from rein.core import events as E
 from rein.core.messages import Block, blocks, text_block
@@ -39,6 +40,7 @@ from rein.ui.theme import ELBOW, MODE_CYCLE, THEME
 
 log = logging.getLogger(__name__)
 _MENTION = re.compile(r"(?:^|(?<=\s))@([^\s]+)")
+_MENTION_MAX_BYTES = 400_000  # enough for the 100,000 characters attached, in any encoding
 
 
 def provider_label(model: str, settings: Settings) -> str:
@@ -105,6 +107,8 @@ class ReinApp:
     # ------------------------------------------------------------------ session
 
     def use_session(self, session: Session) -> None:
+        if getattr(self, "agent", None) is not None:
+            self.agent.detach()  # the old agent must not save later mode changes into its session
         self.session = session
         self.agent = self.rt.agent_for(session, approver=self.approve)
         self.last_usage = None
@@ -209,17 +213,24 @@ class ReinApp:
                 )
                 self.console.print(Text(f"  {ELBOW}  attached image {rel}", style="dim"))
             else:
-                content = p.read_text("utf-8", "replace")
+                with open(p, "rb") as f:
+                    if textio.looks_binary(f.read(8192)):
+                        self.console.print(Text(f"  {ELBOW}  not attached: {rel} is a binary file", style="warn"))
+                        continue
+                # Bounded read: a multi-gigabyte log must not be loaded to show 100,000 characters.
+                content = textio.printable(textio.read_text(p, limit=_MENTION_MAX_BYTES).text)
                 clipped = content[:100_000]
+                truncated = len(content) > len(clipped) or p.stat().st_size > _MENTION_MAX_BYTES
                 attached.append(
                     text_block(
                         f'<file path="{rel}">\n{clipped}\n</file>'
-                        + ("\n(file truncated at 100,000 characters)" if len(content) > len(clipped) else "")
+                        + ("\n(file truncated at 100,000 characters)" if truncated else "")
                     )
                 )
-                self.agent.files.record(p)  # counts as read: edits can follow immediately
+                if not truncated:
+                    self.agent.files.record(p)  # counts as read: edits can follow immediately
                 self.console.print(
-                    Text(f"  {ELBOW}  attached {rel} ({content.count(chr(10)) + 1} lines)", style="dim")
+                    Text(f"  {ELBOW}  attached {rel} ({clipped.count(chr(10)) + 1} lines)", style="dim")
                 )
         return [*attached, text_block(text)]
 
