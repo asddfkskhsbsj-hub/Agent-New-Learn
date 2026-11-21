@@ -64,7 +64,8 @@ protect_secrets = true           # ask before reading/editing .env, keys, creden
 [shell]
 timeout_s = 120
 max_timeout_s = 600
-# shell = "/bin/zsh"
+# shell = "/bin/zsh"            # default: $SHELL if bash/zsh, else /bin/bash; on Windows, Git Bash
+# shell = "C:/Program Files/Git/bin/bash.exe"   # Windows: set this if Git Bash isn't found
 scrub_env = true                 # remove provider API keys from the environment of commands the agent runs
 
 [web]                            # Anthropic server-side tools (Claude models only; no extra API keys)

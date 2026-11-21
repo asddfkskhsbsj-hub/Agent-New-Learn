@@ -9,6 +9,7 @@ conversation instead (mid-conversation system messages or reminder blocks).
 
 from __future__ import annotations
 
+import os
 import platform
 import subprocess
 import time
@@ -229,6 +230,13 @@ def build_system_prompt(pc: PromptContext) -> list[Block]:
         f"Project root: {pc.root}",
         f"Git repository: {_git_summary(pc.root)}",
         f"Platform: {platform.system().lower()} {platform.release()}",
+        *(
+            [
+                "Shell: the bash tool runs Git Bash: use POSIX shell syntax (paths like /c/Users/... or C:/...)."
+            ]
+            if os.name == "nt"
+            else []
+        ),
         f"Session date: {pc.date}",
         f"Model: {pc.model}",
         "</environment>",

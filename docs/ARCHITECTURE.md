@@ -225,7 +225,29 @@ queued before it, and yields nothing else until the approver returns.
 simple commands; command substitution, process substitution and heredocs make the whole command opaque.
 `is_read_only` strips redirections (writes to files are not read-only; `2>&1` and `/dev/null` are fine),
 rejects `VAR=` prefixes, and knows the unsafe flags of otherwise-safe tools (`sed -i`, `find -delete`,
-`sort -o`, `git branch -D`, `git diff --output`). Only the unsafe parts are matched against rules.
+`sort -o`, `git branch -D`, `git diff --output`, `grep -d recurse`, `date -f`, `tree --fromfile`). For
+commands that print file contents, every file operand is vetted like a `read_file` path: an operand with a
+shell expansion the classifier can't evaluate (`$VAR`, a backtick, `{a,b}`, `~-`/`~+`) is unknown and needs
+approval; a glob is expanded (hidden files included) and every match must pass the secret and workspace
+checks, so `cat .e*` can't read `.env`; secret names match case-insensitively. A `cd` is followed only to a
+plain path. jq filters that read the environment (`env`, `$ENV`) or load files need approval. Only the unsafe
+parts are matched against rules.
+
+**Shell execution.** Each call runs `bash -c` with an `EXIT` trap that records the final working directory
+(it fires after `exit N` too, and keeps the exit status). On POSIX the child gets its own session and the
+process group is terminated on timeout or interrupt; on Windows the shell is Git Bash (found next to
+`git.exe` or in the usual install locations, never the WSL launcher), started in a new process group and
+ended with `taskkill /T`, so its children die with it. Output is decoded as UTF-8, else in the system or OEM
+code page.
+
+**Protected paths.** Writes into `.git/` (git config can run programs on `git status`), `.rein/` (config,
+hooks, permission grants) and `.mcp.json` (servers start at launch) carry a warning, which keeps
+accept-edits mode from approving them silently.
+
+**Encodings.** `rein.textio` decodes a file with the first codec that fits strictly (BOM, UTF-8, the
+system code page) and edits write it back in the same codec. A file that fits none keeps its bytes through
+`surrogateescape`; only ASCII-only edits are allowed on it, and nothing with lone surrogates reaches the
+transcript.
 
 ## 8. Long-term memory
 
@@ -315,6 +337,8 @@ The UI is an inline REPL, so the terminal's scrollback remains the transcript.
 | Refusal | No tools run, partial output discarded, `Refusal` event (category, explanation); server-side fallbacks usually prevent it |
 | Output limit mid tool call | Call not executed; error result asks for smaller calls |
 | Tool exception / invalid input / unknown tool / failure in validation, permission check or approval | Error result to the model; the loop continues |
+| File not in UTF-8 | Edited in its own encoding; an edit that can't be written losslessly is refused |
+| Compaction fails | Not retried on every tool round of the turn; a window too large to summarize is retried with clipped tool output |
 | Crash or bug mid tool round | Dangling calls are answered on the way out and again at the start of the next turn |
 | User interrupt | Task cancelled; dangling calls answered; next turn starts with an interruption note quoting the partial reply |
 | Shell timeout / interrupt | Process group terminated, then killed |

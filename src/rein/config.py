@@ -92,7 +92,7 @@ class PermissionsConfig(_Model):
 class ShellConfig(_Model):
     timeout_s: float = 120.0
     max_timeout_s: float = 600.0
-    shell: str | None = None  # default: $SHELL if bash/zsh, else /bin/bash
+    shell: str | None = None  # default: $SHELL if bash/zsh, else /bin/bash; on Windows, Git Bash
     # Remove provider API keys (ANTHROPIC_API_KEY, OPENAI_API_KEY, ...) from the environment
     # of commands the agent runs, so `printenv` or a prompt-injected script can't read them.
     scrub_env: bool = True

@@ -182,7 +182,8 @@ Typing while the agent works is captured and pre-filled into your next prompt.
 is replaced with what you type after the command. An optional front-matter `description:` shows in `/help`.
 
 **Permission modes:** `default` asks before side effects; `accept-edits` applies file edits inside the project
-without asking; `plan` allows read-only tools only, and the agent presents a plan via `exit_plan_mode` for you
+without asking (except edits to `.git/`, `.rein/` and `.mcp.json`, which can make programs run later and
+always ask); `plan` allows read-only tools only, and the agent presents a plan via `exit_plan_mode` for you
 to approve (switching to accept-edits or default); `bypass` asks for nothing (deny rules still apply).
 
 ### Headless mode
@@ -287,11 +288,13 @@ write, and anything unparseable counts as a write); read-only connections are re
 too (SQLite `mode=ro` + `query_only`, PostgreSQL/MySQL read-only transactions); reads always roll back;
 writes need a writable connection and approval.
 
-**Tools.** `read_file` (line numbers, ranges, images, PDFs), `write_file`/`edit_file` (must read first,
-refuse if the file changed on disk since, atomic writes, CRLF preserved, diff previews, near-miss hints),
-`glob`/`grep` (gitignore-aware, ripgrep with a Python fallback), `bash` (fresh shell per call with the working
-directory carried over, process-group kill on timeout or interrupt, closed stdin, head/tail capture with
-the full log spilled to disk), `todo_write`, `exit_plan_mode`, `task` (sub-agents), plus SQL, knowledge,
+**Tools.** `read_file` (line numbers, ranges, images, PDFs; large files are streamed), `write_file`/`edit_file`
+(must read first, refuse if the file changed on disk since, atomic writes, CRLF preserved, diff previews,
+near-miss hints; a file keeps its encoding — UTF-8, BOM, UTF-16 or the system code page such as cp932 — and an
+edit that can't be written losslessly is refused, never applied with replacement characters),
+`glob`/`grep` (gitignore-aware, ripgrep with a bounded Python fallback), `bash` (fresh shell per call with the
+working directory carried over, process-tree kill on timeout or interrupt, closed stdin, head/tail capture with
+the full log spilled to disk; Git Bash on Windows), `todo_write`, `exit_plan_mode`, `task` (sub-agents), plus SQL, knowledge,
 memory, **MCP** tools from any configured server (stdio or streamable HTTP, Claude-Code-compatible
 `.mcp.json`), and Anthropic's **server-side web search and web fetch**. Read-only calls run in parallel.
 
@@ -381,13 +384,14 @@ pytest -q
 make check                       # ruff, mypy and the test suite
 ```
 
-The suite (240 tests) runs offline in about 20 seconds. Most tests drive the real agent loop with a scripted
+The suite (317 tests) runs offline in about 20 seconds. Most tests drive the real agent loop with a scripted
 `FakeProvider`; `tests/test_anthropic_provider.py` drives the real Anthropic SDK against a mocked HTTP
 transport with hand-built SSE streams (request bodies and beta headers per model, stream parsing, cost
 accounting across fallback and compaction hops, retries, mid-stream errors, feature renegotiation);
 `tests/test_openai_compat.py` does the same for the OpenAI-compatible providers (per-provider request
 shapes, DeepSeek reasoning echo, Gemini thought signatures, negotiation, retries, error mapping, and full
-agent tool rounds through the router); `tests/test_review_fixes.py` pins the defects found in review;
+agent tool rounds through the router); `tests/test_review_fixes.py` and `tests/test_review2.py` pin the
+defects found in the two external reviews ([REVIEW.md](REVIEW.md), [REVIEW-2.md](REVIEW-2.md));
 `tests/test_mcp.py` talks to a real MCP server over stdio; `tests/test_tui.py` runs the `rein` binary in a
 pseudo-terminal and checks the rendered screen through a VT100 emulator. `REIN_FAKE_SCRIPT=script.json`
 runs the TUI against a scripted model for demos and manual testing.
@@ -424,7 +428,9 @@ model and an async `run`) and registering them on `runtime.registry` before crea
 - DeepSeek's vision support isn't enabled by default (its image input format wasn't verified); set
   `[models."deepseek-flash"] vision = true` to try it.
 - No OS-level sandbox: run rein in a container or VM for untrusted work, as with any coding agent.
-- Windows is best-effort (the shell tool assumes POSIX; use WSL).
+- Windows runs natively, with two requirements: the `bash` tool uses **Git Bash** (install Git for Windows, or
+  point `shell.shell` at a `bash.exe`), and `ripgrep` is recommended (the Python grep fallback is slower).
+  The pseudo-terminal TUI test is skipped on Windows; the rest of the suite is platform-neutral.
 - Vector search is exact brute force over a cached matrix: fine up to a few hundred thousand chunks; swap
   in an ANN index beyond that.
 - The default Voyage model name (`voyage-4`) is configurable; check it against Voyage's current docs.
