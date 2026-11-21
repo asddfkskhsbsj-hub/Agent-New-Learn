@@ -1,0 +1,104 @@
+import os
+import shutil
+from pathlib import Path
+
+import pytest
+
+from rein.config import RagConfig, Settings
+from rein.core.permissions import PermissionEngine
+from rein.core.session import Session
+from rein.rag.chunking import chunk_document
+from rein.rag.embeddings import HashEmbedder
+from rein.rag.knowledge import KnowledgeBase, fts_query
+from rein.tools.base import FileTracker, Services, ToolContext
+from rein.tools.knowledge import KnowledgeSearch, KnowledgeSearchInput
+
+EXAMPLES = Path(__file__).resolve().parent.parent / "examples" / "knowledge"
+
+
+def test_markdown_chunks_keep_heading_path_and_lines():
+    text = "# Guide\nintro\n\n## Install\nstep one\n\nstep two\n\n## Usage\nrun it\n"
+    chunks = chunk_document(Path("g.md"), text, target_tokens=400)
+    headings = [c.heading for c in chunks]
+    assert headings == ["Guide", "Guide > Install", "Guide > Usage"]
+    install = chunks[1]
+    assert install.start_line == 4 and "step two" in install.text
+    assert text.splitlines()[install.start_line - 1] == "## Install"
+
+
+def test_code_chunks_split_at_definitions():
+    src = "import os\n\n" + "\n".join(f"def f{i}():\n" + "    x = 1\n" * 60 for i in range(4))
+    chunks = chunk_document(Path("m.py"), src, target_tokens=200)
+    assert len(chunks) >= 3
+    assert all(c.text.lstrip().startswith(("def ", "import")) for c in chunks)
+    assert chunks[1].heading.startswith("def f")
+
+
+def test_fts_query_is_safe():
+    assert fts_query('what is "the" retry-policy? DROP TABLE') == '"retry" OR "policy" OR "drop" OR "table"'
+    assert fts_query("?? !!") is None
+
+
+@pytest.fixture
+def kb_root(tmp_path):
+    shutil.copytree(EXAMPLES, tmp_path / "docs")
+    return tmp_path
+
+
+@pytest.mark.parametrize("embedder", [None, HashEmbedder()], ids=["bm25", "hybrid"])
+async def test_index_is_incremental_and_search_finds_the_right_section(kb_root, embedder):
+    kb = KnowledgeBase(kb_root, RagConfig(paths=["docs"]), embedder, db_path=kb_root / "kb.db")
+    rep = await kb.index()
+    assert rep.added == 3 and rep.chunks > 5 and rep.errors == []
+    assert rep.embedded == (rep.chunks if embedder else 0)
+    again = await kb.index()
+    assert (again.added, again.updated, again.unchanged) == (0, 0, 3)
+    hits = await kb.search("how many attempts does the tax provider retry get?", 3)
+    assert any("architecture.md" in h.path and "Retry policy" in h.heading for h in hits)
+    lag = await kb.search("kafka consumer lag replicas", 2)
+    assert lag[0].path.endswith("runbook.md") and "Kafka consumer lag" in lag[0].heading
+    # modify + delete
+    f = kb_root / "docs" / "api.md"
+    f.write_text(f.read_text() + "\n## Webhooks\nWe send invoice.finalized webhooks.\n")
+    os.utime(f, (1e9, 2e9))
+    rep = await kb.index()
+    assert rep.updated == 1
+    assert (await kb.search("invoice.finalized webhooks", 1))[0].path.endswith("api.md")
+    (kb_root / "docs" / "runbook.md").unlink()
+    assert (await kb.index()).removed == 1
+    assert all(not h.path.endswith("runbook.md") for h in await kb.search("consumer lag", 5))
+    kb.close()
+
+
+async def test_knowledge_tool_returns_citable_search_results(kb_root):
+    kb = KnowledgeBase(kb_root, RagConfig(paths=["docs"]), None, db_path=kb_root / "kb.db")
+    await kb.index()
+    s = Settings()
+    ctx = ToolContext(
+        root=kb_root,
+        settings=s,
+        session=Session("s", str(kb_root), "m", 0.0),
+        files=FileTracker(),
+        services=Services(knowledge=kb),
+        permissions=PermissionEngine(s, kb_root, persist=False),
+    )
+    res = await KnowledgeSearch().run(KnowledgeSearchInput(query="token expiry rotation"), ctx)
+    assert isinstance(res.content, list) and res.content
+    for b in res.content:  # a tool_result with search results must contain only search results
+        assert b["type"] == "search_result" and b["citations"] == {"enabled": True}
+        assert b["source"].startswith("docs/") and "#L" in b["source"]
+        assert all(c["type"] == "text" and c["text"] for c in b["content"])
+    empty = await KnowledgeSearch().run(KnowledgeSearchInput(query="zebra unicorn"), ctx)
+    assert isinstance(empty.content, str) and "No relevant passages" in empty.content
+    kb.close()
+
+
+async def test_embedding_model_change_triggers_reembedding(kb_root):
+    kb = KnowledgeBase(kb_root, RagConfig(paths=["docs"]), HashEmbedder(256), db_path=kb_root / "kb.db")
+    await kb.index()
+    kb.close()
+    kb2 = KnowledgeBase(kb_root, RagConfig(paths=["docs"]), HashEmbedder(128), db_path=kb_root / "kb.db")
+    assert kb2.stats()["embedded"] == 0
+    rep = await kb2.index()
+    assert rep.embedded == kb2.stats()["chunks"]
+    kb2.close()

@@ -1,0 +1,8 @@
+# Demo project: `cd examples && rein`
+[rag]
+paths = ["knowledge"]
+
+[sql.connections.shop]
+url = "sqlite:///shop.db"
+description = "Demo e-commerce store: customers, products, orders, order_items (2025-2026)"
+read_only = true

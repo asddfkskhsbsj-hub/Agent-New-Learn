@@ -1,0 +1,29 @@
+# Working on rein
+
+rein is a terminal agent harness for Claude and OpenAI-compatible APIs (OpenAI, Gemini, DeepSeek, ...). Source in `src/rein/`, tests in `tests/`, design notes in
+`docs/ARCHITECTURE.md`.
+
+## Commands
+- Install for development: `pip install -e ".[dev]"`
+- Tests: `pytest -q` (offline, ~20 s). TUI test only: `pytest -m tui`.
+- Lint and format: `ruff check src tests examples` and `ruff format src tests examples`
+- Type check: `mypy` (configured in pyproject.toml; keep it clean). Everything at once: `make check`.
+- Run against a scripted model (no API key): `REIN_FAKE_SCRIPT=path/to/script.json rein`
+
+## Rules that keep the harness correct
+- The transcript is append-only. Never edit, reorder or delete earlier messages, the system prompt or the tool
+  list of a running session; append system messages or reminder blocks instead (see ARCHITECTURE.md §3).
+- Every `tool_use` must get a `tool_result` in the next user message, including on errors and interrupts.
+- The core (`core/`, `llm/`, `tools/`) never prints or reads input: emit events; ask through the approver.
+- Tool results must not mix `search_result` blocks with other block types.
+- Request shapes live in `llm/anthropic_provider.py` and `llm/openai_compat.py`, provider quirks in
+  `providers.py` profiles, per-model capabilities and prices in `models.py`; when an API changes, update them
+  and the mocked-transport tests (`tests/test_anthropic_provider.py`, `tests/test_openai_compat.py`).
+- Never put API keys in `os.environ` or logs; read them through `rein.credentials.Credentials`.
+- The bash classifier's read-only verdict bypasses approval (also in plan mode and sub-agents): when adding
+  a safe command, check it can't execute programs or write files through any option.
+
+## Conventions
+- Python 3.11+, type hints throughout, pydantic for tool inputs and config.
+- New tools: subclass `tools.base.Tool`, register them in `runtime._build_registry`, add tests.
+- Keep user-facing text short and concrete; tool descriptions say when to call the tool.

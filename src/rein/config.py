@@ -1,0 +1,367 @@
+"""Layered configuration.
+
+Precedence (later wins): built-in defaults < ``~/.rein/config.toml`` <
+``<project>/.rein/config.toml`` (committed) < ``<project>/.rein/config.local.toml``
+(personal) < environment variables < CLI flags.
+
+Dicts merge recursively. Permission rule lists and hooks *accumulate* across
+layers (a project can add rules without erasing the user's); every other list
+is replaced by the later layer.
+
+"Environment variables" means the process environment first, then ``.env``
+files (see :mod:`rein.credentials`), so ``REIN_MODEL=deepseek-flash`` can live
+next to the API key in ``.env``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import tomllib
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+from rein.paths import project_state_dir, rein_home
+
+Effort = Literal["low", "medium", "high", "xhigh", "max"]
+PermissionMode = Literal["default", "accept-edits", "plan", "bypass"]
+
+
+class _Model(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class ModelConfig(_Model):
+    # Any model id: "claude-opus-5-5", "gpt-5.4-mini", "gemini-3.8-flash", "deepseek-flash", or
+    # "<provider>/<model>" for OpenRouter, Ollama and [providers.<name>] endpoints.
+    name: str = "claude-opus-5-5"
+    # Opus 5.5 defaults to "medium" server-side; we always send effort explicitly
+    # so behaviour doesn't drift when the API default changes.
+    effort: Effort = "medium"
+    max_tokens: int = 64_000  # thinking counts toward this; 64K suits long agentic turns
+    # "updates": progress notes between tool calls come back as readable text
+    # while raw reasoning stays hidden. "summarized" also returns reasoning summaries.
+    thinking_display: Literal["updates", "summarized", "omitted"] = "updates"
+    # Cheap model for bulk background work (memory extraction, contextual retrieval).
+    # None: the main model's provider picks (claude-haiku-5-5, gpt-5.4-nano, gemini-3.5-flash-lite,
+    # deepseek-flash), so background work never goes to a provider you didn't choose.
+    small_model: str | None = None
+    # Server-side refusal fallbacks ("default" = API picks the model per category).
+    fallbacks: Literal["default", "off"] = "default"
+
+
+class ApiConfig(_Model):
+    base_url: str | None = None  # Anthropic API base URL (gateways); see also [providers.*]
+    timeout_s: float = 600.0
+    max_retries: int = 4
+    # Master switch for beta features. Individual betas also auto-disable for the
+    # session if the API rejects them (see rein.llm.anthropic_provider.Features).
+    betas: bool = True
+    thinking_mismatch: Literal["drop_block", "error"] = "drop_block"
+    eager_input_streaming: Literal["auto", "on", "off"] = "auto"
+    cache_ttl: Literal["5m", "1h"] = "5m"
+
+
+class ContextConfig(_Model):
+    # Effective context budget. Models have 1M windows, but cost and quality both
+    # favour a smaller working set; raise this deliberately.
+    budget_tokens: int = 200_000
+    compact_at: float = Field(default=0.8, gt=0.1, le=0.98)
+    compaction: Literal["auto", "server", "client", "off"] = "auto"
+    compaction_instructions: str | None = None
+    clear_tool_results: bool = True  # server-side context editing (never breaks thinking)
+    clear_trigger_tokens: int = 120_000
+    keep_tool_uses: int = 6
+    clear_at_least_tokens: int = 20_000
+    tool_result_max_chars: int = 40_000
+    max_turns: int = 100  # model calls per user message
+
+
+class PermissionsConfig(_Model):
+    mode: PermissionMode = "default"
+    allow: list[str] = Field(default_factory=list)
+    deny: list[str] = Field(default_factory=list)
+    additional_dirs: list[str] = Field(default_factory=list)
+    protect_secrets: bool = True  # ask before reading .env, keys, credentials
+
+
+class ShellConfig(_Model):
+    timeout_s: float = 120.0
+    max_timeout_s: float = 600.0
+    shell: str | None = None  # default: $SHELL if bash/zsh, else /bin/bash
+    # Remove provider API keys (ANTHROPIC_API_KEY, OPENAI_API_KEY, ...) from the environment
+    # of commands the agent runs, so `printenv` or a prompt-injected script can't read them.
+    scrub_env: bool = True
+
+
+class WebConfig(_Model):
+    search: bool = True  # Anthropic server-side web search
+    fetch: bool = True  # Anthropic server-side web fetch (only URLs already in context)
+    max_uses: int = 8
+    allowed_domains: list[str] = Field(default_factory=list)
+    blocked_domains: list[str] = Field(default_factory=list)
+
+
+class RagConfig(_Model):
+    paths: list[str] = Field(default_factory=list)  # project-relative dirs/files to index
+    auto_index: bool = True  # incrementally refresh at startup (in the background)
+    embeddings: Literal["auto", "voyage", "fastembed", "openai-compatible", "hash", "none"] = "auto"
+    embedding_model: str | None = None
+    embedding_base_url: str | None = None  # for openai-compatible servers (Ollama, vLLM, ...)
+    chunk_tokens: int = 450
+    chunk_overlap_tokens: int = 60
+    top_k: int = 6
+    contextual: bool = False  # Anthropic "contextual retrieval" (small model per chunk)
+    max_file_kb: int = 2048
+    exclude: list[str] = Field(default_factory=list)
+
+
+class MemoryConfig(_Model):
+    enabled: bool = True
+    auto_recall: bool = True
+    recall_k: int = 5
+    auto_extract: bool = True
+    extract_every_turns: int = 4
+    core_limit: int = 12  # pinned/high-importance memories placed in the system prompt
+
+
+class SqlConnection(_Model):
+    url: str
+    read_only: bool = True
+    description: str = ""
+    max_rows: int = 200
+    timeout_s: float = 30.0
+
+
+class SqlConfig(_Model):
+    connections: dict[str, SqlConnection] = Field(default_factory=dict)
+
+
+class HookConfig(_Model):
+    event: Literal["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"]
+    command: str
+    matcher: str = ""  # regex on tool name (tool events only); empty = all
+    timeout_s: float = 30.0
+
+    @field_validator("matcher")
+    @classmethod
+    def _valid_regex(cls, v: str) -> str:
+        if v:
+            try:
+                re.compile(v)
+            except re.error as e:
+                raise ValueError(f"invalid regular expression {v!r}: {e}") from e
+        return v
+
+
+class SubagentConfig(_Model):
+    model: str | None = None  # None = same model as the main loop
+    effort: Effort = "low"
+    max_turns: int = 40
+    max_parallel: int = 4
+
+
+class UiConfig(_Model):
+    code_theme: str = "monokai"
+    verbose: bool = False
+    show_thinking: bool = True  # render thinking/progress blocks
+    spinner_verbs: list[str] = Field(
+        default_factory=lambda: ["Thinking", "Reasoning", "Pondering", "Working", "Considering", "Mulling"]
+    )
+
+
+class McpConfig(_Model):
+    enabled: bool = True
+    connect_timeout_s: float = 20.0
+    call_timeout_s: float = 120.0
+
+
+class ProviderConfig(_Model):
+    """``[providers.<name>]``: adjust a built-in provider or declare an OpenAI-compatible endpoint."""
+
+    kind: Literal["anthropic", "openai"] | None = None  # wire protocol; custom endpoints default to openai
+    base_url: str | None = None
+    api_key_env: str | None = None  # variable (environment or .env) holding the key; "" = none needed
+    headers: dict[str, str] = Field(default_factory=dict)  # values support ${VAR}
+    extra_body: dict[str, Any] = Field(default_factory=dict)  # merged into every request body
+    default_model: str | None = None
+    small_model: str | None = None
+    timeout_s: float | None = None
+    max_retries: int | None = None
+    json_schema: bool | None = None  # supports response_format json_schema
+    echo_reasoning: bool | None = None  # needs reasoning_content sent back
+    max_tokens_param: Literal["max_tokens", "max_completion_tokens"] | None = None
+    # Defaults for this provider's models that have no [models.*] entry.
+    context_window: int | None = None
+    max_output: int | None = None
+    vision: bool | None = None
+
+
+class ModelOverride(_Model):
+    """``[models."<id>"]``: add a model to the catalog or correct an entry (prices change often)."""
+
+    provider: str | None = None
+    context_window: int | None = None
+    max_output: int | None = None
+    price_in: float | None = None  # USD per million input tokens
+    price_out: float | None = None
+    cache_read_mult: float | None = None  # cached input price relative to price_in
+    vision: bool | None = None
+    reasoning: bool | None = None  # OpenAI-compatible: send reasoning_effort
+    thinking: Literal["always", "default_on", "explicit", "budget", "none"] | None = None
+    effort_levels: list[Effort] | None = None
+
+
+class Settings(_Model):
+    model: ModelConfig = Field(default_factory=ModelConfig)
+    api: ApiConfig = Field(default_factory=ApiConfig)
+    context: ContextConfig = Field(default_factory=ContextConfig)
+    permissions: PermissionsConfig = Field(default_factory=PermissionsConfig)
+    shell: ShellConfig = Field(default_factory=ShellConfig)
+    web: WebConfig = Field(default_factory=WebConfig)
+    rag: RagConfig = Field(default_factory=RagConfig)
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    sql: SqlConfig = Field(default_factory=SqlConfig)
+    hooks: list[HookConfig] = Field(default_factory=list)
+    subagent: SubagentConfig = Field(default_factory=SubagentConfig)
+    ui: UiConfig = Field(default_factory=UiConfig)
+    mcp: McpConfig = Field(default_factory=McpConfig)
+    providers: dict[str, ProviderConfig] = Field(default_factory=dict)
+    models: dict[str, ModelOverride] = Field(default_factory=dict)
+
+
+class ConfigError(Exception):
+    pass
+
+
+_ACCUMULATE = {
+    ("permissions", "allow"),
+    ("permissions", "deny"),
+    ("permissions", "additional_dirs"),
+    ("hooks",),
+}
+
+
+def _merge(base: dict[str, Any], over: dict[str, Any], path: tuple[str, ...] = ()) -> dict[str, Any]:
+    out = dict(base)
+    for k, v in over.items():
+        p = (*path, k)
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _merge(out[k], v, p)
+        elif p in _ACCUMULATE and isinstance(v, list) and isinstance(out.get(k), list):
+            out[k] = [*out[k], *(x for x in v if x not in out[k])]
+        else:
+            out[k] = v
+    return out
+
+
+def _read_toml(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"{path}: {e}") from e
+
+
+Lookup = Callable[[str], "str | None"]
+
+_FALSY = {"", "0", "false", "no", "off"}
+
+
+def _env_layer(env: Lookup) -> dict[str, Any]:
+    layer: dict[str, Any] = {}
+    if m := env("REIN_MODEL"):
+        layer.setdefault("model", {})["name"] = m
+    if sm := env("REIN_SMALL_MODEL"):
+        layer.setdefault("model", {})["small_model"] = sm
+    if e := env("REIN_EFFORT"):
+        layer.setdefault("model", {})["effort"] = e
+    if pm := env("REIN_PERMISSION_MODE"):
+        layer.setdefault("permissions", {})["mode"] = pm
+    if (nb := env("REIN_NO_BETAS")) is not None and nb.strip().lower() not in _FALSY:
+        layer.setdefault("api", {})["betas"] = False
+    return layer
+
+
+def config_files(project_root: Path) -> list[Path]:
+    return [
+        rein_home() / "config.toml",
+        project_root / ".rein" / "config.toml",
+        project_root / ".rein" / "config.local.toml",
+    ]
+
+
+def load_settings(
+    project_root: Path, overrides: dict[str, Any] | None = None, *, env: Lookup | None = None
+) -> Settings:
+    """``env`` resolves environment variables (default: ``os.environ``; the runtime passes
+    :meth:`rein.credentials.Credentials.get` so ``.env`` files count too)."""
+    data: dict[str, Any] = {}
+    for f in config_files(project_root):
+        data = _merge(data, _read_toml(f))
+    data = _merge(data, _env_layer(env or os.environ.get))
+    data = _merge(data, _granted_permissions(project_root))
+    if overrides:
+        data = _merge(data, overrides)
+    try:
+        return Settings.model_validate(data)
+    except ValidationError as e:
+        raise ConfigError(f"invalid configuration:\n{e}") from e
+
+
+# ---------------------------------------------------------------------------
+# "Always allow" grants made interactively are machine-written JSON, kept apart
+# from the hand-edited TOML so we never rewrite a user's comments/formatting.
+
+
+def _grants_file(project_root: Path) -> Path:
+    return project_root / ".rein" / "permissions.local.json"
+
+
+def _granted_permissions(project_root: Path) -> dict[str, Any]:
+    f = _grants_file(project_root)
+    if not f.is_file():
+        return {}
+    try:
+        allow = json.loads(f.read_text()).get("allow", [])
+        return {"permissions": {"allow": [str(r) for r in allow]}}
+    except (OSError, ValueError):
+        return {}
+
+
+def persist_allow_rule(project_root: Path, rule: str) -> None:
+    project_state_dir(project_root)
+    f = _grants_file(project_root)
+    try:
+        current = json.loads(f.read_text()) if f.is_file() else {}
+    except ValueError:
+        current = {}
+    allow = list(dict.fromkeys([*current.get("allow", []), rule]))
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"allow": allow}, indent=2) + "\n")
+    tmp.replace(f)  # atomic on POSIX and Windows
+
+
+_ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+
+
+def expand_env(value: str, lookup: Lookup | None = None) -> str:
+    """Expand ``${VAR}`` / ``${VAR:-default}``; unknown vars without default stay literal.
+
+    ``lookup`` defaults to ``os.environ``; pass ``Credentials.get`` to include ``.env`` files.
+    """
+    get = lookup or os.environ.get
+
+    def sub(m: re.Match[str]) -> str:
+        var, default = m.group(1), m.group(2)
+        found = get(var)
+        if found is not None:
+            return found
+        return default if default is not None else m.group(0)
+
+    return _ENV_REF.sub(sub, value)

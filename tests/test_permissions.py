@@ -1,0 +1,123 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from rein.config import Settings, load_settings
+from rein.core.permissions import Decision, PermissionEngine, Rule
+from rein.core.session import Session
+from rein.tools.base import FileTracker, Services, ToolContext
+from rein.tools.fs import EditFile, ReadFile
+from rein.tools.shell import Bash
+
+
+def ctx_for(root: Path, engine: PermissionEngine, settings: Settings | None = None) -> ToolContext:
+    return ToolContext(
+        root=root,
+        settings=settings or Settings(),
+        session=Session("s", str(root), "m", 0.0),
+        files=FileTracker(),
+        services=Services(),
+        permissions=engine,
+    )
+
+
+@pytest.mark.parametrize(
+    ("rule", "subject", "kind", "expected"),
+    [
+        ("bash(git diff:*)", "git diff --stat", "command", True),
+        ("bash(git diff:*)", "git diff", "command", True),
+        ("bash(git diff:*)", "git difftool", "command", False),
+        ("bash(npm test)", "npm  test", "command", True),
+        ("bash(npm test)", "npm test --watch", "command", False),
+        ("bash", "rm -rf x", "command", True),
+        ("web_fetch(domain:example.com)", "docs.example.com", "domain", True),
+        ("web_fetch(domain:example.com)", "example.com.evil.io", "domain", False),
+        ("mcp__github__*", None, "literal", True),
+    ],
+)
+def test_rule_matching(rule, subject, kind, expected, tmp_path):
+    name = rule.split("(")[0] if not rule.startswith("mcp") else "mcp__github__create_issue"
+    assert Rule.parse(rule).matches(name, kind, subject, tmp_path) is expected
+
+
+def test_path_rules(tmp_path):
+    r = Rule.parse("edit_file(src/**)")
+    assert r.matches("edit_file", "path", str(tmp_path / "src" / "a" / "b.py"), tmp_path)
+    assert not r.matches("edit_file", "path", str(tmp_path / "tests" / "b.py"), tmp_path)
+    assert not r.matches("edit_file", "path", "/etc/passwd", tmp_path)
+
+
+def test_bash_compound_commands_need_every_part_allowed(tmp_path):
+    s = Settings.model_validate({"permissions": {"allow": ["bash(npm test:*)"]}})
+    eng = PermissionEngine(s, tmp_path, persist=False)
+    bash, ctx = Bash(), ctx_for(tmp_path, eng, s)
+    ev = lambda cmd: eng.evaluate(bash, bash.Input(command=cmd), ctx).decision  # noqa: E731
+    assert ev("git status && ls -la") is Decision.ALLOW  # provably read-only
+    assert ev("npm test -- --ci") is Decision.ALLOW  # allow rule
+    assert ev("npm test && npm publish") is Decision.ASK  # one part not covered
+    assert ev("echo hi > out.txt") is Decision.ASK  # redirection writes a file
+    assert ev("cat $(which python)") is Decision.ASK  # substitution: judged as a whole
+
+
+def test_deny_beats_allow_and_modes(tmp_path):
+    s = Settings.model_validate({"permissions": {"allow": ["bash"], "deny": ["bash(git push:*)"]}})
+    eng = PermissionEngine(s, tmp_path, persist=False)
+    bash, ctx = Bash(), ctx_for(tmp_path, eng, s)
+    assert eng.evaluate(bash, bash.Input(command="git push origin main"), ctx).decision is Decision.DENY
+    assert eng.evaluate(bash, bash.Input(command="make build"), ctx).decision is Decision.ALLOW
+    eng.mode = "plan"
+    assert eng.evaluate(bash, bash.Input(command="ls"), ctx).decision is Decision.ALLOW  # read-only call
+    assert eng.evaluate(bash, bash.Input(command="make build"), ctx).decision is Decision.DENY
+    eng.mode = "bypass"
+    assert eng.evaluate(bash, bash.Input(command="make build"), ctx).decision is Decision.ALLOW
+    assert (
+        eng.evaluate(bash, bash.Input(command="git push"), ctx).decision is Decision.DENY
+    )  # deny still wins
+
+
+def test_accept_edits_only_inside_workspace(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "a.txt").write_text("x\n")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("x\n")
+    s = Settings()
+    eng = PermissionEngine(s, root, persist=False)
+    eng.mode = "accept-edits"
+    edit, ctx = EditFile(), ctx_for(root, eng, s)
+    ctx.files.record(root / "a.txt")
+    ctx.files.record(outside)
+    inside = eng.evaluate(edit, edit.Input(path="a.txt", old_string="x", new_string="y"), ctx)
+    out = eng.evaluate(edit, edit.Input(path=str(outside), old_string="x", new_string="y"), ctx)
+    assert inside.decision is Decision.ALLOW
+    assert out.decision is Decision.ASK and out.warning
+
+
+def test_reads_outside_workspace_and_secrets_ask(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / ".env").write_text("TOKEN=1")
+    eng = PermissionEngine(Settings(), root, persist=False)
+    read, ctx = ReadFile(), ctx_for(root, eng)
+    assert eng.evaluate(read, read.Input(path=".env"), ctx).decision is Decision.ASK
+    assert eng.evaluate(read, read.Input(path="/etc/hostname"), ctx).decision is Decision.ASK
+    (root / "ok.txt").write_text("x")
+    assert eng.evaluate(read, read.Input(path="ok.txt"), ctx).decision is Decision.ALLOW
+
+
+def test_grants_persist_and_mode_grant(tmp_path):
+    eng = PermissionEngine(Settings(), tmp_path, persist=True)
+    eng.grant("bash(make test:*)")
+    data = json.loads((tmp_path / ".rein" / "permissions.local.json").read_text())
+    assert data == {"allow": ["bash(make test:*)"]}
+    assert "bash(make test:*)" in load_settings(tmp_path).permissions.allow
+    seen = []
+    eng.subscribe(seen.append)
+    eng.grant("mode:accept-edits")
+    assert eng.mode == "accept-edits" and seen == ["accept-edits"]
+
+
+def test_invalid_rule_rejected():
+    with pytest.raises(ValueError):
+        Rule.parse("bad rule (")

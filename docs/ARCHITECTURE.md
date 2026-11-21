@@ -1,0 +1,335 @@
+# rein architecture
+
+This document explains how rein is put together and, more importantly, why. It assumes you have read the
+README's overview.
+
+## 1. Layers
+
+```text
+frontends      ui/ (interactive TUI) · cli.py (headless) · your code
+                 │ consume an async iterator of typed events (core/events.py)
+                 │ provide an approver callback for permission prompts
+core           Agent (loop) ── ContextManager ── ToolExecutor ── PermissionEngine ── HookManager
+                 │                                   │
+providers      llm/router.py → anthropic_provider.py (SDK) · openai_compat.py (Chat Completions)
+                 │   providers.py (profiles, routing) · credentials.py (keys from env / .env)
+                 │                                   tools/ (fs, shell, sql, knowledge, memory, task, mcp…)
+                 │                                   │
+storage        storage/db.py: ~/.rein/state.db (sessions, usage, memory) · .rein/knowledge.db (RAG)
+composition    runtime.py builds all of the above from config.py
+```
+
+The core never prints and never reads the keyboard. Everything observable is an `Event`; the only
+two-way interaction (approval) is an injected `approver` coroutine. That is what makes the same loop
+usable from the TUI, from `rein -p`, from tests, and from other programs.
+
+## 2. A turn, end to end
+
+```mermaid
+sequenceDiagram
+    participant U as UI / caller
+    participant A as Agent.run
+    participant C as ContextManager
+    participant P as Provider (SDK stream)
+    participant X as ToolExecutor
+    U->>A: prompt
+    A->>A: UserPromptSubmit hooks · recall memories
+    A->>C: should_compact()? (turn boundary)
+    A->>A: append user turn (+ pending system messages)
+    loop until end_turn / refusal / limits
+        A->>P: request(system, tools, window, betas…)
+        P-->>U: TextDelta / Thinking / ToolCallStreaming … (streamed)
+        P-->>A: final message (usage, stop_reason)
+        A->>A: sanitize (fallback rule) · append assistant turn · record usage
+        alt stop_reason = tool_use
+            A->>X: run calls (parallel batches)
+            X-->>U: ToolCallReady / Progress / Finished, approvals in-band
+            A->>A: append one user turn with every tool_result (+ reminders)
+        else pause_turn
+            A->>P: resend as-is
+        else max_tokens / context exceeded
+            A->>A: answer truncated calls with errors · continue or compact
+        else end_turn
+            A->>A: Stop hooks may request another round
+        end
+    end
+    A-->>U: TurnEnded (stop reason, cost, duration)
+```
+
+## 3. Transcript invariants
+
+The transcript is a list of Messages-API dicts persisted row by row. Four invariants hold at all times
+(`core/messages.validate_history` checks the structural ones and the tests assert it after every scenario):
+
+1. **Append-only.** Current Claude models bind each thinking block's signature to the exact conversation
+   prefix that produced it (system prompt, tool set, every earlier message). Editing anything earlier
+   invalidates later thinking blocks and, separately, the prompt cache. rein therefore never edits:
+   - the system prompt and tool definitions are frozen at the session's first request and stored with the
+     session, so `--resume` replays them byte for byte even if `AGENTS.md` changed since;
+   - operator changes (permission mode, effort, a new day) are appended as `role: "system"` messages right
+     after the next user turn; models without mid-conversation system messages get the same text as a
+     `<system-reminder>` block, transformed at request time only;
+   - per-turn reminders are text blocks after the tool results of the turn they belong to, never deleted;
+   - "repairs" are appends: a tool call interrupted by the user is answered with an error result.
+   The provider still sends `thinking.block_binding.prefix_mismatch_behavior` (`drop_block` by default) so
+   an unexpected edit degrades instead of failing; a mismatch 400 switches the session to `drop_block`, or
+   strips thinking from requests as a last resort.
+2. **Every `tool_use` is answered in the very next user message**, with all results of a round in one
+   message and `tool_result` blocks first. This holds for unknown tools, invalid input, denials,
+   hook blocks, truncated calls and interrupts.
+3. **System messages are followed by an assistant turn or are last.** If a turn produced no reply
+   (refusal, error, interrupt), a placeholder assistant turn is appended before the next user message.
+4. **Fallback echo rule.** After a mid-stream server-side fallback, thinking/tool_use blocks before the
+   last `fallback` block belong to the declined attempt: they are dropped from the stored message and
+   never executed. The `fallback` block stays in place (the API validates thinking around it).
+
+## 4. Request layout and caching
+
+```text
+tools[]  (name-sorted, frozen per session) ─────────────┐
+system[0] static core prompt            ◆ breakpoint 1  │ cached across sessions and projects
+system[1] session context               ◆ breakpoint 2  │ cached for the session
+          (environment, AGENTS.md, core memories, resources)
+messages  … history … newest turn       ◆ automatic (top-level cache_control)
+```
+
+Render order is tools → system → messages, so breakpoint 1 caches the tool list plus the static prompt.
+Nothing volatile lives in the prefix: no timestamps (the session date is fixed at creation), deterministic
+tool ordering, no conditional sections that change mid-session. Effort changes use a per-message
+`output_config` system message so the messages cache survives; switching models is the one change with no
+cache-preserving form. With `api.cache_ttl = "1h"` both explicit breakpoints and the automatic one use
+the 1-hour TTL (longer TTLs must come first).
+
+## 5. Context management
+
+| Layer | Mechanism | Why it is safe |
+|---|---|---|
+| Insertion-time truncation | Tool output above `tool_result_max_chars` is excerpted (head + tail) and the full text spilled to `.rein/outputs/`; the model can page it with `read_file` | Happens before the result is in the transcript |
+| Tool-result clearing | Server-side `clear_tool_uses_20250919` from `clear_trigger_tokens`, keeping the last `keep_tool_uses`, clearing at least `clear_at_least_tokens` at a time | Server-side edits don't count as history edits; batching amortizes the cache rewrite |
+| Compaction | At `compact_at` × budget, at a turn boundary or between tool rounds | Whole-window replacement replays no earlier thinking |
+
+**Accounting.** After each response the context size is `prompt_tokens + output_tokens` of the attempt
+that produced the message (`input_tokens` alone is only the uncached remainder). Content appended after
+that point is estimated (~3.5 chars/token); the next response re-anchors the total. Billing sums
+`usage.iterations` when present, so fallback hops and compaction calls are priced per model.
+
+**Compaction.** On-demand server compaction sends the window with `compaction: {type: "summarize",
+instructions}` (same system and tools, so the summarizer reads them and the request hits the cache). The
+returned signed block becomes `messages[0]` as an assistant turn; the full transcript stays on disk and
+`state.active_from` moves forward. Models without it, or a failed attempt, get client "simple
+compaction": the same instructions as a final user message, and the summary becomes a user message that
+starts the new window. Keep-tail compaction is avoided on purpose: retained turns carry thinking created
+against the old prefix. After compaction, a non-default permission mode is re-announced (system messages
+inside the summarized range stop applying), and the summary is saved as an episodic memory.
+
+## 6. Providers
+
+The transcript is always stored in the Messages API format. A `ProviderRouter` sits behind the
+`Provider` protocol and picks a backend per request from the model id (`providers.route`: an explicit
+`provider/` prefix, else the name: `claude-*`, `gpt-*`/`o3`/`o4-*`, `gemini-*`, `deepseek-*`; anything
+else goes to Anthropic as before). Backends are created lazily, so only providers actually used need a
+key, and `/model`, sub-agents and background work can each use a different provider. Background work
+defaults to the main provider's small model, so conversation excerpts don't leave the chosen provider.
+
+### 6.1 Anthropic
+
+`AnthropicProvider.build_params` turns a provider-neutral `ModelRequest` into SDK arguments using the
+model's entry in `models.py`:
+
+- adaptive thinking on models that support it (always-on models get it explicitly too), `display:
+  "updates"` where available (between-tool progress notes as text, reasoning hidden), else
+  `"summarized"`; `block_binding` on preserved-thinking models; effort normalized to supported levels;
+- `fallbacks: "default"` on models with server-side fallbacks; `context_management` (never together with
+  `compaction`); the compaction beta whenever the window starts with a compaction block; per-message
+  effort beta when the window contains such a message;
+- `eager_input_streaming` on client tools (off automatically behind a custom gateway), server web tools
+  in their model-appropriate versions, top-level automatic caching.
+
+**Feature negotiation.** Each beta feature is a flag in `Features`. A 400 whose message names a feature
+*that was sent in that request* disables the flag for the session and re-sends; anything else surfaces.
+**Retries** cover 429, 408/409, 5xx/529, connection errors and mid-stream `overloaded_error` events
+(which the SDK raises as a status-200 `APIStatusError`, so classification looks at the error body),
+honour `retry-after`/`x-should-retry`, and exclude spend-limit 429s. If output had already streamed, a
+`reset` event tells the UI to discard it. Under eager input streaming the SDK raises `ValueError` for
+unparseable tool JSON before the block completes; that request is re-issued (bounded). Prompt-too-long
+becomes `ContextOverflowError`, which the loop answers with compaction and one retry.
+
+Negotiable features also include role-`system` messages (falling back to `<system-reminder>` text in the
+user turn), adaptive thinking and `output_config.effort`, so an older or unknown Claude model degrades
+after one rejected request instead of failing every turn. The request view drops content other providers
+put in the transcript (`reasoning` blocks, `extra_content` on tool calls) without touching history.
+
+### 6.2 OpenAI-compatible (OpenAI, Gemini, DeepSeek, OpenRouter, Ollama, …)
+
+`llm/openai_compat.py` translates the transcript at request time (pure functions, unit-tested) and
+assembles Messages-style blocks from the streamed chunks. The translation keeps invariants each of these
+APIs enforces: every assistant `tool_calls` entry is answered by a `tool` message right after it (calls
+left unanswered get a placeholder result, results without a call become text); mid-conversation `system`
+messages become `<system-reminder>` text merged into the adjacent user turn; images from tool results
+travel in a following user message (tool messages are text-only), or become placeholders for text-only
+models; `search_result` blocks become text with their source locations so answers can still cite them;
+Anthropic thinking blocks are never sent.
+
+Provider quirks are data in `ProviderProfile`, not code paths:
+
+| Quirk | Provider | Handling |
+|---|---|---|
+| `reasoning_content` must be sent back on assistant turns once tools are present (else 400) | DeepSeek | stored as a `reasoning` block, echoed verbatim |
+| tool calls carry a thought signature in `extra_content` that must come back unchanged (else 400 on Gemini 3) | Gemini | stored on the `tool_use` block, echoed; history from another model gets Google's documented placeholder |
+| `max_completion_tokens` instead of `max_tokens` | OpenAI | per profile, and switched at runtime if a server asks for the other |
+| reasoning effort values | all | rein's levels mapped per profile (DeepSeek: low/high/max; Gemini: low/medium/high) |
+| structured output | DeepSeek, local servers | `json_object` plus the schema in the system prompt instead of `json_schema` |
+| `finish_reason: "stop"` alongside tool calls | Gemini | tool calls present ⇒ `tool_use` |
+| missing or duplicate tool-call ids | some local servers | synthesized, unique ids |
+
+**Negotiation and retries** mirror the Anthropic provider: a 400 naming a parameter that was sent
+(`reasoning_effort`, `stream_options`, `response_format`, `tool_choice`, the max-tokens parameter) turns it
+off for the session and re-sends; 408/409/429/5xx, connection errors and mid-stream error events are
+retried with backoff (`retry-after` honoured, quota exhaustion is not retried), and a `reset` event
+discards partial output. A stream that ends without `finish_reason` or `[DONE]` is treated as a dropped
+connection, so a tool call whose JSON was cut off is never executed. Output-limit truncation
+(`finish_reason: "length"`) maps to `max_tokens`, which the loop answers without running the call.
+
+Anthropic-only features have deliberate fallbacks: client-side compaction instead of server compaction,
+no server-side tool-result clearing (compaction keeps the window in budget), no web tools (the system
+prompt doesn't mention them), no refusal fallbacks or per-message effort.
+
+### 6.3 Credentials
+
+`credentials.Credentials` resolves a variable from the environment, then `<project>/.env`, then
+`~/.rein/.env`, and is passed to whatever needs a key: provider clients, embedders, `${VAR}` expansion in
+SQL URLs, MCP configs and provider headers, and the `REIN_*` settings. Values from `.env` files are
+never written to `os.environ`, so they can't leak into the bash tool, hooks or MCP servers; the bash
+tool also drops every provider key variable from its environment. `rein keys set` writes
+`~/.rein/.env` atomically with mode 0600. Logging redacts the formatted line (message, arguments and
+tracebacks) for every provider's key format.
+
+## 7. Tool execution
+
+```text
+validate (pydantic) → permission (deny rules → tool verdict → plan mode → bypass → allow rules
+→ accept-edits) → PreToolUse hooks (block / approve) → approval (in-band) → run (exceptions become
+error results) → PostToolUse hooks (feedback appended) → truncate/spill → tool_result
+```
+
+Consecutive concurrency-safe calls (reads, searches, sub-agents, read-only SQL) run in parallel; anything
+else runs alone, in the order issued. Approvals are serialized.
+
+**Why approvals are in-band.** Tool tasks run concurrently with the consumer that renders events. If a tool
+called the approver directly, the dialog could open before earlier events were rendered, and events
+emitted meanwhile would print over it (a real-terminal run during development showed exactly this). Instead the executor enqueues an
+approval marker and awaits a future; the agent's event pump resolves it only after yielding everything
+queued before it, and yields nothing else until the approver returns.
+
+**Shell classification.** `split_command` tokenizes with `shlex` (punctuation-aware, quote-aware) into
+simple commands; command substitution, process substitution and heredocs make the whole command opaque.
+`is_read_only` strips redirections (writes to files are not read-only; `2>&1` and `/dev/null` are fine),
+rejects `VAR=` prefixes, and knows the unsafe flags of otherwise-safe tools (`sed -i`, `find -delete`,
+`sort -o`, `git branch -D`, `git diff --output`). Only the unsafe parts are matched against rules.
+
+## 8. Long-term memory
+
+Rows carry scope (`user` or `project` + path), kind (preference, fact, procedure, episode), importance,
+pinned, usage counters and an optional embedding. Search fuses FTS5 BM25 and cosine similarity (≥ 0.35)
+with RRF, then scores `rrf/max_rrf + 0.15·importance/5 + 0.1·recency + 0.1·pinned`, recency decaying
+over ~45 days. Auto-recall takes the top `recall_k` above 0.5 that this session has not seen yet and
+injects them as a `<recalled-memories>` block in the user turn (data, not instructions).
+
+The extractor runs every `extract_every_turns` turns and at exit, in the background, on messages since its
+cursor. It shows the small model the related existing memories with their ids and asks, under a strict
+JSON schema (structured outputs; forced tool use is not available on current models), for add/update/
+delete operations; updates and deletes are only accepted for ids it was shown. Near-duplicates on add are
+merged (Jaccard ≥ 0.8 or cosine ≥ 0.93). Strings that look like credentials are rejected.
+
+## 9. Retrieval
+
+Chunking is structure-aware: Markdown sections keep their heading path; code splits at top-level
+definitions (decorators and comments stay attached); other text is packed by paragraphs; oversize blocks
+fall back to overlapping line windows. Each chunk keeps its line range. Indexing is incremental
+(mtime/size fast path, then SHA-256), per-document transactional, and removes documents that vanished
+from the indexed scope. Changing the embedding model invalidates stored vectors.
+
+Search takes the top 40+ from BM25 (`bm25()` weighted toward headings and paths) and from exact cosine
+search over a cached matrix, fuses them with RRF (k = 60), and merges adjacent chunks of the same document
+into one passage scored by its best chunk. Results become `search_result` blocks split into paragraph
+text blocks (the citable unit), all with citations enabled (they must be uniform within a request, and
+mandatory when web search is on). A tool result carrying search results contains only search results;
+the empty case returns plain text.
+
+## 10. SQL safety
+
+| Layer | What it stops |
+|---|---|
+| sqlglot full-tree classification per dialect | Writes hidden in CTEs or subqueries; unknown statements count as writes |
+| One statement per call | Piggy-backed statements |
+| Database-level read-only (SQLite `mode=ro` + `query_only`; `SET TRANSACTION READ ONLY` on PostgreSQL/MySQL) | Anything the parser misclassifies |
+| Always roll back reads; commit writes only after approval | Side effects of "read" statements |
+| Statement timeout (progress handler on SQLite, `statement_timeout`/`max_execution_time` elsewhere) and row cap | Runaway queries and huge results |
+
+## 11. MCP
+
+Each configured server runs in its own long-lived task that enters the transport and session contexts,
+lists tools (with pagination), signals readiness and waits for shutdown, then exits the contexts in the
+same task, as anyio cancel scopes require. Startup is concurrent with a per-server timeout; a failed server
+only disables its own tools and is reported in the banner and `/mcp`. Results are converted with the SDK's
+`mcp_content` helper (text, images, embedded resources); structured content is serialized when there is no
+content. Tool names are sanitized to the API's pattern and length limit. Server stderr goes to
+`~/.rein/logs/mcp-servers.log`.
+
+## 12. Sub-agents
+
+`task` builds a child `Agent` with its own persisted session (`parent_id` set), the research system prompt
+in place of the core prompt, the read-only subset of tools plus `bash`, a permission engine in plan mode
+and no approver. Read-only shell commands still run (the bash classifier marks them read-only), and
+anything else is refused immediately instead of waiting for a prompt nobody can answer. The child's events
+are forwarded compactly to the parent UI; its final text (never its citations, which may not appear in user
+content) becomes the tool result, and its cost is added to the parent session.
+
+## 13. Terminal UI
+
+The UI is an inline REPL, so the terminal's scrollback remains the transcript.
+
+- **Input**: a prompt_toolkit `PromptSession` with file history, history autosuggestions, completion for
+  commands, their arguments and `@` file mentions (computed in a thread), and key bindings for submit,
+  newline, mode cycling and exit. The rule above the input doubles as the status line (mode, model,
+  effort, context %, cost) and is re-rendered on every keystroke.
+- **Output**: a rich `Live` region with `auto_refresh=False`, refreshed by an asyncio task, so rendering
+  never races event handling. `MarkdownStream` prints completed Markdown blocks once (split at blank
+  lines outside code fences) and keeps only the block being written live, which is O(n) and doesn't flicker
+  when answers outgrow the screen.
+- **Interrupts**: while the agent works, `KeyWatcher` puts stdin in raw mode (no echo, no SIGINT) and
+  watches for Esc or Ctrl+C, cancelling the turn's task; other keystrokes are kept and pre-filled into the
+  next prompt. It is paused while a dialog is open.
+- **Dialogs**: approval and plan review render a panel (syntax-highlighted command or colored diff) and an
+  inline prompt_toolkit selector.
+
+## 14. Failure handling
+
+| Failure | Behavior |
+|---|---|
+| Rate limit / overload / 5xx / network | Retry with jittered backoff, `retry-after` honoured; partial output discarded via `StreamReset` |
+| Beta feature / request parameter rejected | Feature disabled for the session, request re-sent |
+| Missing API key | Clear message naming the variable and where it can live, plus any other provider keys found |
+| Stream cut off mid-response (OpenAI-compatible) | Treated as a connection error and retried; nothing is executed |
+| Prompt too long | Compact and retry once |
+| Refusal | No tools run, partial output discarded, `Refusal` event (category, explanation); server-side fallbacks usually prevent it |
+| Output limit mid tool call | Call not executed; error result asks for smaller calls |
+| Tool exception / invalid input / unknown tool / failure in validation, permission check or approval | Error result to the model; the loop continues |
+| Crash or bug mid tool round | Dangling calls are answered on the way out and again at the start of the next turn |
+| User interrupt | Task cancelled; dangling calls answered; next turn starts with an interruption note quoting the partial reply |
+| Shell timeout / interrupt | Process group terminated, then killed |
+| MCP server down | Its tools return errors; others keep working |
+| Embedding provider down | Keyword search only, with a log warning |
+| Background memory extraction fails | Logged; the session is unaffected |
+
+## 15. Extending
+
+- **Tools**: subclass `rein.tools.base.Tool` with a pydantic `Input` and `async run(args, ctx)`; set
+  `read_only`, `edits_files` or `rule_kind` to plug into scheduling and permissions; override
+  `permission()` for call-specific decisions (with `subjects` for rules, `suggest` for "don't ask again").
+- **Hooks**: shell commands in config, or `agent.hooks.register(event, fn)` in-process.
+- **Providers**: any OpenAI-compatible endpoint needs only a `[providers.<name>]` table. For a new wire
+  protocol, implement the `Provider` protocol (`stream`, `count_tokens`, `close`), add a `kind` and route it
+  in `ProviderRouter.backend`; `FakeProvider` is a complete small example.
+- **Models**: `[models."<id>"]` adds or corrects catalog entries (limits, prices, vision) without code.
+- **Frontends**: iterate `agent.run(...)` and pass an approver; `cli._headless` is the minimal example.

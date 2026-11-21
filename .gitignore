@@ -1,0 +1,24 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# secrets: API keys live in .env files, which must never be committed
+.env
+.env.*
+!.env.example
+
+# rein runtime state (per project)
+.rein/knowledge.db*
+.rein/outputs/
+.rein/config.local.toml
+.rein/permissions.local.json
+rein-session-*.md

@@ -1,0 +1,68 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rein-agent"
+version = "0.1.0"
+description = "A compact LLM agent harness for Claude, OpenAI, Gemini, DeepSeek and OpenAI-compatible models: streaming TUI, tools, MCP, RAG, SQL, long-term memory and context management."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{ name = "rein contributors" }]
+keywords = ["agent", "llm", "claude", "anthropic", "openai", "gemini", "deepseek", "mcp", "rag", "tui"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Topic :: Software Development",
+]
+dependencies = [
+  "anthropic>=2.11,<3",      # Messages API, streaming helper, typed betas (API version 2026-10-21)
+  "httpx2>=2.0,<3",          # OpenAI-compatible providers and embeddings (also the Anthropic SDK's HTTP client)
+  "mcp>=2.3,<3",             # Model Context Protocol client
+  "pydantic>=2.10,<3",       # config + tool input schemas/validation
+  "rich>=14",                # rendering: markdown, syntax, live regions
+  "prompt-toolkit>=3.0.50,<4",  # input: history, completion, key bindings, raw-mode key watcher
+  "sqlalchemy>=2.0,<3",      # SQL tool: any database URL
+  "sqlglot>=26",             # SQL tool: dialect-aware statement classification
+  "pathspec>=0.12",          # .gitignore-aware file walking
+  "numpy>=1.26",             # vector similarity for RAG / memory
+]
+
+[project.optional-dependencies]
+pdf = ["pypdf>=5"]
+voyage = ["voyageai>=0.3"]
+local-embeddings = ["fastembed>=0.5"]
+all = ["rein-agent[pdf,voyage,local-embeddings]"]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "pexpect>=4.9", "pyte>=0.8", "ruff>=0.6", "mypy>=1.10"]
+
+[project.scripts]
+rein = "rein.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rein"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+markers = ["tui: terminal UI smoke tests that drive a real pseudo-terminal"]
+filterwarnings = ["ignore::DeprecationWarning:pyte.*"]
+
+[tool.mypy]
+python_version = "3.11"
+check_untyped_defs = true
+ignore_missing_imports = true
+warn_unused_ignores = false
+files = ["src/rein"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "ASYNC", "RUF"]
+# ASYNC109/230/240: small, bounded file and stat operations run inline on purpose (large reads use
+# asyncio.to_thread), and drain() takes an explicit deadline.
+ignore = ["E501", "RUF001", "RUF002", "RUF003", "B008", "ASYNC109", "ASYNC230", "ASYNC240"]

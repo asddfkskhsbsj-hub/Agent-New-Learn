@@ -1,1 +1,434 @@
-# Agent-New-Learn
+# rein
+
+**A compact agent harness for Claude, OpenAI, Gemini and DeepSeek** — a terminal agent in the spirit of
+Claude Code and Codex, kept small enough to read end to end (about 13k lines of Python in 54 modules, plus 3k lines of
+tests), with the pieces a real agent needs:
+streaming TUI, tools, MCP, RAG with citations, SQL, long-term memory, context management, permissions,
+hooks, sub-agents, sessions and cost tracking.
+
+```text
+ > fix the add function
+⏺ I'll look at the calculator module first.
+⏺ read_file(src/calc.py)
+⏺ grep(def )
+  ⎿  read_file(src/calc.py) · Read 2 lines
+  ⎿  Found 1 line
+⏺ edit_file(src/calc.py)
+╭─ Edit src/calc.py ───────────────────────────────────────────────╮
+│       -    return a - b                                          │
+│       +    return a + b                                          │
+╰──────────────────────────────────────────────────────────────────╯
+ ❯ 1. Yes
+   2. Yes, and don't ask again for edits for the rest of this session
+   3. No, and tell Rein what to do differently
+...
+⏺ bash(python -c 'import calc; print(calc.add(2, 3))')
+  ⎿  1 line of output · 0.0s
+     5
+⏺ Fixed add() in src/calc.py:2 — it subtracted instead of adding.
+── ⏵⏵ accept edits (shift+tab to cycle) ──────────── opus-5-5 · medium · ctx 2% · $0.04 ──
+>
+```
+
+rein speaks two wire protocols: the **Anthropic Messages API** (through the official SDK's streaming helper,
+with every Claude-specific feature) and **OpenAI-style Chat Completions**, which covers OpenAI, Google
+Gemini, DeepSeek, OpenRouter, Ollama, vLLM and LM Studio. The model name picks the provider, so a cheap
+model is one setting away. Everything else is established libraries (MCP SDK, SQLAlchemy + sqlglot,
+SQLite FTS5, pydantic, rich, prompt_toolkit); rein owns only what defines agent behavior: the loop, context
+policy, permissions and memory policy.
+
+---
+
+## Contents
+
+- [Quick start](#quick-start)
+- [Using rein](#using-rein)
+- [What's inside](#whats-inside)
+- [Configuration](#configuration)
+- [Design decisions](#design-decisions)
+- [Development](#development)
+- [Limitations](#limitations)
+
+## Quick start
+
+**Requirements:** Python 3.11+ and an API key for at least one provider (Anthropic, OpenAI, Gemini,
+DeepSeek or OpenRouter), or a local Ollama server. Optional: `ripgrep` for faster search, a Voyage API key
+for semantic retrieval.
+
+```bash
+pip install -e .                 # or: pipx install . / uv tool install .
+```
+
+Store your key once instead of exporting it in every shell. `rein keys set` prompts without echoing and
+writes `~/.rein/.env` with mode 600 (or put `DEEPSEEK_API_KEY=...` in the project's `.env` yourself; see
+[`.env.example`](.env.example)):
+
+```bash
+rein keys set deepseek           # or: anthropic, openai, gemini, openrouter
+```
+
+```bash
+rein -m deepseek-flash           # interactive session; or set REIN_MODEL=deepseek-flash in .env
+```
+
+`rein keys` shows which keys were found and where (masked). Without `-m`, rein uses `model.name` from the
+configuration (default `claude-opus-5-5`).
+
+Optional extras: `pip install -e ".[pdf]"` (PDF reading/indexing), `".[voyage]"`, `".[local-embeddings]"`
+(fastembed, offline embeddings), `".[dev]"` (tests and lint).
+
+### Try the bundled demo
+
+`examples/` is a ready-made project with a SQLite shop database, a small documentation corpus and a demo
+MCP server, all pre-configured in `examples/.rein/config.toml` and `examples/.mcp.json`:
+
+```bash
+cd examples && rein
+```
+
+Then ask, for example:
+
+- *Which product category had the most revenue from shipped orders in 2026?* (SQL: `sql_schema` → `sql_query`)
+- *How does Ledgerly retry tax-provider calls, and what should on-call do when the dead-letter queue grows? Cite the docs.* (RAG with native citations)
+- *Count the words in this sentence with the demo MCP tool.* (MCP)
+- `/review` — a custom slash command defined in `examples/.rein/commands/review.md`
+
+## Models and providers
+
+| Provider | Model names (examples) | Key variable | Notes |
+|---|---|---|---|
+| Anthropic | `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` | `ANTHROPIC_API_KEY` | Every feature below |
+| OpenAI | `gpt-5.4`, `gpt-5.4-mini`, `gpt-5.4-nano` | `OPENAI_API_KEY` | Chat Completions API |
+| Google Gemini | `gemini-3.8-flash`, `gemini-3.5-flash-lite`, `gemini-2.5-flash-lite` | `GEMINI_API_KEY` | OpenAI-compatible endpoint; thought signatures handled |
+| DeepSeek | `deepseek-flash`, `deepseek-v4-pro` | `DEEPSEEK_API_KEY` | Thinking mode with tools (reasoning is sent back as DeepSeek requires) |
+| OpenRouter | `openrouter/<vendor>/<model>` | `OPENROUTER_API_KEY` | Hundreds of models behind one key |
+| Ollama | `ollama/<model>` | none | Local models at `http://localhost:11434/v1` |
+| Any OpenAI-compatible server | `<name>/<model>` | `api_key_env` | Declare it under `[providers.<name>]` |
+
+For a tight budget, `deepseek-flash` (about $0.30 / $1.20 per million input / output tokens at peak hours,
+half off-peak), `gemini-3.5-flash-lite` or `gemini-2.5-flash-lite` (and Gemini's free tier), and
+`gpt-5.4-nano` are capable agent models at a small fraction of Opus prices. Prices in the built-in
+catalog are from each provider's documentation on 2026-11-21 and change often: `/model` and `rein
+doctor` show what rein assumes, and `[models."<id>"]` in the configuration corrects or adds entries. A
+model without a known price is flagged and its cost reported as $0 rather than guessed.
+
+Background work (memory extraction, contextual retrieval) uses a small model from the **same provider**
+as your main model (`claude-haiku-5-5`, `gpt-5.4-nano`, `gemini-3.5-flash-lite`, `deepseek-flash`), so
+conversation excerpts never go to a provider you didn't choose; set `model.small_model` to override.
+`/model <id>` switches model (and provider) mid-session; sub-agents can use a different model via
+`subagent.model`.
+
+What depends on the provider:
+
+| Capability | Claude | OpenAI-compatible providers |
+|---|---|---|
+| Tools, MCP, SQL, RAG, memory, sub-agents, hooks, permissions | ✔ | ✔ |
+| Streaming, retries, parameter negotiation, cost tracking | ✔ | ✔ |
+| Compaction | server-side (signed summary) | client-side summary |
+| Old tool results cleared server-side (context editing) | ✔ | — (compaction keeps the window in budget) |
+| Web search / web fetch | ✔ (server tools) | — |
+| Knowledge-base citations | native `search_result` citations | passages sent as text with their source paths |
+| Refusal fallbacks, per-message effort, thinking progress notes | ✔ | — |
+| Images | ✔ | OpenAI, Gemini; others get a placeholder unless `vision = true` is configured |
+
+**Keeping keys safe.** Keys are read from the environment first, then `<project>/.env`, then
+`~/.rein/.env`. Values from `.env` files are handed to the provider clients directly and are **not**
+exported to `os.environ`, so they never reach commands the agent runs; provider key variables are also
+scrubbed from the environment of the bash tool (`shell.scrub_env`). Log lines are redacted. `rein keys` and
+the startup banner warn when a `.env` file is readable by other users or isn't git-ignored. rein's own
+`.gitignore` excludes `.env` and `.env.*`.
+
+## Using rein
+
+### Interactive mode
+
+Type a request and press Enter. The agent streams its answer, shows each tool call as `⏺ tool(args)` with a
+`⎿` result summary (diffs for edits), and asks before anything with side effects.
+
+| Input | Effect |
+|---|---|
+| `text` | Send a message. `Alt+Enter`, `Ctrl+J` or a trailing `\` inserts a newline. |
+| `@path` | Attach a file (text, image) or directory listing; Tab completes paths (fuzzy). |
+| `!command` | Run a shell command yourself; its output is added to the conversation. |
+| `# note` | Save a long-term memory (choose project or user scope). |
+| `/command` | Slash command (Tab completes; see below). |
+
+| Key | Effect |
+|---|---|
+| `Esc` / `Ctrl+C` while working | Interrupt the turn (history stays valid; the model is told what it had said). |
+| `Shift+Tab` | Cycle permission mode: default → accept edits → plan. |
+| `Ctrl+C` twice / `Ctrl+D` | Exit (the session is saved and can be resumed). |
+| `Ctrl+R`, `↑` | Search / recall history (with grey autosuggestions from history). |
+
+Typing while the agent works is captured and pre-filled into your next prompt.
+
+| Command | Purpose |
+|---|---|
+| `/help` | Commands and shortcuts |
+| `/clear` | New conversation (memories are kept) |
+| `/compact [focus]` | Summarize the conversation now, optionally telling the summarizer what matters |
+| `/context` | Context usage bar, per-category breakdown, exact API token count |
+| `/cost` | Tokens, cache hit rate and cost, broken down by model and purpose |
+| `/model [id]`, `/effort [level]`, `/mode [mode]` | Inspect or change the model, reasoning effort, permission mode |
+| `/permissions`, `/tools`, `/mcp` | Inspect rules, available tools, MCP server status |
+| `/memory [list\|search\|add\|forget\|pin\|extract]` | Manage long-term memory |
+| `/index [paths] [--force]`, `/kb <query>` | Refresh the knowledge base; query it directly |
+| `/sql` | List SQL connections |
+| `/sessions`, `/resume [id]`, `/export [path]` | Session history, resume, Markdown export |
+| `/init` | Have the agent write or improve `AGENTS.md` for the project |
+| `/todos`, `/verbose`, `/doctor`, `/exit` | Task list, verbose tool output, diagnostics, quit |
+
+**Custom commands:** any `*.md` file in `.rein/commands/` or `~/.rein/commands/` becomes `/<name>`; `$ARGUMENTS`
+is replaced with what you type after the command. An optional front-matter `description:` shows in `/help`.
+
+**Permission modes:** `default` asks before side effects; `accept-edits` applies file edits inside the project
+without asking; `plan` allows read-only tools only, and the agent presents a plan via `exit_plan_mode` for you
+to approve (switching to accept-edits or default); `bypass` asks for nothing (deny rules still apply).
+
+### Headless mode
+
+```bash
+rein -p "summarize the architecture of this repo"
+```
+
+```bash
+git diff | rein -p "write a commit message for this diff" --output-format json
+```
+
+```bash
+rein -p "run the tests and fix failures" --allow "bash(pytest:*)" --permission-mode accept-edits --max-turns 40
+```
+
+`--output-format` is `text` (final answer), `json` (result, session id, stop reason, tool calls, cost,
+duration) or `stream-json` (every event as a JSON line). Piped stdin is attached to the prompt. Without an
+interactive approver, any call that would need approval is refused and reported to the model, so runs never
+hang. Exit code 0 means the turn ended normally.
+
+### Sessions and other subcommands
+
+Every conversation is persisted. `rein -c` continues the latest session in the project, `rein -r <id>`
+resumes a specific one (a unique prefix or suffix of the id is enough), and `/resume` offers a picker.
+
+```bash
+rein sessions              # recent sessions for this project
+rein index docs/ --force   # build or rebuild the knowledge index
+rein memory search "deploy"
+rein doctor                # keys per provider, model, ripgrep, DB, SQL/MCP connectivity, disabled betas
+rein keys                  # API keys found (masked) and where; `rein keys set|unset <provider>`
+rein config                # effective merged configuration as JSON
+```
+
+## What's inside
+
+```text
+           ┌──────────── frontends ─────────────┐
+           │ TUI (prompt_toolkit + rich)        │   events ▲   approvals (in-band) ▼
+           │ headless CLI · your code (library) │
+           └─────────────────┬──────────────────┘
+                             │
+   ┌─────────────────────── Agent loop (core/agent.py) ───────────────────────┐
+   │ stream → append (append-only) → run tools → append results → repeat       │
+   │ stop reasons · fallbacks · refusals · pause_turn · output-limit recovery  │
+   ├──────────────┬────────────────┬─────────────────┬────────────────────────┤
+   │ ContextMgr   │ ToolExecutor   │ Permissions     │ Hooks                  │
+   │ budget, edit │ validate, gate │ rules, modes    │ shell / python         │
+   │ compaction   │ parallel, spill│ approvals       │ Pre/PostToolUse, Stop… │
+   └──────┬───────┴───────┬────────┴─────────────────┴────────────────────────┘
+          │               │
+   ┌──────▼──────┐  ┌─────▼──────────────────────────────────────────────────┐
+   │ Providers   │  │ Tools: files · bash · todo · plan · task (sub-agents)   │
+   │ Anthropic · │  │ SQL · knowledge (RAG) · memory · MCP · web (server-side)│
+   │ Chat Compl. │  └─────┬───────────────┬──────────────┬────────────────────┘
+   └─────────────┘        │               │              │
+                  SQLite state.db   .rein/knowledge.db   MCP servers
+              sessions · usage · memory   FTS5 + vectors   stdio / HTTP
+```
+
+**Agent loop.** One user message may take many model calls. The loop streams each response, appends it,
+executes client tool calls, and appends every result in a single user message (which keeps Claude making
+parallel calls). It handles every stop reason deliberately: `tool_use`; `pause_turn` (server tools resumed
+without an extra message); `max_tokens` (a truncated tool call is answered with an error instead of being
+run, a truncated answer gets a continuation prompt); `refusal` (no tools run, partial output discarded);
+`model_context_window_exceeded` (compact and continue). Server-side refusal **fallbacks** are enabled by
+default; blocks from the declined attempt are never executed or echoed back. Interrupts at any point leave
+a valid transcript (dangling tool calls are answered by appending, never by editing).
+
+**Short-term memory and context management.** The conversation window is managed in three layers that
+never rewrite earlier turns: oversized tool output is excerpted *before* it enters the transcript (the full
+text is saved under `.rein/outputs/` for paging); the API's **context editing** clears old tool results
+server-side in large batches (`clear_at_least`, so each cache rewrite pays for itself); and **compaction**
+at the budget threshold uses the API's on-demand compaction (a signed summary block becomes the window's
+first message), with a client-side summary as fallback. Token accounting is anchored on the API's own
+`usage` and only estimates what was appended since, so it doesn't drift. Prompt caching uses an explicit
+breakpoint on the static system prompt (shared across sessions), one on the per-session context, and
+automatic caching of the conversation tail.
+
+**Long-term memory.** Semantic memories (preferences, facts, procedures) live in SQLite with FTS5 and
+optional embeddings, scoped to the user (all projects) or the project. Relevant memories are recalled into
+each user turn automatically (hybrid relevance blended with importance and recency, never the same memory
+twice per session); pinned and high-importance ones go into the system prompt. A background extractor
+reviews recent turns with a small model using **structured outputs** and emits add/update/delete operations
+against the related memories it was shown, so knowledge is merged rather than duplicated. Compaction
+summaries are stored as episodic memories. The model can also call `memory_save`, `memory_search` and
+`memory_delete`; secrets are refused.
+
+**RAG.** `rag.paths` are indexed into `.rein/knowledge.db`: gitignore-aware walking, incremental updates
+(mtime/size, then content hash; deletions detected), and structure-aware chunking (Markdown heading paths,
+code split at definitions, line ranges kept). Retrieval fuses BM25 (FTS5) and vector similarity with
+Reciprocal Rank Fusion and merges adjacent chunks into passages. `knowledge_search` returns Claude's native
+**`search_result` blocks**, so answers carry real citations (`docs/runbook.md#L3-L12`) that the TUI lists as
+sources. Embeddings: Voyage, any OpenAI-compatible endpoint (e.g. Ollama), local fastembed, or none
+(BM25 still works well for code and exact terms). Optional Anthropic-style *contextual retrieval*.
+
+**SQL.** Any SQLAlchemy URL, multiple named connections. `sql_schema` lists tables or shows columns, keys,
+indexes and sample rows; `sql_query` runs one statement with a row cap and timeout. Safety is layered:
+sqlglot walks the whole statement tree for the connection's dialect (so `WITH d AS (DELETE …) SELECT` is a
+write, and anything unparseable counts as a write); read-only connections are read-only *in the database*
+too (SQLite `mode=ro` + `query_only`, PostgreSQL/MySQL read-only transactions); reads always roll back;
+writes need a writable connection and approval.
+
+**Tools.** `read_file` (line numbers, ranges, images, PDFs), `write_file`/`edit_file` (must read first,
+refuse if the file changed on disk since, atomic writes, CRLF preserved, diff previews, near-miss hints),
+`glob`/`grep` (gitignore-aware, ripgrep with a Python fallback), `bash` (fresh shell per call with the working
+directory carried over, process-group kill on timeout or interrupt, closed stdin, head/tail capture with
+the full log spilled to disk), `todo_write`, `exit_plan_mode`, `task` (sub-agents), plus SQL, knowledge,
+memory, **MCP** tools from any configured server (stdio or streamable HTTP, Claude-Code-compatible
+`.mcp.json`), and Anthropic's **server-side web search and web fetch**. Read-only calls run in parallel.
+
+**Sub-agents.** `task` launches a research sub-agent with a fresh context window, a research system prompt
+and read-only tools, under plan-mode permissions with no approver (side effects are refused, never
+prompted). Several can run in parallel; only their final reports enter the main context, and their cost
+rolls up into the session.
+
+**Permissions and hooks.** Rules like `bash(npm test:*)`, `edit_file(src/**)`, `web_fetch(domain:x.com)`
+or `mcp__github__*`, with deny-first evaluation. Shell commands are split quote-aware at `&&`, `|`, `;`;
+provably read-only commands (`ls`, `git status`, `grep` …) run without asking, every other part must be
+covered by a rule or approved, and dangerous patterns get a warning and no "always allow" offer.
+"Don't ask again" grants are saved per project. Hooks follow the Claude Code contract (JSON on stdin, exit
+2 blocks with stderr as the reason) for `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`
+and `Stop`; Python callables can be registered too.
+
+**Observability.** Every API call is logged with tokens, cache reads/writes, cost (per model, including
+fallback and compaction hops) and latency; `/cost` and `/context` read it. Logs go to
+`~/.rein/logs/rein.log` with API keys redacted; MCP server stderr goes to its own log so it never corrupts
+the screen.
+
+## Configuration
+
+Settings merge from `~/.rein/config.toml`, `<project>/.rein/config.toml` (commit it),
+`<project>/.rein/config.local.toml` (personal), environment variables (also read from `.env` files) and CLI
+flags.
+**[`rein.example.toml`](rein.example.toml) documents every option.** The most common ones:
+
+| Setting | Default | Notes |
+|---|---|---|
+| `model.name` | `claude-opus-5-5` | Any model id; the name picks the provider (see above), capabilities come from `rein/models.py` |
+| `model.effort` | `medium` | `low` … `max`, mapped to each provider's reasoning setting; mid-session without a cache reset on Claude |
+| `model.small_model` | same provider | Background work only (memory extraction, contextual retrieval) |
+| `providers.<name>` | built-ins | `base_url`, `api_key_env`, `extra_body`, `headers`; declares OpenAI-compatible endpoints |
+| `models."<id>"` | catalog | `provider`, `context_window`, `max_output`, `price_in`, `price_out`, `vision` |
+| `context.budget_tokens` | `200000` | Working-set budget; compaction at `compact_at` (0.8) of it |
+| `permissions.allow` / `deny` | `[]` | Rules; accumulate across config files |
+| `rag.paths` | `[]` | Directories/files to index, e.g. `["docs", "README.md"]` |
+| `sql.connections.<name>.url` | — | SQLAlchemy URL, `${VAR}` expanded; `read_only = true` by default |
+| `hooks` | `[]` | `[[hooks]]` tables: `event`, `matcher`, `command`, `timeout_s` |
+| `api.betas` | `true` | Master switch for Claude beta features (also `REIN_NO_BETAS=1`) |
+| `shell.scrub_env` | `true` | Remove provider API keys from the bash tool's environment |
+
+Project instructions are read from `AGENTS.md`, `REIN.md` or `CLAUDE.md` at the project root and from
+`~/.rein/AGENTS.md`. MCP servers come from `.mcp.json`, `.rein/mcp.json` or `~/.rein/mcp.json`
+(`"command": "${REIN_PYTHON}"` runs Python servers with rein's own interpreter; `"trust": true` skips
+approval prompts for that server).
+
+## Design decisions
+
+The points where this harness deliberately differs from a textbook agent loop. The full rationale is in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+1. **The harness owns the loop, the SDK owns the wire.** Streaming accumulation, typed errors and request
+   serialization come from the SDK's `beta.messages.stream()` helper; the loop, approvals, context policy
+   and rendering are rein's. No agent framework sits in between.
+2. **The transcript is append-only.** On current Claude models, editing an earlier turn (deleting old tool
+   results, rebuilding the system prompt, keep-tail compaction) invalidates later thinking blocks and the
+   prompt cache. So the system prompt and tool list are frozen per session (and replayed byte-for-byte on
+   resume), mode/date/effort changes are *appended* as mid-conversation system messages, reminders are
+   text blocks after tool results, history repairs are appends, and pruning happens server-side.
+3. **Server-side features first, local fallbacks second.** Compaction, tool-result clearing, refusal
+   fallbacks, web search/fetch and citations are API features; rein uses them and degrades gracefully.
+4. **Feature negotiation instead of hard failures.** If the API (or a gateway in front of it) rejects a
+   beta feature with a 400 that names it, that feature is switched off for the session and the request is
+   re-sent; only features actually sent are considered, and each can be disabled once.
+5. **Approvals travel in-band.** Tools run in a task separate from the UI; a permission request is queued
+   behind the events emitted before it and resolved by the event pump, so prompts always appear in order
+   and nothing prints over an open dialog.
+6. **Defense in depth where it matters.** SQL is checked by a parser *and* enforced read-only by the
+   database; shell commands are classified per simple command and killed as a process group; file edits
+   check staleness; secrets are protected on read, in memory and in logs.
+7. **SQLite everywhere.** Sessions, usage, memory and the knowledge index are single files (WAL mode,
+   versioned migrations): no services to run, easy to inspect, easy to delete.
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+```
+
+```bash
+pytest -q
+```
+
+```bash
+make check                       # ruff, mypy and the test suite
+```
+
+The suite (240 tests) runs offline in about 20 seconds. Most tests drive the real agent loop with a scripted
+`FakeProvider`; `tests/test_anthropic_provider.py` drives the real Anthropic SDK against a mocked HTTP
+transport with hand-built SSE streams (request bodies and beta headers per model, stream parsing, cost
+accounting across fallback and compaction hops, retries, mid-stream errors, feature renegotiation);
+`tests/test_openai_compat.py` does the same for the OpenAI-compatible providers (per-provider request
+shapes, DeepSeek reasoning echo, Gemini thought signatures, negotiation, retries, error mapping, and full
+agent tool rounds through the router); `tests/test_review_fixes.py` pins the defects found in review;
+`tests/test_mcp.py` talks to a real MCP server over stdio; `tests/test_tui.py` runs the `rein` binary in a
+pseudo-terminal and checks the rendered screen through a VT100 emulator. `REIN_FAKE_SCRIPT=script.json`
+runs the TUI against a scripted model for demos and manual testing.
+
+```text
+src/rein/
+  cli.py, runtime.py        entry point; composition root
+  config.py, models.py      layered settings; model capability + pricing catalog
+  core/                     agent loop, executor, context, messages, events, sessions, permissions, hooks, prompts
+  providers.py, credentials.py  provider profiles and model routing; API keys from env and .env files
+  llm/                      provider protocol, router, Anthropic and OpenAI-compatible providers, fake provider
+  tools/                    fs, shell, planning, sql, knowledge, memory, task (sub-agents), mcp, walk
+  rag/                      chunking, embeddings, knowledge base
+  memory/                   long-term memory store and extractor
+  storage/                  SQLite with migrations
+  ui/                       app, prompt, renderer, streaming markdown, dialogs, key watcher, commands
+```
+
+**Embedding rein:** `Runtime.create(...)` builds everything from configuration and `runtime.agent_for(session,
+approver=...)` returns an `Agent` whose `run(prompt)` is an async iterator of typed events — the TUI and
+the headless CLI are just two consumers. Add tools by subclassing `rein.tools.base.Tool` (a pydantic input
+model and an async `run`) and registering them on `runtime.registry` before creating the agent.
+
+## Limitations
+
+- **Not verified against the live APIs in this build environment** (no credentials or network access to
+  the providers were available). Claude request shapes follow the SDK's types; OpenAI, Gemini and DeepSeek
+  shapes follow their documentation as of 2026-11-21. Both are pinned by mocked-transport tests, and
+  parameters a model rejects are negotiated off at runtime. Run `rein doctor` and a short session with your
+  key before relying on it, and set `api.betas = false` if a gateway in front of the Anthropic API rejects
+  beta fields.
+- OpenAI models use the Chat Completions API, so their reasoning is not carried between tool calls the way
+  the Responses API would; that costs some quality and cached tokens on long tool loops.
+- DeepSeek's vision support isn't enabled by default (its image input format wasn't verified); set
+  `[models."deepseek-flash"] vision = true` to try it.
+- No OS-level sandbox: run rein in a container or VM for untrusted work, as with any coding agent.
+- Windows is best-effort (the shell tool assumes POSIX; use WSL).
+- Vector search is exact brute force over a cached matrix: fine up to a few hundred thousand chunks; swap
+  in an ANN index beyond that.
+- The default Voyage model name (`voyage-4`) is configurable; check it against Voyage's current docs.
+
+## License
+
+MIT

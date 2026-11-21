@@ -1,0 +1,420 @@
+"""Command-line entry point.
+
+rein                          interactive session in the current project
+rein "fix the failing test"   interactive, starting with a prompt
+rein -p "summarize this repo" headless: one turn, result on stdout
+rein -c / rein -r [ID]        continue the latest / resume a session
+rein index [PATHS] [--force]  build or refresh the knowledge index
+rein keys [set|unset PROVIDER] show or store API keys (~/.rein/.env, mode 600)
+rein sessions | memory | doctor | config
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+from rein import __version__
+from rein.config import ConfigError
+from rein.core.events import Notice, TurnEnded, event_to_json
+from rein.core.session import SessionNotFound
+from rein.llm.base import AuthError, Provider
+from rein.logging_setup import setup_logging
+
+SUBCOMMANDS = {"index", "sessions", "memory", "doctor", "config", "keys"}
+
+
+def _parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="rein",
+        description="A compact agent harness for Claude, OpenAI, Gemini, DeepSeek and other "
+        "OpenAI-compatible models.",
+    )
+    p.add_argument("prompt", nargs="*", help="Initial prompt (interactive) or the task (with -p).")
+    p.add_argument(
+        "-p", "--print", dest="headless", action="store_true", help="Run one turn non-interactively."
+    )
+    p.add_argument("--output-format", choices=["text", "json", "stream-json"], default="text")
+    p.add_argument(
+        "-c", "--continue", dest="cont", action="store_true", help="Continue the most recent session."
+    )
+    p.add_argument("-r", "--resume", nargs="?", const="latest", metavar="ID", help="Resume a session by id.")
+    p.add_argument(
+        "-m",
+        "--model",
+        help="Model id, e.g. claude-opus-5-5, gpt-5.4-mini, gemini-3.8-flash, deepseek-flash, or "
+        "provider/model for OpenRouter, Ollama and [providers.*] endpoints (default: model.name).",
+    )
+    p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
+    p.add_argument("--permission-mode", choices=["default", "accept-edits", "plan", "bypass"])
+    p.add_argument(
+        "--allow", action="append", default=[], metavar="RULE", help='Allow rule, e.g. "bash(npm test:*)".'
+    )
+    p.add_argument("--deny", action="append", default=[], metavar="RULE", help="Deny rule.")
+    p.add_argument("--max-turns", type=int, help="Max model calls per user message.")
+    p.add_argument("--no-mcp", action="store_true", help="Don't start MCP servers.")
+    p.add_argument("--cwd", type=Path, help="Run as if started in this directory.")
+    p.add_argument("--debug", action="store_true", help="Verbose logging to ~/.rein/logs/rein.log.")
+    p.add_argument("--version", action="version", version=f"rein {__version__}")
+    return p
+
+
+def _overrides(a: argparse.Namespace) -> dict[str, Any]:
+    o: dict[str, Any] = {}
+    if a.model:
+        o.setdefault("model", {})["name"] = a.model
+    if a.effort:
+        o.setdefault("model", {})["effort"] = a.effort
+    if a.permission_mode:
+        o.setdefault("permissions", {})["mode"] = a.permission_mode
+    if a.allow:
+        o.setdefault("permissions", {})["allow"] = a.allow
+    if a.deny:
+        o.setdefault("permissions", {})["deny"] = a.deny
+    if a.max_turns:
+        o.setdefault("context", {})["max_turns"] = a.max_turns
+    return o
+
+
+def _test_provider() -> Provider | None:
+    """REIN_FAKE_SCRIPT=path.json swaps in the scripted provider (used by the TUI smoke tests)."""
+    script = os.environ.get("REIN_FAKE_SCRIPT")
+    if not script:
+        return None
+    from rein.llm.fake import FakeProvider
+
+    return FakeProvider.from_json(script, delay=float(os.environ.get("REIN_FAKE_DELAY", "0.01")))
+
+
+async def _runtime(a: argparse.Namespace, *, start_mcp: bool = True):  # type: ignore[no-untyped-def]
+    from rein.runtime import Runtime
+
+    return await Runtime.create(
+        cwd=a.cwd, overrides=_overrides(a), provider=_test_provider(), start_mcp=start_mcp and not a.no_mcp
+    )
+
+
+def _session(rt, a: argparse.Namespace):  # type: ignore[no-untyped-def]
+    if a.resume or a.cont:
+        return rt.load_session(None if a.cont else a.resume)
+    return rt.new_session()
+
+
+def _read_piped_stdin(grace_s: float = 0.3) -> str:
+    """Read stdin only when something is actually being piped in.
+
+    A non-TTY stdin that nobody writes to (CI runners, IDE tasks, agent sandboxes)
+    would block ``read()`` forever, so wait briefly for data before committing.
+    """
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return ""
+        import stat
+
+        mode = os.fstat(sys.stdin.fileno()).st_mode
+        if stat.S_ISREG(mode):
+            return sys.stdin.read()
+        if os.name != "nt" and stat.S_ISFIFO(mode):
+            import select
+
+            ready, _, _ = select.select([sys.stdin], [], [], grace_s)
+            return sys.stdin.read() if ready else ""
+    except (OSError, ValueError):
+        return ""
+    return ""
+
+
+async def _headless(a: argparse.Namespace) -> int:
+    prompt = " ".join(a.prompt).strip()
+    piped = _read_piped_stdin()
+    if piped:
+        if piped.strip():
+            prompt = f"{prompt}\n\n<stdin>\n{piped[:200_000]}\n</stdin>" if prompt else piped
+    if not prompt:
+        print("rein: -p needs a prompt (argument or stdin)", file=sys.stderr)
+        return 2
+    rt = await _runtime(a)
+    try:
+        kb = rt.services.knowledge
+        if kb is not None and rt.settings.rag.paths and (kb.is_empty() or rt.settings.rag.auto_index):
+            await kb.index()  # incremental: unchanged files are skipped by mtime/size
+        session = _session(rt, a)
+        agent = rt.agent_for(session, approver=None)  # no approver: anything needing approval is denied
+        final: TurnEnded | None = None
+        async with contextlib.aclosing(agent.run(prompt)) as events:
+            async for ev in events:
+                if a.output_format == "stream-json":
+                    print(json.dumps(event_to_json(ev), ensure_ascii=False, default=str), flush=True)
+                elif isinstance(ev, Notice) and ev.level in ("warning", "error"):
+                    print(f"rein: {ev.text}", file=sys.stderr)
+                if isinstance(ev, TurnEnded):
+                    final = ev
+        rt.after_turn(agent)
+        await rt.drain(15)
+        ok = final is not None and final.stop_reason in ("end_turn", "stop_sequence")
+        if a.output_format == "text":
+            print(final.text if final else "")
+        elif a.output_format == "json":
+            print(
+                json.dumps(
+                    {
+                        "result": final.text if final else "",
+                        "is_error": not ok,
+                        "stop_reason": final.stop_reason if final else None,
+                        "session_id": session.id,
+                        "iterations": final.iterations if final else 0,
+                        "tool_calls": final.tool_calls if final else 0,
+                        "cost_usd": round(final.cost_usd, 6) if final else 0,
+                        "duration_s": round(final.seconds, 2) if final else 0,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        return 0 if ok else 1
+    finally:
+        await rt.aclose()
+
+
+async def _interactive(a: argparse.Namespace) -> int:
+    from rein.ui.app import ReinApp
+
+    rt = await _runtime(a)
+    try:
+        kb = rt.services.knowledge
+        if kb is not None and rt.settings.rag.paths and kb.is_empty():
+            # First run: index before the session's system prompt advertises the knowledge base.
+            from rich.console import Console
+
+            with Console().status("Indexing the knowledge base (first run)…"):
+                await kb.index()
+        app = ReinApp(rt, _session(rt, a))
+        if a.resume or a.cont:
+            app.console.print(f"[dim]Resumed {app.session.id} ({len(app.session.messages)} messages)[/]")
+            app.replay_tail()
+        if kb is not None and rt.settings.rag.auto_index and rt.settings.rag.paths:
+            rt._spawn(kb.index())  # incremental refresh in the background
+        return await app.run(" ".join(a.prompt).strip() or None)
+    finally:
+        await rt.aclose()
+
+
+async def _subcommand(argv: list[str]) -> int:
+    cmd, rest = argv[0], argv[1:]
+    a = _parser().parse_args([])
+    if cmd == "index":
+        force = "--force" in rest
+        paths = [x for x in rest if x != "--force"] or None
+        rt = await _runtime(a, start_mcp=False)
+        try:
+            kb = rt.services.knowledge
+            if kb is None:
+                from rein.config import RagConfig
+                from rein.rag.embeddings import make_embedder
+                from rein.rag.knowledge import KnowledgeBase
+
+                if not paths:
+                    print(
+                        "No [rag] paths configured. Pass paths (rein index docs/) or set rag.paths in .rein/config.toml."
+                    )
+                    return 2
+                kb = KnowledgeBase(
+                    rt.root,
+                    RagConfig(**{**rt.settings.rag.model_dump(), "paths": paths}),
+                    make_embedder(rt.settings.rag),
+                )
+            rep = await kb.index(
+                paths, force=force, progress=lambda p, i, n: print(f"\r[{i}/{n}] {p[:70]:<70}", end="")
+            )
+            print(
+                f"\n+{rep.added} new, {rep.updated} updated, {rep.removed} removed, {rep.unchanged} unchanged, "
+                f"{rep.chunks} chunks, {rep.embedded} embedded in {rep.seconds:.1f}s"
+            )
+            for e in rep.errors:
+                print("  error:", e)
+            print(json.dumps(kb.stats()))
+            return 0
+        finally:
+            await rt.aclose()
+    if cmd == "sessions":
+        rt = await _runtime(a, start_mcp=False)
+        try:
+            for r in rt.store.list(str(rt.root), limit=30):
+                print(f"{r['id']}  {r['messages']:>4} msgs  ${r['cost']:.3f}  {r['title']}")
+            return 0
+        finally:
+            await rt.aclose()
+    if cmd == "memory":
+        rt = await _runtime(a, start_mcp=False)
+        try:
+            mem = rt.services.memory
+            if mem is None:
+                print("memory disabled")
+                return 1
+            sub = rest[0] if rest else "list"
+            if sub == "list":
+                for m in mem.list():
+                    print(m.render())
+            elif sub == "search" and len(rest) > 1:
+                for m, s in await mem.search(" ".join(rest[1:]), 10):
+                    print(f"{s:.2f}  {m.render()}")
+            elif sub == "add" and len(rest) > 1:
+                print(await mem.add(" ".join(rest[1:])))
+            elif sub in ("forget", "delete") and len(rest) > 1:
+                print("deleted" if mem.delete(int(rest[1].lstrip("#"))) else "not found")
+            elif sub == "export":
+                print(json.dumps([m.__dict__ for m in [*mem.list(limit=10_000)]], indent=1, default=str))
+            else:
+                print("usage: rein memory [list | search Q | add TEXT | forget ID | export]")
+            return 0
+        finally:
+            await rt.aclose()
+    if cmd == "config":
+        from rein.config import load_settings
+        from rein.credentials import Credentials
+        from rein.paths import find_project_root
+
+        root = find_project_root()
+        print(load_settings(root, env=Credentials(root).get).model_dump_json(indent=2))
+        return 0
+    if cmd == "keys":
+        return _keys(rest)
+    if cmd == "doctor":
+        from rich.console import Console
+
+        from rein.ui.commands import doctor_report
+        from rein.ui.theme import THEME
+
+        rt = await _runtime(a)
+        try:
+            await doctor_report(rt, Console(theme=THEME), rt.settings.model.name)
+            return 0
+        finally:
+            await rt.aclose()
+    return 2
+
+
+_KEYS_USAGE = """usage: rein keys                    show which API keys are found, and where
+       rein keys set PROVIDER       store a key in ~/.rein/.env (mode 600; prompts without echo,
+                                    or reads one line from stdin when piped)
+       rein keys unset PROVIDER     remove it again
+       rein keys path               print the path of the user-level .env file
+PROVIDER is a provider name (anthropic, openai, gemini, deepseek, openrouter, or one from
+[providers.*]) or the variable name itself (e.g. OPENAI_API_KEY)."""
+
+
+def _keys(rest: list[str]) -> int:
+    import getpass
+
+    from rein.config import load_settings
+    from rein.credentials import (
+        Credentials,
+        git_ignores,
+        mask,
+        remove_user_key,
+        save_user_key,
+        user_env_file,
+    )
+    from rein.paths import find_project_root
+    from rein.providers import profiles
+
+    root = find_project_root()
+    creds = Credentials(root)
+    table = profiles(load_settings(root, env=creds.get))
+    sub = rest[0] if rest else "list"
+    if sub == "list":
+        for p in table.values():
+            if not p.key_envs:
+                print(f"  {p.name:<11} no key needed ({p.base_url})")
+                continue
+            found = creds.first(p.key_envs)
+            if found:
+                print(f"✔ {p.name:<11} {found[0]} = {mask(found[1])}   from {creds.source(found[0])}")
+            else:
+                print(f"✖ {p.name:<11} {' or '.join(p.key_envs)} not set")
+        print(
+            f"\nLookup order: environment, {root / '.env'}, {user_env_file()}. "
+            "Values from .env files are not exported to commands the agent runs."
+        )
+        for path in creds.insecure_files():
+            print(f"⚠ {path} is readable by other users: chmod 600 {path}")
+        if (root / ".env").is_file() and git_ignores(root, ".env") is False:
+            print(f"⚠ {root / '.env'} is not git-ignored: add .env to .gitignore so keys are never committed")
+        return 0
+    if sub == "path":
+        print(user_env_file())
+        return 0
+    if sub in ("set", "unset") and len(rest) >= 2:
+        target = rest[1]
+        if target in table:
+            if not table[target].key_envs:
+                print(f"rein: {target} needs no API key", file=sys.stderr)
+                return 2
+            name = table[target].key_envs[0]
+        elif target.replace("_", "").isalnum() and target.upper() == target:
+            name = target
+        else:
+            print(f"rein: unknown provider {target!r}\n{_KEYS_USAGE}", file=sys.stderr)
+            return 2
+        if sub == "unset":
+            removed = remove_user_key(name)
+            print(
+                f"Removed {name} from {user_env_file()}."
+                if removed
+                else f"{name} was not in {user_env_file()}."
+            )
+            return 0
+        if sys.stdin is not None and sys.stdin.isatty():
+            value = getpass.getpass(f"{name} (input hidden): ")
+        else:
+            value = sys.stdin.readline() if sys.stdin is not None else ""
+        try:
+            path = save_user_key(name, value)
+        except ValueError as e:
+            print(f"rein: {e}", file=sys.stderr)
+            return 2
+        print(f"Saved {name} to {path} (readable only by you).")
+        if os.environ.get(name):
+            print(f"Note: {name} is also exported in this shell, and the exported value takes precedence.")
+        return 0
+    print(_KEYS_USAGE, file=sys.stderr)
+    return 2
+
+
+def _run(coro_fn: Any) -> int:
+    try:
+        return int(asyncio.run(coro_fn()))
+    except AuthError as e:
+        print(f"rein: {e}", file=sys.stderr)
+        return 1
+    except ConfigError as e:
+        print(f"rein: configuration error: {e}", file=sys.stderr)
+        return 2
+    except SessionNotFound as e:
+        print(f"rein: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] in SUBCOMMANDS:
+        setup_logging("--debug" in argv)
+        args = [x for x in argv if x != "--debug"]
+        return _run(lambda: _subcommand(args))
+    a = _parser().parse_args(argv)
+    setup_logging(a.debug)
+    if not a.headless and (not sys.stdin.isatty() or not sys.stdout.isatty()):
+        print("rein: interactive mode needs a terminal; use -p for headless runs.", file=sys.stderr)
+        return 2
+    return _run(lambda: _headless(a) if a.headless else _interactive(a))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

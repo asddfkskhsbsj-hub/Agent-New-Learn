@@ -1,0 +1,379 @@
+"""Composition root: builds every subsystem from configuration.
+
+Frontends (TUI, headless CLI, tests, or your own code) create one ``Runtime``
+per process and ask it for an :class:`~rein.core.agent.Agent` per session.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from rein import models
+from rein.config import Settings, load_settings
+from rein.core.agent import Agent, Approver
+from rein.core.hooks import HookManager
+from rein.core.messages import user_message
+from rein.core.permissions import PermissionEngine
+from rein.core.prompts import CONTEXTUAL_CHUNK_PROMPT, SUBAGENT_PROMPT, PromptContext, build_system_prompt
+from rein.core.session import Session, SessionNotFound, SessionStore
+from rein.credentials import Credentials
+from rein.llm.anthropic_provider import server_tool_definitions
+from rein.llm.base import ModelRequest, Provider, complete
+from rein.llm.router import KeyStatus, ProviderRouter
+from rein.memory.store import MemoryStore
+from rein.models import get_model
+from rein.paths import find_project_root, project_state_dir, state_db_path
+from rein.providers import route
+from rein.rag.embeddings import make_embedder
+from rein.rag.knowledge import KnowledgeBase
+from rein.storage.db import Database
+from rein.tools.base import Services, ToolRegistry
+from rein.tools.fs import EditFile, Glob, Grep, ReadFile, WriteFile
+from rein.tools.knowledge import KnowledgeSearch
+from rein.tools.mcp import McpManager, load_mcp_specs
+from rein.tools.memory_tools import MemoryDelete, MemorySave, MemorySearch
+from rein.tools.planning import ExitPlanMode, TodoWrite
+from rein.tools.shell import Bash
+from rein.tools.sql import SqlManager, SqlQuery, SqlSchema
+from rein.tools.task import SubagentRunner, Task
+
+log = logging.getLogger(__name__)
+
+SUBAGENT_EXCLUDE = {"task", "todo_write", "exit_plan_mode", "memory_save", "memory_delete"}
+
+
+@dataclass
+class Runtime:
+    settings: Settings
+    root: Path
+    cwd: Path
+    db: Database
+    store: SessionStore
+    provider: Provider
+    permissions: PermissionEngine
+    services: Services
+    credentials: Credentials = field(default_factory=Credentials)
+    embedder: Any = None
+    registry: ToolRegistry = field(default_factory=ToolRegistry)
+    background: set[asyncio.Task[Any]] = field(default_factory=set)
+
+    @classmethod
+    async def create(
+        cls,
+        *,
+        cwd: Path | None = None,
+        overrides: dict[str, Any] | None = None,
+        provider: Provider | None = None,
+        persist: bool = True,
+        start_mcp: bool = True,
+        credentials: Credentials | None = None,
+    ) -> Runtime:
+        cwd = (cwd or Path.cwd()).resolve()
+        root = find_project_root(cwd)
+        creds = credentials if credentials is not None else Credentials(root)
+        settings = load_settings(root, overrides, env=creds.get)
+        configure_models(settings)
+        db = Database(state_db_path() if persist else ":memory:")
+        provider = provider or ProviderRouter(settings, creds)
+        rt = cls(
+            settings=settings,
+            root=root,
+            cwd=cwd,
+            db=db,
+            store=SessionStore(db),
+            provider=provider,
+            permissions=PermissionEngine(settings, root, persist=persist),
+            services=Services(),
+            credentials=creds,
+        )
+        embedder = rt.embedder = make_embedder(settings.rag, creds.get)
+        if settings.sql.connections:
+            rt.services.sql = SqlManager(settings.sql.connections, root, lookup=creds.get)
+        if settings.rag.paths or (root / ".rein" / "knowledge.db").exists():
+            project_state_dir(root)
+            rt.services.knowledge = KnowledgeBase(
+                root,
+                settings.rag,
+                embedder,
+                contextualizer=rt._contextualize if settings.rag.contextual else None,
+            )
+        if settings.memory.enabled:
+            rt.services.memory = MemoryStore(db, str(root), embedder)
+        if settings.mcp.enabled and start_mcp:
+            specs = load_mcp_specs(root, lookup=creds.get)
+            if specs:
+                rt.services.mcp = McpManager(specs, settings.mcp, root)
+                await rt.services.mcp.start()
+        rt.services.subagents = SubagentRunner(rt._build_subagent, settings.subagent.max_parallel)
+        rt.registry = rt._build_registry()
+        return rt
+
+    # ------------------------------------------------------------------ tools & prompt
+
+    def _build_registry(self) -> ToolRegistry:
+        s = self.services
+        tools = [
+            ReadFile(),
+            WriteFile(),
+            EditFile(),
+            Glob(),
+            Grep(),
+            Bash(),
+            TodoWrite(),
+            ExitPlanMode(),
+            Task(),
+        ]
+        if s.sql is not None:
+            tools += [SqlSchema(), SqlQuery()]
+        if s.knowledge is not None:
+            tools.append(KnowledgeSearch())
+        if s.memory is not None:
+            tools += [MemorySave(), MemorySearch(), MemoryDelete()]
+        if s.mcp is not None:
+            tools += s.mcp.tools()
+        return ToolRegistry(tools)
+
+    def resources(self) -> list[str]:
+        s, lines = self.services, []
+        if s.knowledge is not None:
+            st = s.knowledge.stats()
+            paths = ", ".join(self.settings.rag.paths) or "(indexed paths)"
+            lines.append(
+                f"Knowledge base: {st['documents']} documents, {st['chunks']} chunks from {paths} "
+                "(search with knowledge_search)."
+            )
+        if s.sql is not None:
+            lines.append("SQL connections (inspect with sql_schema, query with sql_query):")
+            lines += s.sql.describe()
+        if s.mcp is not None:
+            for st in s.mcp.status():
+                if st["state"] == "connected":
+                    lines.append(
+                        f"MCP server '{st['name']}': {st['tools']} tools (prefixed mcp__{st['name']}__)."
+                    )
+        return lines
+
+    def system_prompt(self, model: str) -> list[dict[str, Any]]:
+        core = self.services.memory.core(self.settings.memory.core_limit) if self.services.memory else []
+        return build_system_prompt(
+            PromptContext(
+                self.root,
+                self.cwd,
+                model,
+                core_memories=core,
+                resources=self.resources(),
+                web=bool(server_tool_definitions(self.settings, get_model(model))),
+            )
+        )
+
+    # ------------------------------------------------------------------ models & keys
+
+    def small_model(self, main: str | None = None) -> str:
+        """The model for background work: configured, else the main model's provider default.
+
+        Never silently another provider: memory extraction sees conversation excerpts.
+        """
+        if self.settings.model.small_model:
+            return self.settings.model.small_model
+        main = main or self.settings.model.name
+        p = route(main, self.settings).provider
+        if not p.small_model:
+            return main
+        if p.custom or main.startswith(f"{p.name}/"):
+            return f"{p.name}/{p.small_model}"
+        return p.small_model
+
+    def key_status(self, model: str) -> KeyStatus | None:
+        """API-key status for ``model``'s provider (None for injected test providers)."""
+        fn = getattr(self.provider, "key_status", None)
+        return fn(model) if fn is not None else None
+
+    # ------------------------------------------------------------------ sessions & agents
+
+    def new_session(self, model: str | None = None) -> Session:
+        return self.store.create(str(self.root), model or self.settings.model.name)
+
+    def load_session(self, ref: str | None) -> Session:
+        sid = (
+            self.store.latest(str(self.root))
+            if ref in (None, "", "latest")
+            else (self.store.resolve(ref) or ref)
+        )
+        if not sid:
+            raise SessionNotFound("no previous session in this project")
+        return self.store.load(sid)
+
+    def agent_for(self, session: Session, approver: Approver | None = None) -> Agent:
+        mem = self.services.memory
+        recall = self._recall_for(session) if mem is not None and self.settings.memory.auto_recall else None
+        return Agent(
+            settings=self.settings,
+            provider=self.provider,
+            session=session,
+            store=self.store,
+            tools=self.registry,
+            permissions=self.permissions,
+            hooks=HookManager(self.settings.hooks, self.root, session.id),
+            services=self.services,
+            root=self.root,
+            system=session.system or self.system_prompt(session.model),
+            server_tools=server_tool_definitions(self.settings, get_model(session.model)),
+            approver=approver,
+            recall=recall,
+            on_compacted=lambda summary: self._spawn(self._save_episode(session, summary)),
+        )
+
+    def _recall_for(self, session: Session) -> Any:
+        async def recall(text: str) -> list[str]:
+            assert self.services.memory is not None
+            seen = set(session.state.get("recalled", []))
+            mems = await self.services.memory.recall(text, k=self.settings.memory.recall_k, already=seen)
+            session.state["recalled"] = sorted(seen | {m.id for m in mems})
+            return [m.render() for m in mems]
+
+        return recall
+
+    def _build_subagent(self, parent: Session) -> Agent:
+        cfg = self.settings
+        model = cfg.subagent.model or parent.model
+        child = self.store.create(str(self.root), model, parent_id=parent.id, title="sub-agent")
+        settings = cfg.model_copy(
+            update={"context": cfg.context.model_copy(update={"max_turns": cfg.subagent.max_turns})}
+        )
+        tools = ToolRegistry(
+            [t for t in self.registry if t.name not in SUBAGENT_EXCLUDE and (t.read_only or t.name == "bash")]
+        )
+        perms = PermissionEngine(cfg, self.root, persist=False)
+        perms.mode = "plan"  # read-only: anything with side effects is refused, never prompted
+        server_tools = server_tool_definitions(cfg, get_model(model))
+        system = build_system_prompt(
+            PromptContext(self.root, self.cwd, model, resources=self.resources(), web=bool(server_tools))
+        )
+        system[0] = {"type": "text", "text": SUBAGENT_PROMPT, "cache_control": {"type": "ephemeral"}}
+        return Agent(
+            settings=settings,
+            provider=self.provider,
+            session=child,
+            store=self.store,
+            tools=tools,
+            permissions=perms,
+            hooks=HookManager([], self.root, child.id),
+            services=self.services,
+            root=self.root,
+            system=system,
+            server_tools=server_tools,
+            approver=None,
+            depth=1,
+            effort=cfg.subagent.effort,
+            purpose="subagent",
+        )
+
+    # ------------------------------------------------------------------ background work
+
+    def _spawn(self, coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self.background.add(task)
+        task.add_done_callback(self.background.discard)
+        return task
+
+    async def _save_episode(self, session: Session, summary: str) -> None:
+        if self.services.memory is not None and summary:
+            try:
+                await self.services.memory.add_episode(summary, session.id)
+            except Exception:
+                log.exception("saving episode failed")
+
+    def after_turn(self, agent: Agent) -> None:
+        st = agent.session.state
+        st["user_turns"] = int(st.get("user_turns", 0)) + 1
+        m = self.settings.memory
+        if (
+            self.services.memory is not None
+            and m.auto_extract
+            and st["user_turns"] - int(st.get("extract_turn", 0)) >= m.extract_every_turns
+        ):
+            st["extract_turn"] = st["user_turns"]
+            self._spawn(self.extract_memories(agent.session))
+
+    async def extract_memories(self, session: Session) -> list[str]:
+        mem = self.services.memory
+        if mem is None:
+            return []
+        cursor = int(session.state.get("memory_cursor", 0))
+        msgs = session.messages[cursor:]
+        session.state["memory_cursor"] = len(session.messages)
+        try:
+            changes = await mem.extract(self.provider, self.small_model(session.model), msgs, session.id)
+        except Exception as e:
+            log.warning("memory extraction failed: %s", e)
+            return []
+        self.store.save_state(session)
+        return changes
+
+    async def _contextualize(self, doc: str, chunk: str) -> str:
+        req = ModelRequest(
+            model=self.small_model(),
+            system=[],
+            messages=[
+                user_message(
+                    {
+                        "type": "text",
+                        "text": f"<document>\n{doc[:150_000]}\n</document>",
+                        "cache_control": {"type": "ephemeral"},
+                    },
+                    CONTEXTUAL_CHUNK_PROMPT.format(chunk=chunk),
+                )
+            ],
+            max_tokens=400,
+            effort="low",
+            cache=False,
+            allow_fallbacks=False,
+            purpose="rag",
+        )
+        resp = await complete(self.provider, req)
+        return "".join(b.get("text", "") for b in resp.content if b.get("type") == "text")
+
+    async def drain(self, timeout: float = 20.0) -> None:
+        if self.background:
+            await asyncio.wait(list(self.background), timeout=timeout)
+
+    async def aclose(self) -> None:
+        await self.drain(10.0)
+        pending = list(self.background)
+        for t in pending:
+            t.cancel()
+        if pending:  # let cancelled work unwind (closing DB cursors, HTTP streams) before closing
+            await asyncio.gather(*pending, return_exceptions=True)
+        if self.services.mcp is not None:
+            await self.services.mcp.aclose()
+        if self.services.knowledge is not None:
+            self.services.knowledge.close()
+        if self.services.sql is not None:
+            self.services.sql.close()
+        if (close := getattr(self.embedder, "aclose", None)) is not None:
+            await close()
+        await self.provider.close()
+        self.db.close()
+
+
+def configure_models(settings: Settings) -> None:
+    """Install ``[models.*]`` overrides and ``[providers.*]`` names into the model catalog."""
+    models.configure(
+        {mid: ov.model_dump(exclude_none=True) for mid, ov in settings.models.items()},
+        {
+            name: {
+                k: v
+                for k, v in (
+                    ("context_window", pc.context_window),
+                    ("max_output", pc.max_output),
+                    ("vision", pc.vision),
+                )
+                if v is not None
+            }
+            for name, pc in settings.providers.items()
+        },
+    )

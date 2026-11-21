@@ -1,0 +1,195 @@
+"""Permission engine.
+
+Evaluation order for a tool call (first match wins):
+
+1. ``deny`` rules (any subject matched) -> deny
+2. the tool's own verdict is deny -> deny
+3. plan mode and the tool is not read-only -> deny with guidance
+4. bypass mode -> allow
+5. the tool's own verdict is allow (read-only work inside the workspace, safe
+   shell commands, read-only SQL) -> allow
+6. ``allow`` rules covering *every* subject -> allow
+7. accept-edits mode and the tool only edits files in the workspace -> allow
+8. otherwise -> ask the user (or deny in headless runs without an approver)
+
+Rules look like ``tool`` or ``tool(pattern)``; the pattern's meaning depends on
+the tool's ``rule_kind``: shell command prefixes (``bash(git diff:*)``),
+gitignore-style path globs (``edit_file(src/**)``), domains
+(``web_fetch(domain:example.com)``) or literal globs. Tool names accept globs
+(``mcp__github__*``).
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import re
+from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+import pathspec
+
+from rein.config import PermissionMode, Settings, persist_allow_rule
+
+if TYPE_CHECKING:
+    from rein.tools.base import Tool, ToolContext
+
+
+class Decision(StrEnum):
+    ALLOW = "allow"
+    ASK = "ask"
+    DENY = "deny"
+
+
+@dataclass(slots=True)
+class PermissionCheck:
+    decision: Decision
+    subjects: list[str] = field(default_factory=list)  # what rules are matched against
+    reason: str = ""
+    suggest: str | None = None  # rule offered as "don't ask again"
+    warning: str | None = None  # prominent caution (dangerous command, outside workspace)
+    title: str = ""
+    detail: str = ""
+    display: dict[str, Any] | None = None
+    read_only: bool = False  # this particular call is read-only (e.g. `git status`)
+
+
+@dataclass(slots=True)
+class ApprovalRequest:
+    tool_name: str
+    label: str
+    title: str
+    detail: str = ""
+    display: dict[str, Any] | None = None
+    warning: str | None = None
+    suggest: str | None = None
+    kind: Literal["tool", "plan"] = "tool"
+
+
+@dataclass(slots=True)
+class ApprovalResponse:
+    choice: Literal["allow_once", "allow_always", "deny"]
+    feedback: str | None = None
+    mode: PermissionMode | None = None  # plan approval may switch the mode
+
+
+_RULE = re.compile(r"^\s*([A-Za-z0-9_\-*?]+)\s*(?:\((.*)\))?\s*$", re.S)
+
+
+@dataclass(frozen=True, slots=True)
+class Rule:
+    raw: str
+    tool: str
+    pattern: str | None
+
+    @staticmethod
+    def parse(text: str) -> Rule:
+        m = _RULE.match(text)
+        if not m:
+            raise ValueError(f"invalid permission rule: {text!r}")
+        pat = m.group(2)
+        return Rule(text.strip(), m.group(1), pat.strip() if pat is not None else None)
+
+    def matches(self, tool_name: str, kind: str, subject: str | None, root: Path) -> bool:
+        if not fnmatch.fnmatchcase(tool_name, self.tool):
+            return False
+        if self.pattern is None or self.pattern in ("", "*"):
+            return True
+        if subject is None:
+            return False
+        pat = self.pattern
+        if kind == "command":
+            subj = " ".join(subject.split())
+            if pat.endswith(":*"):
+                prefix = " ".join(pat[:-2].split())
+                return subj == prefix or subj.startswith(prefix + " ")
+            if pat.endswith("*"):
+                return subj.startswith(" ".join(pat[:-1].split()))
+            return subj == " ".join(pat.split())
+        if kind == "path":
+            return _path_matches(pat, Path(subject), root)
+        if kind == "domain":
+            dom = pat.removeprefix("domain:").lower().lstrip("*.")
+            host = subject.lower()
+            return host == dom or host.endswith("." + dom)
+        return fnmatch.fnmatchcase(subject, pat)
+
+
+def _path_matches(pattern: str, path: Path, root: Path) -> bool:
+    if pattern.startswith(("~", "/")):
+        expanded = str(Path(pattern).expanduser()) if pattern.startswith("~") else pattern
+        if expanded.startswith("//"):  # "//abs/path" means an absolute path (as in Claude Code)
+            expanded = expanded[1:]
+        return fnmatch.fnmatchcase(str(path), expanded) or fnmatch.fnmatchcase(
+            str(path), expanded.rstrip("/") + "/**"
+        )
+    try:
+        rel = path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return False
+    return pathspec.GitIgnoreSpec.from_lines([pattern]).match_file(rel)
+
+
+class PermissionEngine:
+    def __init__(self, settings: Settings, root: Path, *, persist: bool = True) -> None:
+        self.root = root
+        self.mode: PermissionMode = settings.permissions.mode
+        self.allow = [Rule.parse(r) for r in settings.permissions.allow]
+        self.deny = [Rule.parse(r) for r in settings.permissions.deny]
+        self.persist = persist
+        self._listeners: list[Any] = []
+
+    def subscribe(self, callback: Any) -> None:
+        self._listeners.append(callback)
+
+    def set_mode(self, mode: PermissionMode) -> None:
+        if mode == self.mode:
+            return
+        self.mode = mode
+        for cb in self._listeners:
+            cb(mode)
+
+    def evaluate(self, tool: Tool, args: Any, ctx: ToolContext) -> PermissionCheck:
+        check = tool.permission(args, ctx)
+        kind, subjects = tool.rule_kind, check.subjects
+
+        for r in self.deny:
+            hit = (
+                r.matches(tool.name, kind, None, self.root)
+                if not subjects
+                else any(r.matches(tool.name, kind, s, self.root) for s in subjects)
+            )
+            if hit:
+                return PermissionCheck(Decision.DENY, reason=f"Denied by permission rule `{r.raw}`.")
+        if check.decision is Decision.DENY:
+            return check
+        if self.mode == "plan" and not (tool.read_only or tool.plan_safe or check.read_only):
+            return PermissionCheck(
+                Decision.DENY,
+                reason="Plan mode is active: only read-only tools may run. Finish researching, then present "
+                "your plan with exit_plan_mode and wait for the user's approval.",
+            )
+        if self.mode == "bypass" or check.decision is Decision.ALLOW:
+            return PermissionCheck(Decision.ALLOW, subjects=subjects)
+        if subjects:
+            if all(any(r.matches(tool.name, kind, s, self.root) for r in self.allow) for s in subjects):
+                return PermissionCheck(Decision.ALLOW, subjects=subjects)
+        elif any(r.matches(tool.name, kind, None, self.root) for r in self.allow):
+            return PermissionCheck(Decision.ALLOW)
+        if self.mode == "accept-edits" and tool.edits_files and check.warning is None:
+            return PermissionCheck(Decision.ALLOW, subjects=subjects)
+        return check
+
+    def grant(self, rule: str) -> None:
+        if rule.startswith("mode:"):  # "allow all edits this session" switches the mode instead
+            self.set_mode(rule.removeprefix("mode:"))  # type: ignore[arg-type]
+            return
+        parsed = Rule.parse(rule)
+        if parsed not in self.allow:
+            self.allow.append(parsed)
+        if self.persist:
+            persist_allow_rule(self.root, parsed.raw)
+
+    def rules_summary(self) -> dict[str, list[str]]:
+        return {"allow": [r.raw for r in self.allow], "deny": [r.raw for r in self.deny]}

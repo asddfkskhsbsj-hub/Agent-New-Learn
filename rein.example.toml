@@ -1,0 +1,159 @@
+# rein configuration reference.
+#
+# Copy the parts you need to one of (later files override earlier ones):
+#   ~/.rein/config.toml                user-wide defaults
+#   <project>/.rein/config.toml        project settings (commit this)
+#   <project>/.rein/config.local.toml  personal overrides (git-ignored)
+# Environment: REIN_MODEL, REIN_SMALL_MODEL, REIN_EFFORT, REIN_PERMISSION_MODE, REIN_NO_BETAS=1, REIN_HOME.
+# These (and API keys) may also live in <project>/.env or ~/.rein/.env; see .env.example and `rein keys`.
+# Permission rules (allow/deny) and hooks accumulate across files; everything else is overridden.
+# Every value below is the built-in default unless marked "example".
+
+[model]
+name = "claude-opus-5-5"         # main model; the name picks the provider:
+                                 #   claude-*  Anthropic      gpt-* / o3 / o4-*  OpenAI
+                                 #   gemini-*  Google Gemini  deepseek-*         DeepSeek
+                                 #   openrouter/<vendor>/<model>, ollama/<model>, <provider>/<model> ([providers.*])
+                                 # budget examples: "deepseek-flash", "gemini-3.5-flash-lite", "gpt-5.4-nano"
+effort = "medium"                # low | medium | high | xhigh | max (mapped to each provider's reasoning setting)
+max_tokens = 64000               # per response; thinking counts toward it
+thinking_display = "updates"     # Claude only: updates (progress notes) | summarized | omitted
+# small_model = "gpt-5.4-nano"   # background work (memory extraction, contextual retrieval); default: the main
+                                 # model's provider picks (claude-haiku-5-5, gpt-5.4-nano, gemini-3.5-flash-lite,
+                                 # deepseek-flash), so conversation excerpts never go to a provider you didn't choose
+fallbacks = "default"            # Claude server-side refusal fallbacks ("off" to disable)
+
+[api]                            # Anthropic API (other providers: [providers.*] below)
+# base_url = "https://my-gateway.example.com"   # example; eager tool streaming turns off for gateways
+timeout_s = 600
+max_retries = 4                  # rate limits, overload, 5xx, dropped connections (with backoff)
+betas = true                     # master switch for beta features (each also auto-disables if rejected)
+thinking_mismatch = "drop_block" # preserved-thinking check: degrade (drop_block) or fail loudly (error)
+eager_input_streaming = "auto"   # auto | on | off
+cache_ttl = "5m"                 # 5m | 1h (1h costs 2x to write; pays off for 5-60 minute gaps)
+
+[context]
+budget_tokens = 200000           # working-set budget (capped by the model's window minus max_tokens)
+compact_at = 0.8                 # compact when the estimated context passes this fraction of the budget
+compaction = "auto"              # auto (server when supported) | server | client | off
+# compaction_instructions = "..." # replaces the built-in summary prompt
+clear_tool_results = true        # Claude: server-side clearing of old tool results (context editing)
+clear_trigger_tokens = 120000
+keep_tool_uses = 6               # most recent tool results always kept
+clear_at_least_tokens = 20000    # clear in large batches so each cache rewrite is worth it
+tool_result_max_chars = 40000    # larger outputs are spilled to .rein/outputs/ and excerpted
+max_turns = 100                  # model calls per user message
+
+[permissions]
+mode = "default"                 # default | accept-edits | plan | bypass
+allow = [
+  # examples:
+  # "bash(npm test:*)",          # command prefix
+  # "bash(make lint)",           # exact command
+  # "edit_file(src/**)",         # gitignore-style path glob
+  # "sql_query(analytics:write)",
+  # "mcp__github__*",            # every tool from one MCP server
+]
+deny = [
+  # "bash(git push:*)",
+  # "read_file(secrets/**)",
+]
+additional_dirs = []             # extra directories treated as part of the workspace
+protect_secrets = true           # ask before reading/editing .env, keys, credentials
+
+[shell]
+timeout_s = 120
+max_timeout_s = 600
+# shell = "/bin/zsh"
+scrub_env = true                 # remove provider API keys from the environment of commands the agent runs
+
+[web]                            # Anthropic server-side tools (Claude models only; no extra API keys)
+search = true
+fetch = true                     # only fetches URLs already present in the conversation
+max_uses = 8
+allowed_domains = []             # set one list or the other, not both
+blocked_domains = []
+
+[rag]
+paths = []                       # example: ["docs", "README.md"]
+auto_index = true                # incremental refresh in the background at startup
+embeddings = "auto"              # auto | voyage | fastembed | openai-compatible | hash | none
+# embedding_model = "voyage-4"   # auto picks: voyage (VOYAGE_API_KEY) > fastembed (if installed) > BM25 only
+# embedding_base_url = "http://localhost:11434/v1"   # example: Ollama or any OpenAI-compatible server
+chunk_tokens = 450
+chunk_overlap_tokens = 60
+top_k = 6
+contextual = false               # Anthropic "contextual retrieval": one small-model call per chunk
+max_file_kb = 2048
+exclude = []                     # gitignore-style patterns on top of .gitignore
+
+[memory]
+enabled = true
+auto_recall = true               # inject relevant memories into each user turn
+recall_k = 5
+auto_extract = true              # review recent turns with the small model and update memory
+extract_every_turns = 4
+core_limit = 12                  # pinned / high-importance memories placed in the system prompt
+
+[subagent]
+# model = "claude-sonnet-5-5"    # default: same model as the main loop
+effort = "low"
+max_turns = 40
+max_parallel = 4
+
+[ui]
+code_theme = "monokai"
+verbose = false
+show_thinking = true
+
+[mcp]
+enabled = true                   # servers live in .mcp.json / .rein/mcp.json / ~/.rein/mcp.json
+connect_timeout_s = 20
+call_timeout_s = 120
+
+# SQL connections (any SQLAlchemy URL; ${VAR} is expanded from the environment or .env files).
+# [sql.connections.shop]
+# url = "sqlite:///examples/shop.db"
+# description = "Demo e-commerce database"
+# read_only = true
+# max_rows = 200
+# timeout_s = 30
+#
+# [sql.connections.analytics]
+# url = "postgresql+psycopg://reader:${PG_PASSWORD}@db.internal/analytics"
+# read_only = true
+
+# Hooks (Claude-Code-compatible contract: JSON on stdin; exit 2 blocks with stderr as the reason).
+# [[hooks]]
+# event = "PreToolUse"           # SessionStart | UserPromptSubmit | PreToolUse | PostToolUse | Stop
+# matcher = "^bash$"             # regex on the tool name (tool events only)
+# command = "python examples/hooks/guard_bash.py"
+# timeout_s = 30
+
+# Providers. Built in: anthropic, openai, gemini, deepseek, openrouter, ollama. A table here adjusts a
+# built-in one or declares any OpenAI-compatible endpoint (vLLM, LM Studio, a company gateway...).
+# API keys are read from the variable named by api_key_env: environment first, then <project>/.env,
+# then ~/.rein/.env (`rein keys set <provider>` writes there with mode 600).
+#
+# [providers.deepseek]
+# extra_body = { thinking = { type = "disabled" } }   # example: cheaper, non-thinking DeepSeek
+#
+# [providers.local]                # use as: model.name = "local/qwen3-coder"
+# base_url = "http://localhost:8000/v1"
+# api_key_env = ""                 # "" = no key needed; or e.g. "LOCAL_LLM_KEY"
+# context_window = 32768           # defaults for this provider's models
+# max_output = 8192
+# vision = false
+# json_schema = false              # server lacks response_format json_schema (JSON mode is used instead)
+# headers = { "X-Team" = "${TEAM_ID}" }
+
+# Models. The built-in catalog (rein/models.py) has limits and prices as of 2026-11; prices change,
+# so correct an entry or add a new model here. Without a price, costs show as $0 and are flagged.
+# [models."gpt-6.1-sol"]
+# provider = "openai"
+# context_window = 400000
+# max_output = 128000
+# price_in = 1.00                  # USD per million input tokens
+# price_out = 6.00
+# cache_read_mult = 0.1            # cached input price relative to price_in
+# vision = true

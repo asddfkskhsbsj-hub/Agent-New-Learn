@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "demo": {
+      "command": "${REIN_PYTHON}",
+      "args": ["mcp_server_demo.py"],
+      "trust": true
+    }
+  }
+}
