@@ -194,8 +194,12 @@ class SqlManager:
                     if not db.exists():
                         raise FileNotFoundError(f"SQLite database not found: {u.database}")
                     # Path.as_uri() percent-encodes ? # % and spaces and handles drive letters,
-                    # which naive "file:{path}" concatenation gets wrong.
-                    uri = db.resolve().as_uri() + "?mode=ro"
+                    # which naive "file:{path}" concatenation gets wrong. No resolve(): on Windows it
+                    # turns a mapped drive into a UNC path; UNC paths get SQLite's file://// form.
+                    uri = db.absolute().as_uri()
+                    if not uri.startswith("file:///"):
+                        uri = "file:////" + uri.removeprefix("file://")
+                    uri += "?mode=ro"
                     kwargs["creator"] = lambda: sqlite3.connect(uri, uri=True, check_same_thread=False)
                     kwargs["poolclass"] = QueuePool
                     kwargs.pop("connect_args")

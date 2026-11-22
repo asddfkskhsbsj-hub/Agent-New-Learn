@@ -23,6 +23,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from rein import textio
 from rein.paths import rein_home
 
 log = logging.getLogger(__name__)
@@ -138,7 +139,8 @@ def _load_file(path: Path, lookup: Lookup) -> DotenvFile | None:
     try:
         if not path.is_file():
             return None
-        text = path.read_text(encoding="utf-8", errors="replace")
+        # A BOM (Notepad) or UTF-16 (PowerShell 5's `>`) would otherwise hide every key, or the first.
+        text = textio.printable(textio.decode(path.read_bytes()).text)
         insecure = os.name != "nt" and bool(path.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO))
     except OSError as e:
         log.warning("cannot read %s: %s", path, e)

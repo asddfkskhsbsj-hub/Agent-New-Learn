@@ -39,9 +39,23 @@ class _RedactingFormatter(logging.Formatter):
 
 
 class _QuietRotatingFileHandler(RotatingFileHandler):
-    """Drops a record it can't write instead of printing a traceback to stderr, which the TUI owns.
+    """Never prints into the terminal the TUI owns, and keeps logging when rotation fails.
 
-    On Windows a rollover fails while another rein process has the log open."""
+    On Windows a rollover fails while another rein process has the log open; this process then
+    keeps appending to the current file instead of dropping every later record."""
+
+    _rotation_failed = False
+
+    def shouldRollover(self, record: logging.LogRecord) -> int:
+        return 0 if self._rotation_failed else super().shouldRollover(record)
+
+    def doRollover(self) -> None:
+        try:
+            super().doRollover()
+        except OSError:
+            self._rotation_failed = True
+            if self.stream is None:
+                self.stream = self._open()
 
     def handleError(self, record: logging.LogRecord) -> None:
         return None

@@ -76,10 +76,46 @@ setup. **Low**: robustness or maintainability.
 - `PostToolUse` hook feedback is dropped for multi-block results; a permission-mode note scheduled by a
   mid-turn compaction waits until the next user turn.
 
-## Fixes
-
-See "Resolution" below; every fix has a regression test in `tests/test_review2.py` unless noted.
-
 ## Resolution
 
-*(filled in after the fixes and the independent review rounds)*
+Every finding below is fixed and pinned by a regression test in `tests/test_review2.py`. Run against the
+original code, 60 of those tests fail; the rest guard behaviour that must keep working, such as ordinary
+read-only commands still running without a prompt.
+
+| ID | Fix |
+|---|---|
+| H1 | New `rein/textio.py`. A file is decoded with the first codec that fits strictly: a byte-order mark (UTF-8 or UTF-16) decides, then UTF-8, then the system's preferred encoding (cp932 on Japanese Windows). Edits are written back in that same codec. A file that fits none keeps its bytes (`surrogateescape`) and accepts only ASCII-only edits. An edit that can't be encoded, or a rewrite that would write back U+FFFD over undecodable bytes, is refused with a clear message. `read_file` names a non-UTF-8 encoding. No lone surrogate reaches the transcript, a diff or the terminal. |
+| H2 | Every file operand of a command that prints file contents is now vetted. An operand with a shell expansion the classifier can't evaluate (`$`, backtick, `{a,b}`, `~-`/`~+`) needs approval. A glob is expanded against the tracked working directory, hidden files included, and every match must pass the secret and workspace checks. Only a pattern-first command's actual pattern is exempt (the `-e`/`--regexp` value, also in attached form, or else the first operand). A `cd` is followed only to a plain path. Secret names match case-insensitively. A jq filter that uses `env`/`$ENV`/`import`/`include`, `date -f`, `du --files0-from`, `tree --fromfile`, `grep -d recurse` and `less +cmd` all need approval. |
+| H3 | The bash tool runs real bash everywhere. On Windows that is Git Bash: `shell.shell`, else the usual install locations, else the copy next to `git.exe`, and never the WSL launcher. If no bash is found, the tool returns a clear error. The working directory is recorded by an `EXIT` trap (`pwd -W` on Git Bash), so it also survives `exit N`. Process trees are ended with `taskkill /T` on Windows and process groups on POSIX, for both commands and hooks (`rein/procutil.py`). Output is decoded as UTF-8, else in the ANSI or OEM code page, and Python children print UTF-8. |
+| M1 | Writes into `.git/`, `.rein/` and `.mcp.json` carry a warning, so accept-edits mode always asks for them. Bypass mode and explicit allow rules still apply. |
+| M2 | `Agent.detach()` unsubscribes from the shared engine; the TUI calls it whenever it replaces the agent (`/clear`, `/resume`). |
+| M3 | Sub-agents run the user's `PreToolUse`/`PostToolUse` hooks; prompt and session hooks stay with the lead agent. |
+| M4 | A duplicate MCP tool name is skipped with a log warning. |
+| M5 | Session creation draws a new id when the INSERT hits a collision. |
+| M6 | When the per-message effort marker isn't applicable (another provider, or the marker negotiated off), the current effort is sent top-level. |
+| M7 | A failed automatic compaction isn't retried for the rest of the turn. Client compaction retries a window that doesn't fit with clipped user-side content; assistant turns stay byte-identical, so their thinking stays valid. A permission-mode note scheduled by a mid-turn compaction is sent in the same turn. |
+| M8 | Piped stdin on Windows is read by a thread with the same grace period, and decoded as UTF-8 or the locale encoding. stdout and stderr never raise on unencodable text; redirected output on Windows is UTF-8. |
+| M9 | Every config and instruction file is read with an explicit encoding: UTF-8 (TOML/JSON accept a byte-order mark), or through `textio` for instruction files. |
+| M10 | Absolute rules match Windows paths (forward slashes, case-insensitive) and the directory itself. `glob` and `grep` suggest rules under their own names. |
+| M11 | Files above 16 MB are streamed by `read_file`; `@file` reads at most 400 KB. ripgrep output is capped while it streams. The Python fallback has a deadline, a stop flag set on cancellation, and an 8 MB per-file cap. |
+| M12 | `paths.expand_user` returns None for `~-`, `~+` and unknown users, and callers treat that as "unknown location". |
+| M13 | When the request carried `output_config.format`, only a message naming effort itself disables effort. |
+| Low | The SQLite read-only connection uses `Path.as_uri()` and a connection factory, and user-supplied `file:` URIs work again. Hook payloads are ASCII JSON. `/model` updates the server tools. The router closes every backend. The OpenAI-compatible provider accepts plain-JSON answers and retries on decoding errors. Memory extraction tolerates code fences. A failed log rollover is silent. `rein index` uses the `.env` keys and creates `.rein/.gitignore`. `rein memory forget abc` no longer crashes. ripgrep's secret-directory exclusions use the shared list. `PostToolUse` feedback reaches multi-block results. |
+
+Not changed, by design or as a known limitation:
+
+- Anthropic feature switches are still per process rather than per model (only the structured-output case,
+  M13, is narrowed). A gateway that rejects a beta for every model would otherwise need one failed request
+  per model; the trade-off is documented here instead of adding per-model state.
+- The memory extractor advances its cursor before the extraction runs, so two overlapping runs never
+  process the same turns. A failed run skips its turns instead of retrying them.
+- The shell classifier remains a convenience, not a sandbox (see the README's limitations).
+
+## Verification
+
+- `pytest` passes: 323 tests (240 before) on Python 3.13 and 3.11 with the owner's pinned versions, plus
+  `ruff check`, `ruff format --check` and `mypy` (56 source files, clean).
+- Windows-only code paths (Git Bash discovery, `taskkill`, `pwd -W`, the stdin thread) can't run in this
+  Linux build environment. Where possible their logic is covered by tests that simulate Windows (Git Bash
+  discovery with a fake install, the stdin reader on a pipe, the cp932 locale). Run `rein doctor` and one
+  short session with a tool call on the Windows machine before relying on them.

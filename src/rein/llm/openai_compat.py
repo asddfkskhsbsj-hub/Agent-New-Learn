@@ -724,7 +724,7 @@ class OpenAICompatProvider:
             raise ProviderError(f"{label}: insufficient account balance: {msg}", status=status)
         if status == 404:
             raise ProviderError(f"{label}: not found: {msg} (model {model!r}?)", status=status)
-        if status in (400, 413, 422) and any(s in low for s in _OVERFLOW):
+        if status == 413 or (status in (400, 422) and any(s in low for s in _OVERFLOW)):
             raise ContextOverflowError(f"{label}: {msg}", status=status)
         raise ProviderError(
             f"{label} rejected the request: {msg}" + (f" ({code})" if code else ""), status=status
@@ -763,16 +763,17 @@ class OpenAICompatProvider:
                         raw = await resp.aread()
                         raise _HTTPStatus(resp.status_code, _loads(raw), resp.headers)
                     asm.request_id = resp.headers.get("x-request-id") or resp.headers.get("request-id")
-                    if "json" in resp.headers.get(
-                        "content-type", ""
-                    ) and "event-stream" not in resp.headers.get("content-type", ""):
-                        # A server that ignores "stream": true and answers with one JSON object.
-                        whole = _loads(await resp.aread())
-                        if isinstance(whole, dict) and whole.get("error"):
-                            raise _StreamError(whole)
-                        if not isinstance(whole, dict) or not whole.get("choices"):
-                            raise httpx2.RemoteProtocolError("unexpected non-streaming response")
-                        for ev in asm.feed(whole):
+                    ctype = resp.headers.get("content-type", "")
+                    if "json" in ctype and "event-stream" not in ctype:
+                        # A server that ignores "stream": true and answers with one JSON object (or one
+                        # that labels its event stream as JSON).
+                        raw = await resp.aread()
+                        events = (
+                            _sse_events(raw.decode("utf-8", "replace").splitlines(), asm)
+                            if raw.lstrip().startswith(b"data:")
+                            else _whole_response_events(_loads(raw), asm)
+                        )
+                        for ev in events:
                             emitted = emitted or ev.kind in (
                                 "text",
                                 "thinking",
@@ -780,7 +781,6 @@ class OpenAICompatProvider:
                                 "tool_start",
                             )
                             yield ev
-                        asm.saw_done = True
                     else:
                         async for ev in self._events(resp, asm):
                             emitted = emitted or ev.kind in (
@@ -841,26 +841,9 @@ class OpenAICompatProvider:
 
     async def _events(self, resp: httpx2.Response, asm: _Assembler) -> AsyncIterator[StreamEvent]:
         async for line in resp.aiter_lines():
-            if not line or line.startswith(":"):  # blank separators and keep-alive comments
-                continue
-            if not line.startswith("data:"):
-                continue
-            data = line[5:].strip()
-            if data == "[DONE]":
-                asm.saw_done = True
+            if _sse_line(line, asm) is _DONE:
                 break
-            try:
-                chunk = json.loads(data)
-            except ValueError:
-                log.debug("skipping unparseable stream line: %.200s", data)
-                continue
-            if isinstance(chunk, list):  # Gemini can wrap error payloads in a list
-                chunk = chunk[0] if chunk else {}
-            if not isinstance(chunk, dict):
-                continue
-            if chunk.get("error"):
-                raise _StreamError(chunk)
-            for ev in asm.feed(chunk):
+            for ev in _sse_chunk_events(line, asm):
                 yield ev
 
     def _response(
@@ -905,6 +888,52 @@ class OpenAICompatProvider:
         if self._client is not None:
             await self._client.aclose()
             self._client = None
+
+
+_DONE = object()
+
+
+def _sse_line(line: str, asm: _Assembler) -> object | None:
+    """``_DONE`` for the terminating ``data: [DONE]`` line (and records it), else None."""
+    if line.startswith("data:") and line[5:].strip() == "[DONE]":
+        asm.saw_done = True
+        return _DONE
+    return None
+
+
+def _sse_chunk_events(line: str, asm: _Assembler) -> Iterator[StreamEvent]:
+    """Events for one SSE line; blank separators, comments and other fields yield nothing."""
+    if not line.startswith("data:"):
+        return
+    data = line[5:].strip()
+    try:
+        chunk = json.loads(data)
+    except ValueError:
+        log.debug("skipping unparseable stream line: %.200s", data)
+        return
+    if isinstance(chunk, list):  # Gemini can wrap error payloads in a list
+        chunk = chunk[0] if chunk else {}
+    if not isinstance(chunk, dict):
+        return
+    if chunk.get("error"):
+        raise _StreamError(chunk)
+    yield from asm.feed(chunk)
+
+
+def _sse_events(lines: list[str], asm: _Assembler) -> Iterator[StreamEvent]:
+    for line in lines:
+        if _sse_line(line, asm) is _DONE:
+            return
+        yield from _sse_chunk_events(line, asm)
+
+
+def _whole_response_events(whole: Any, asm: _Assembler) -> Iterator[StreamEvent]:
+    if isinstance(whole, dict) and whole.get("error"):
+        raise _StreamError(whole)
+    if not isinstance(whole, dict) or not whole.get("choices"):
+        raise httpx2.RemoteProtocolError("unexpected non-streaming response")
+    yield from asm.feed(whole)
+    asm.saw_done = True
 
 
 def _loads(raw: bytes) -> Any:

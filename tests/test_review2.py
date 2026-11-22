@@ -27,9 +27,9 @@ from rein.core.permissions import Decision, PermissionEngine, _path_matches
 from rein.core.prompts import load_instructions
 from rein.core.session import Session, SessionStore
 from rein.llm.base import ContextOverflowError, ModelRequest
-from rein.llm.fake import FakeProvider, FakeTurn, text, tool
+from rein.llm.fake import FakeProvider, text, tool
 from rein.paths import expand_user
-from rein.tools.base import FileTracker, Services, Tool, ToolContext, ToolRegistry, ToolResult
+from rein.tools.base import FileTracker, Services, Tool, ToolContext, ToolResult
 from rein.tools.fs import (
     EditFile,
     EditFileInput,
@@ -313,14 +313,17 @@ async def test_m1_accept_edits_still_asks_for_config_that_can_run_code(tmp_path:
 
 
 async def test_m2_a_replaced_agent_no_longer_saves_mode_changes(make_runtime: Any) -> None:
+    from rein.ui.app import ReinApp
+
     rt = await make_runtime([])
-    a = rt.agent_for(rt.new_session())
-    b_session = rt.new_session()
-    a.detach()
-    b = rt.agent_for(b_session)
-    b.set_mode("bypass")
+    app = ReinApp.__new__(ReinApp)  # the session-switching part of the TUI, without a terminal
+    app.rt = rt
+    app.use_session(rt.new_session())
+    a = app.agent
+    app.use_session(rt.new_session())  # what /clear and /resume do
+    app.agent.set_mode("bypass")
     assert a.session.state.get("permission_mode") == "default"
-    assert b.session.state["permission_mode"] == "bypass"
+    assert app.agent.session.state["permission_mode"] == "bypass"
     assert rt.store.load(a.session.id).state.get("permission_mode") != "bypass"
 
 
@@ -371,14 +374,41 @@ def test_m5_colliding_session_ids_are_redrawn(tmp_path: Path, monkeypatch: pytes
 # ----------------------------------------------------------------------------- M6 effort
 
 
+class _Features:
+    def __init__(self) -> None:
+        self.message_effort, self.system_messages, self.compaction = True, True, False
+
+
 async def test_m6_effort_follows_a_switch_to_another_provider(make_runtime: Any) -> None:
     rt = await make_runtime([], overrides={"model": {"name": "claude-opus-5-5", "effort": "medium"}})
     agent = rt.agent_for(rt.new_session())
-    agent.provider.features = type("F", (), {"message_effort": True, "compaction": False})()  # type: ignore[attr-defined]
+    features = agent.provider.features = _Features()  # type: ignore[attr-defined]
     agent.set_effort("high")
     assert agent.request().effort == "medium"  # Claude: the per-message marker carries "high"
+    assert agent._pending["effort"]["output_config"] == {"effort": "high"}
+    features.system_messages = False  # negotiated off: the provider drops markers...
+    assert agent.request().effort == "high"  # ...so the effort travels top-level
+    features.system_messages = True
     agent.set_model("deepseek-flash")
     assert agent.request().effort == "high"  # no marker support: top-level effort follows the change
+    agent.set_effort("low")  # on a model without markers a marker is still queued...
+    assert agent._pending["effort"]["output_config"] == {"effort": "low"}
+    agent.set_model("claude-opus-5-5")  # ...so it overrides the older marker after switching back
+    assert agent.current_effort == "low"
+
+
+async def test_m6_compaction_makes_the_per_message_effort_top_level(make_runtime: Any) -> None:
+    rt = await make_runtime(
+        [[text("hi")], [text("Summary.")]],
+        overrides={"model": {"name": "claude-opus-5-5", "effort": "medium"}},
+    )
+    agent = rt.agent_for(rt.new_session())
+    agent.provider.features = _Features()  # type: ignore[attr-defined]
+    agent.settings.context.compaction = "client"
+    agent.set_effort("max")
+    await collect(agent.run("go"))
+    await collect(agent.compact())  # the marker is in the summarized range now
+    assert agent.request().effort == "max" and "effort_current" not in agent.session.state
 
 
 # ----------------------------------------------------------------------------- M7 compaction
@@ -464,15 +494,35 @@ async def test_m7_mode_note_after_mid_turn_compaction_is_sent_in_the_same_turn(m
 def test_m8_piped_stdin_is_read_without_select() -> None:
     from rein.cli import _read_pipe_windows
 
-    assert (
-        _read_pipe_windows(io.BufferedReader(io.BytesIO("diff --git ✓\n".encode())), 1.0) == "diff --git ✓\n"
-    )
+    r, w = os.pipe()
+    os.write(w, "diff --git ✓\n".encode())
+    os.close(w)
+    assert _read_pipe_windows(r, 1.0) == "diff --git ✓\n"
+    os.close(r)
     r, w = os.pipe()
     try:  # a pipe nobody writes to: give up after the grace period instead of blocking forever
-        with os.fdopen(r, "rb", buffering=0) as idle:
-            assert _read_pipe_windows(idle, 0.1) == ""
+        assert _read_pipe_windows(r, 0.1) is None
     finally:
         os.close(w)
+        os.close(r)
+
+
+def test_m8_abandoned_stdin_reader_does_not_abort_the_interpreter() -> None:
+    import subprocess
+    import sys
+
+    code = "import sys\nfrom rein.cli import _read_pipe_windows\nprint(_read_pipe_windows(sys.stdin.fileno(), 0.2))\n"
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    try:  # stdin stays open and silent while the child exits
+        rc = proc.wait(timeout=30)
+        err = proc.stderr.read().decode() if proc.stderr else ""
+        assert rc == 0, err
+        assert proc.stdout is not None and proc.stdout.read().strip() == b"None"
+    finally:
+        if proc.stdin is not None:
+            proc.stdin.close()
 
 
 def test_m8_redirected_output_never_raises_on_unencodable_text(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -482,9 +532,10 @@ def test_m8_redirected_output_never_raises_on_unencodable_text(monkeypatch: pyte
     stream = io.TextIOWrapper(buf, encoding="cp932")
     monkeypatch.setattr("sys.stdout", stream)
     _configure_stdio()
-    print("ok ✔ 🙂")
+    print("日本 🙂")
     stream.flush()
-    assert buf.getvalue()
+    assert stream.encoding == "cp932"  # what PowerShell/cmd decode piped output with: left alone
+    assert buf.getvalue().decode("cp932").startswith("日本 ?")
 
 
 # ----------------------------------------------------------------------------- M9 encodings of config files
@@ -674,7 +725,149 @@ async def test_low_model_switch_updates_server_tools(make_runtime: Any) -> None:
     assert {t["name"] for t in agent.server_tools} == {"web_search", "web_fetch"}
 
 
-def test_low_registry_and_events_unaffected() -> None:
-    # Sanity: helpers used above keep their public shapes.
-    assert ToolRegistry().names() == [] and E.Notice("info", "x").text == "x"
-    assert isinstance(FakeTurn([]), FakeTurn)
+# ----------------------------------------------------------------------------- independent review, round 1
+
+
+async def test_r1_explicit_flags_win_over_a_resumed_sessions_state(make_runtime: Any) -> None:
+    import argparse
+
+    from rein.cli import _apply_flags_on_resume
+
+    rt = await make_runtime([])
+    session = rt.new_session()
+    first = rt.agent_for(session)
+    first.set_mode("bypass")
+    first.detach()
+    resumed = rt.agent_for(rt.store.load(session.id))
+    assert resumed.mode == "bypass"  # the saved mode comes back...
+    a = argparse.Namespace(model="deepseek-flash", permission_mode="plan", effort="max")
+    _apply_flags_on_resume(rt, resumed, a)
+    assert resumed.mode == "plan"  # ...unless the command line says otherwise
+    assert resumed.session.model == "deepseek-flash" and resumed.current_effort == "max"
+
+
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16"])
+def test_r1_dotenv_with_bom_or_utf16_is_read(tmp_path: Path, encoding: str) -> None:
+    from rein.credentials import Credentials
+
+    (tmp_path / ".env").write_text("ANTHROPIC_API_KEY=sk-ant-abc\nOTHER=1\n", encoding=encoding)
+    creds = Credentials(tmp_path, environ={}, files=[tmp_path / ".env"])
+    assert creds.get("ANTHROPIC_API_KEY") == "sk-ant-abc" and creds.get("OTHER") == "1"
+
+
+async def test_r1_user_shell_output_answers_a_dangling_round_first(make_runtime: Any) -> None:
+    rt = await make_runtime([])
+    agent = rt.agent_for(rt.new_session())
+    agent._append({"role": "user", "content": [{"type": "text", "text": "go"}]})
+    agent._append({"role": "assistant", "content": [tool("read_file", path="x")]})  # killed mid-round
+    await agent.add_bash_output("git status", "clean")
+    assert validate_history(agent.session.window()) == []
+
+
+async def test_r1_subagents_get_no_plan_mode_note_after_compaction(make_runtime: Any) -> None:
+    rt = await make_runtime([[text("Summary.")]], overrides={"context": {"compaction": "client"}})
+    child = rt._build_subagent(rt.new_session())
+    child._append({"role": "user", "content": [{"type": "text", "text": "research"}]})
+    child._append({"role": "assistant", "content": [{"type": "text", "text": "found"}]})
+    await collect(child.compact())
+    assert child._compaction_ok and "mode" not in child._pending
+
+
+async def test_r1_successful_compaction_lifts_the_back_off(make_runtime: Any) -> None:
+    rt = await make_runtime(
+        [[text("hi")], [text("Summary.")]], overrides={"context": {"compaction": "client"}}
+    )
+    agent = rt.agent_for(rt.new_session())
+    await collect(agent.run("go"))
+    agent._auto_compact_blocked = True
+    await collect(agent.compact())
+    assert agent._compaction_ok and not agent._auto_compact_blocked
+
+
+async def test_r1_summary_request_never_ends_in_user_system_user(make_runtime: Any) -> None:
+    provider = FakeProvider([[text("hi")], [text("Summary.")]])
+    rt = await make_runtime(provider=provider, overrides={"context": {"compaction": "client"}})
+    agent = rt.agent_for(rt.new_session())
+    await collect(agent.run("go"))
+    agent._append({"role": "user", "content": [{"type": "text", "text": "next"}]})
+    agent._append({"role": "system", "content": "The current date is now 2026-11-22."}, kind="meta")
+    await collect(agent.compact())
+    roles = [m["role"] for m in provider.requests[-1].messages[-3:]]
+    assert roles == ["system", "assistant", "user"]
+
+
+def test_r1_failed_log_rotation_keeps_logging(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from logging.handlers import RotatingFileHandler
+
+    from rein.logging_setup import _QuietRotatingFileHandler
+
+    log_file = tmp_path / "rein.log"
+    h = _QuietRotatingFileHandler(log_file, maxBytes=50, backupCount=2, encoding="utf-8")
+
+    def locked(self: Any, source: str, dest: str) -> None:
+        raise PermissionError("in use by another process")
+
+    monkeypatch.setattr(RotatingFileHandler, "rotate", locked)
+    for i in range(20):
+        h.emit(logging.makeLogRecord({"msg": f"record {i}"}))
+    h.close()
+    assert log_file.read_text(encoding="utf-8").count("record") == 20
+
+
+async def test_r1_session_start_hooks_run_once(make_runtime: Any) -> None:
+    from rein.core.hooks import HookResult
+
+    rt = await make_runtime([[text("a")], [text("b")]])
+    agent = rt.agent_for(rt.new_session())
+    calls: list[dict[str, Any]] = []
+
+    def hook(event: str, body: dict[str, Any]) -> HookResult:
+        calls.append(body)
+        return HookResult(context=["branch: main"])
+
+    agent.hooks.register("SessionStart", hook)
+    await collect(agent.run("one"))
+    await collect(agent.run("two"))
+    assert [c["source"] for c in calls] == ["startup"]
+    assert "branch: main" in json.dumps(agent.session.messages[0])
+
+
+async def test_r1_openai_compatible_413_compacts_and_json_labelled_sse_streams() -> None:
+    from rein.llm.openai_compat import OpenAICompatProvider
+    from rein.providers import profiles
+
+    s = Settings()
+    req = ModelRequest(model="ollama/llama3", system=[], messages=[{"role": "user", "content": "hi"}])
+
+    def too_large(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(413, text="<html>Request Entity Too Large</html>")
+
+    p = OpenAICompatProvider(
+        profiles(s)["ollama"], s, api_key=None, transport=httpx2.MockTransport(too_large)
+    )
+    with pytest.raises(ContextOverflowError):
+        [ev async for ev in p.stream(req)]
+    await p.close()
+
+    def mislabelled(request: httpx2.Request) -> httpx2.Response:
+        body = (
+            'data: {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}\n\ndata: [DONE]\n\n'
+        )
+        return httpx2.Response(200, headers={"content-type": "application/json"}, content=body.encode())
+
+    p = OpenAICompatProvider(
+        profiles(s)["ollama"], s, api_key=None, transport=httpx2.MockTransport(mislabelled)
+    )
+    events = [ev async for ev in p.stream(req)]
+    assert events[-1].response is not None and events[-1].response.content == [{"type": "text", "text": "ok"}]
+    await p.close()
+
+
+def test_r1_a_malformed_mcp_entry_is_skipped(tmp_path: Path) -> None:
+    from rein.tools.mcp import load_mcp_specs
+
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"bad": {"command": "x", "env": ["A=1"]}, "good": {"command": "y"}}}),
+        encoding="utf-8",
+    )
+    assert list(load_mcp_specs(tmp_path)) == ["good"]

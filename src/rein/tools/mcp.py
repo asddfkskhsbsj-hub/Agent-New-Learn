@@ -78,21 +78,25 @@ def load_mcp_specs(root: Path, lookup: Lookup | None = None) -> dict[str, McpSer
             log.warning("ignoring %s: %s", f, e)
             continue
         for name, raw in servers.items():
-            if not isinstance(raw, dict):
-                log.warning("ignoring MCP server %r in %s: not an object", name, f)
-                continue
-            t = raw.get("type") or ("http" if raw.get("url") else "stdio")
-            specs[name] = McpServerSpec(
-                name=name,
-                command=x(str(raw["command"])) if raw.get("command") else None,
-                args=[x(str(a)) for a in raw.get("args", [])],
-                env={k: x(str(v)) for k, v in (raw.get("env") or {}).items()},
-                url=x(raw["url"]) if raw.get("url") else None,
-                headers={k: x(str(v)) for k, v in (raw.get("headers") or {}).items()},
-                transport="sse" if t == "sse" else ("http" if t in ("http", "streamable-http") else "stdio"),
-                trust=bool(raw.get("trust", False)),
-                disabled=bool(raw.get("disabled", False)),
-            )
+            try:
+                if not isinstance(raw, dict):
+                    raise TypeError("not an object")
+                t = raw.get("type") or ("http" if raw.get("url") else "stdio")
+                specs[name] = McpServerSpec(
+                    name=name,
+                    command=x(str(raw["command"])) if raw.get("command") else None,
+                    args=[x(str(a)) for a in raw.get("args", [])],
+                    env={k: x(str(v)) for k, v in (raw.get("env") or {}).items()},
+                    url=x(str(raw["url"])) if raw.get("url") else None,
+                    headers={k: x(str(v)) for k, v in (raw.get("headers") or {}).items()},
+                    transport="sse"
+                    if t == "sse"
+                    else ("http" if t in ("http", "streamable-http") else "stdio"),
+                    trust=bool(raw.get("trust", False)),
+                    disabled=bool(raw.get("disabled", False)),
+                )
+            except (TypeError, AttributeError, ValueError) as e:  # one bad entry must not stop rein
+                log.warning("ignoring MCP server %r in %s: %s", name, f, e)
     return specs
 
 

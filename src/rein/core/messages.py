@@ -121,7 +121,7 @@ def pending_tool_use_ids(messages: Sequence[Message]) -> list[str]:
 
 
 def validate_history(messages: Sequence[Message]) -> list[str]:
-    """Structural checks the API would reject; used in tests and on resume."""
+    """Structural checks the API would reject (used by the tests after every scenario)."""
     problems: list[str] = []
     pending: set[str] = set()
     for i, m in enumerate(messages):

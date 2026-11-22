@@ -171,6 +171,7 @@ class Agent:
         self._pending: dict[str, Message] = {}
         self._compaction_ok = False
         self._auto_compact_blocked = False  # an automatic compaction failed this turn: don't retry each round
+        self._session_hooks_done = False
         self._interrupted_partial: str | None = None
         self._partial: list[str] = []
         self._emit_queue: asyncio.Queue[Event] | None = None
@@ -253,7 +254,8 @@ class Agent:
         self._emit(ModeChanged(mode))
 
     def _message_effort_ok(self) -> bool:
-        """Whether the current model takes effort as a per-message marker (no cache reset)."""
+        """Whether a per-message effort marker reaches the current model (the same condition the
+        Anthropic provider applies when it builds the request; other providers never take one)."""
         spec = get_model(self.session.model)
         features = getattr(self.provider, "features", None)
         return bool(
@@ -261,14 +263,17 @@ class Agent:
             and spec.thinking != "budget"
             and features is not None
             and getattr(features, "message_effort", False)
+            and getattr(features, "system_messages", False)
         )
 
     def set_effort(self, level: str) -> str:
         """Change effort without a cache reset when the model supports per-message effort."""
         spec = get_model(self.session.model)
         eff = normalize_effort(spec, level) or level
+        # A marker is appended either way: markers apply from their position on, so a later one must
+        # override an earlier one after switching back to a model that takes them (others drop it).
+        self._pending["effort"] = {"role": "system", "content": [], "output_config": {"effort": eff}}
         if self._message_effort_ok():
-            self._pending["effort"] = {"role": "system", "content": [], "output_config": {"effort": eff}}
             self.session.state["effort_current"] = eff
         else:
             self.effort = eff
@@ -322,6 +327,15 @@ class Agent:
         content = [text_block(prompt)] if isinstance(prompt, str) else list(prompt)
         text = assistant_text(content)
         hook_context: list[str] = []
+        if not self._session_hooks_done:
+            self._session_hooks_done = True
+            if self.hooks.has("SessionStart"):
+                hr = await self.hooks.run(
+                    "SessionStart", {"source": "resume" if self.session.messages else "startup"}
+                )
+                for w in hr.warnings:
+                    yield Notice("warning", w)
+                hook_context += hr.context
         if self.hooks.has("UserPromptSubmit"):
             hr = await self.hooks.run("UserPromptSubmit", {"prompt": text})
             for w in hr.warnings:
@@ -330,7 +344,7 @@ class Agent:
                 yield Notice("warning", f"Prompt blocked by hook: {hr.reason}")
                 yield TurnEnded("blocked", "", 0, 0, 0.0, 0.0)
                 return
-            hook_context = hr.context
+            hook_context += hr.context
 
         self._auto_compact_blocked = False
         if self.context.should_compact():
@@ -604,6 +618,7 @@ class Agent:
                 raise
             return None
 
+        getter: asyncio.Task[Any] | None = None
         try:
             while True:
                 getter = asyncio.create_task(queue.get())
@@ -621,6 +636,8 @@ class Agent:
             out.extend(task.result())
         finally:
             self._emit_queue = None
+            if getter is not None and not getter.done():
+                getter.cancel()
             if not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
@@ -634,13 +651,19 @@ class Agent:
         if res.response is not None:
             yield self._account(res.response, purpose="compaction")
         if res.ok:
+            self._auto_compact_blocked = False
             if self.on_compacted is not None:
                 try:
                     self.on_compacted(res.summary)
                 except Exception:
                     log.exception("on_compacted callback failed")
-            if self.mode != "default":  # system messages inside the summarized range stop applying
+            # System messages inside the summarized range stop applying: re-announce the mode (not to a
+            # sub-agent, whose plan mode is a fixed sandbox) and make the per-message effort top-level.
+            if self.mode != "default" and self.depth == 0:
                 self._pending["mode"] = {"role": "system", "content": MODE_NOTES[self.mode]}
+            if (current := self.session.state.pop("effort_current", None)) is not None:
+                self.effort = self.session.state["effort"] = str(current)
+                self.store.save_state(self.session)
         else:
             yield Notice("warning", f"Compaction failed: {res.error}")
         yield CompactionFinished(res.mode, before, len(res.summary), res.ok)
@@ -690,6 +713,8 @@ class Agent:
 
     async def add_bash_output(self, command: str, output: str) -> None:
         """Record a user-run shell command (``!cmd`` in the TUI) so the agent can see it."""
+        # A resumed session may end in an unanswered tool round (the process was killed mid-round).
+        self._answer_dangling("This tool call did not finish: the previous turn ended unexpectedly.")
         self._append(
             user_message(
                 f"<user-shell-command>\n$ {command}\n{output[-8000:]}\n</user-shell-command>\n"

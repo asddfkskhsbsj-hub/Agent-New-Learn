@@ -106,12 +106,16 @@ def _session(rt, a: argparse.Namespace):  # type: ignore[no-untyped-def]
     return rt.new_session()
 
 
-def _read_piped_stdin(grace_s: float = 0.3) -> str:
+STDIN_GRACE_S = 3.0  # how long a pipe may stay silent before rein stops waiting for it
+
+
+def _read_piped_stdin(grace_s: float = STDIN_GRACE_S) -> str | None:
     """Read stdin only when something is actually being piped in.
 
-    A non-TTY stdin that nobody writes to (CI runners, IDE tasks, agent sandboxes)
-    would block ``read()`` forever, so wait briefly for data before committing.
-    Bytes are decoded as UTF-8 (``git diff`` output), else in the system's encoding.
+    A non-TTY stdin that nobody writes to (CI runners, IDE tasks, agent sandboxes) would block
+    ``read()`` forever, so rein waits up to ``grace_s`` for the first byte, then reads to EOF (a slow
+    producer such as a test run only has to start in time). Returns None when stdin is a pipe that
+    stayed silent. Bytes are decoded as UTF-8 (``git diff`` output), else in the system's encoding.
     """
     try:
         if sys.stdin is None or sys.stdin.isatty():
@@ -120,26 +124,28 @@ def _read_piped_stdin(grace_s: float = 0.3) -> str:
 
         from rein import textio
 
-        stream = getattr(sys.stdin, "buffer", None)
-        if stream is None:
-            return ""
-        mode = os.fstat(sys.stdin.fileno()).st_mode
+        fd = sys.stdin.fileno()
+        mode = os.fstat(fd).st_mode
         if stat.S_ISREG(mode):
-            return textio.printable(textio.decode(stream.read()).text)
+            return textio.printable(textio.decode(sys.stdin.buffer.read()).text)
         if not stat.S_ISFIFO(mode):
             return ""
         if os.name != "nt":
             import select
 
-            ready, _, _ = select.select([sys.stdin], [], [], grace_s)
-            return textio.printable(textio.decode(stream.read()).text) if ready else ""
-        return _read_pipe_windows(stream, grace_s)
+            ready, _, _ = select.select([fd], [], [], grace_s)
+            return textio.printable(textio.decode(sys.stdin.buffer.read()).text) if ready else None
+        return _read_pipe_windows(fd, grace_s)
     except (OSError, ValueError):
         return ""
 
 
-def _read_pipe_windows(stream: Any, grace_s: float) -> str:
-    """Windows can't select() on a pipe: read in a thread, give up if nothing arrives in time."""
+def _read_pipe_windows(fd: int, grace_s: float) -> str | None:
+    """Windows can't select() on a pipe: a thread reads it, and rein gives up if nothing arrives in time.
+
+    The thread reads a duplicate of the descriptor with ``os.read``. A thread blocked inside
+    ``sys.stdin.buffer`` would hold its lock, and CPython aborts at shutdown when it can't take it.
+    """
     import threading
 
     from rein import textio
@@ -147,50 +153,64 @@ def _read_pipe_windows(stream: Any, grace_s: float) -> str:
     chunks: list[bytes] = []
     first = threading.Event()
     done = threading.Event()
+    dup = os.dup(fd)
 
     def reader() -> None:
         try:
-            while chunk := stream.read1(65536) if hasattr(stream, "read1") else stream.read(65536):
+            while chunk := os.read(dup, 65536):
                 chunks.append(chunk)
                 first.set()
-        except (OSError, ValueError):
+        except OSError:
             pass
         finally:
             first.set()
             done.set()
+            with contextlib.suppress(OSError):
+                os.close(dup)
 
     threading.Thread(target=reader, daemon=True, name="rein-stdin").start()
-    if not first.wait(grace_s) or not chunks:
-        return ""  # nobody is writing; the daemon thread is abandoned at exit
+    if not first.wait(grace_s):
+        return None  # nobody is writing; the daemon thread is abandoned at exit
     done.wait()
-    return textio.printable(textio.decode(b"".join(chunks)).text)
+    return textio.printable(textio.decode(b"".join(chunks)).text) if chunks else ""
 
 
 def _configure_stdio() -> None:
-    """Never crash on output a console code page can't encode (cp932, cp1252, or LANG=C).
+    """Never crash on output the stream's encoding can't represent (a console code page, LANG=C).
 
-    Redirected output on Windows is written as UTF-8 (JSON output and the model's text are
-    Unicode); a console keeps its own encoding, with unencodable characters replaced.
+    The encoding itself is left alone: Python already matches the console or the locale (what
+    PowerShell and cmd decode piped output with) and honours PYTHONUTF8 / PYTHONIOENCODING.
     """
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is None:
-            continue
-        try:
-            if os.name == "nt" and not stream.isatty():
-                reconfigure(encoding="utf-8", errors="replace")
-            else:
+        if reconfigure is not None:
+            with contextlib.suppress(ValueError, OSError):
                 reconfigure(errors="replace")
-        except (ValueError, OSError):
-            pass
+
+
+def _apply_flags_on_resume(rt: Any, agent: Any, a: argparse.Namespace) -> None:
+    """Explicit flags win over what a resumed session saved (its model, permission mode and effort)."""
+    if a.model and a.model != agent.session.model:
+        from rein.llm.anthropic_provider import server_tool_definitions
+        from rein.models import get_model
+
+        agent.set_model(a.model, server_tools=server_tool_definitions(rt.settings, get_model(a.model)))
+    if a.permission_mode and a.permission_mode != agent.mode:
+        agent.set_mode(a.permission_mode)
+    if a.effort and a.effort != agent.current_effort:
+        agent.set_effort(a.effort)
 
 
 async def _headless(a: argparse.Namespace) -> int:
     prompt = " ".join(a.prompt).strip()
     piped = _read_piped_stdin()
-    if piped:
-        if piped.strip():
-            prompt = f"{prompt}\n\n<stdin>\n{piped[:200_000]}\n</stdin>" if prompt else piped
+    if piped is None:
+        print(
+            f"rein: stdin is a pipe, but nothing arrived within {STDIN_GRACE_S:.0f}s; ignoring it.",
+            file=sys.stderr,
+        )
+    elif piped.strip():
+        prompt = f"{prompt}\n\n<stdin>\n{piped[:200_000]}\n</stdin>" if prompt else piped[:200_000]
     if not prompt:
         print("rein: -p needs a prompt (argument or stdin)", file=sys.stderr)
         return 2
@@ -201,11 +221,13 @@ async def _headless(a: argparse.Namespace) -> int:
             await kb.index()  # incremental: unchanged files are skipped by mtime/size
         session = _session(rt, a)
         agent = rt.agent_for(session, approver=None)  # no approver: anything needing approval is denied
+        if a.resume or a.cont:
+            _apply_flags_on_resume(rt, agent, a)
         final: TurnEnded | None = None
         async with contextlib.aclosing(agent.run(prompt)) as events:
             async for ev in events:
-                if a.output_format == "stream-json":
-                    print(json.dumps(event_to_json(ev), ensure_ascii=False, default=str), flush=True)
+                if a.output_format == "stream-json":  # ASCII JSON: decodes the same in any console code page
+                    print(json.dumps(event_to_json(ev), default=str), flush=True)
                 elif isinstance(ev, Notice) and ev.level in ("warning", "error"):
                     print(f"rein: {ev.text}", file=sys.stderr)
                 if isinstance(ev, TurnEnded):
@@ -227,8 +249,7 @@ async def _headless(a: argparse.Namespace) -> int:
                         "tool_calls": final.tool_calls if final else 0,
                         "cost_usd": round(final.cost_usd, 6) if final else 0,
                         "duration_s": round(final.seconds, 2) if final else 0,
-                    },
-                    ensure_ascii=False,
+                    }
                 )
             )
         return 0 if ok else 1
@@ -250,6 +271,7 @@ async def _interactive(a: argparse.Namespace) -> int:
                 await kb.index()
         app = ReinApp(rt, _session(rt, a))
         if a.resume or a.cont:
+            _apply_flags_on_resume(rt, app.agent, a)
             app.console.print(f"[dim]Resumed {app.session.id} ({len(app.session.messages)} messages)[/]")
             app.replay_tail()
         if kb is not None and rt.settings.rag.auto_index and rt.settings.rag.paths:

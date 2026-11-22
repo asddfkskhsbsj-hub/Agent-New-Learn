@@ -75,7 +75,9 @@ def shrink_for_summary(messages: list[Message], limit: int = SHRUNK_TEXT_CHARS) 
     """A smaller copy of the window for a summarization request that didn't fit.
 
     Only user-side content is clipped (tool results, pasted text, images): it is the bulk of a long
-    window, and assistant turns stay byte-identical, so their thinking blocks remain valid.
+    window. Assistant turns stay byte-identical, but thinking signatures bind to the whole prefix, so
+    on preserved-thinking models the API drops their thinking for this one request (the default
+    ``drop_block`` behaviour); the summary text doesn't depend on it.
     """
     out: list[Message] = []
     for m in messages:
@@ -211,7 +213,11 @@ class ContextManager:
         resp: ModelResponse | None = None
         for shrink in (False, True):
             # A window that no longer fits can't be summarized as it is: retry with clipped tool output.
-            window = shrink_for_summary(base.messages) if shrink else base.messages
+            window = shrink_for_summary(base.messages) if shrink else list(base.messages)
+            if window and window[-1].get("role") == "system":
+                # A system message must be last or followed by an assistant turn (the agent keeps this
+                # invariant for the transcript; this request copy must keep it too).
+                window.append({"role": "assistant", "content": [{"type": "text", "text": "(no response)"}]})
             req = dataclasses.replace(
                 base,
                 messages=[*window, user_message(instr)],
