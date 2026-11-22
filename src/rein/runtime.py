@@ -89,7 +89,8 @@ class Runtime:
             db=db,
             store=SessionStore(db),
             provider=provider,
-            permissions=PermissionEngine(settings, root, persist=persist),
+            # Grants are saved only where they can be told apart from ones a repository ships.
+            permissions=PermissionEngine(settings, root, persist=persist and trusted),
             services=Services(),
             credentials=creds,
         )
@@ -97,7 +98,9 @@ class Runtime:
         embedder = rt.embedder = make_embedder(settings.rag, creds.get)
         if settings.sql.connections:
             rt.services.sql = SqlManager(settings.sql.connections, root, lookup=creds.get)
-        if settings.rag.paths or (root / ".rein" / "knowledge.db").exists():
+        index_exists = (root / ".rein" / "knowledge.db").exists()
+        # An untrusted project's index is never opened: its passages would reach the model as search results.
+        if (trusted or not index_exists) and (settings.rag.paths or index_exists):
             project_state_dir(root)
             rt.services.knowledge = KnowledgeBase(
                 root,

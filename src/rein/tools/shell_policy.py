@@ -27,7 +27,7 @@ import os
 import re
 import shlex
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from rein.paths import expand_user, is_within
@@ -69,8 +69,8 @@ def redirects(tokens: list[str]) -> tuple[list[str], bool, list[str]]:
             target = tokens[i + 1] if i + 1 < len(tokens) else ""
             if out and out[-1].isdigit():
                 out.pop()  # the fd number in "2>"
-            if ">" in t and not ((t in (">&", "&>") and target.isdigit()) or target == "/dev/null"):
-                writes = True  # also `<>`, which opens the file read-write
+            if ">" in t and not ((t == ">&" and target.isdigit()) or target == "/dev/null"):
+                writes = True  # also `<>` (read-write) and `&>N`, which writes a file named N
             elif t == "<" and target:
                 inputs.append(target)
             i += 2
@@ -95,6 +95,171 @@ def fragments(command: str) -> list[str]:
     """Every place a command could start in ``command`` (deny rules are checked against all of them)."""
     pieces = re.split(r"&&|\|\||[;&|\n(){}`]|\$\(|[<>]\(", command)
     return [p.strip() for p in [command, *pieces] if p.strip()]
+
+
+# ----------------------------------------------------------------------------- strict lexer
+#
+# shlex is not bash: comments, function definitions, `$'...'`, nested braces and control characters all
+# split differently. Approval decisions are therefore made on a lexer that accepts only a small subset
+# of bash whose meaning is unambiguous, and returns None for everything else (which then always asks).
+#
+# Accepted: words of plain characters, '...' (literal), "..." without $, ` or backslash, the operators
+# && || | ; and the redirections >/dev/null 2>/dev/null &>/dev/null 2>&1 >&2 <file. Unquoted * ? are
+# globs and a leading ~ is a tilde expansion (both resolved and vetted later); unquoted $NAME is kept
+# (and $?, the last exit status) for the classifier to judge. Rejected: control characters (newline, CR...),
+# unquoted # ( ) { } [ ] ` \ !, $ in any other form, a lone &, |&, ;;, heredocs and every other redirection.
+
+
+@dataclass(slots=True)
+class Word:
+    text: str  # the value bash passes to the program (quotes removed)
+    glob: bool = False  # contains an unquoted * or ? (bash expands it)
+    var: bool = False  # contains an unquoted $NAME (bash substitutes it)
+
+
+@dataclass(slots=True)
+class Simple:
+    words: list[Word]
+    writes: bool = False  # an output redirection to something other than /dev/null
+    inputs: list[str] = field(default_factory=list)  # files read through `<`
+    redirect_first: bool = False  # a redirection before the command word (`>x cd /`)
+
+    @property
+    def texts(self) -> list[str]:
+        return [w.text for w in self.words]
+
+
+_PLAIN_REJECT = set("#(){}[]`\\!")
+_VAR = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\?)")
+
+
+def lex(command: str) -> list[Simple] | None:
+    """Simple commands of ``command`` if it stays within the unambiguous subset above, else None."""
+    parts: list[Simple] = [Simple([])]
+    buf: list[str] | None = None  # the word being built
+    glob = var = False
+    redirect: str | None = None  # an operator waiting for its target word
+    i, n = 0, len(command)
+
+    def finish_word() -> bool:
+        nonlocal buf, glob, var, redirect
+        if buf is None:
+            return True
+        word = Word("".join(buf), glob, var)
+        buf, glob, var = None, False, False
+        part = parts[-1]
+        if redirect is None:
+            part.words.append(word)
+            return True
+        op, redirect = redirect, None
+        if word.glob or word.var or word.text.startswith("~"):
+            return False  # bash would expand the target: can't tell which file it is
+        if op == "<":
+            part.inputs.append(word.text)
+        elif word.text != "/dev/null":
+            part.writes = True
+        return True
+
+    def new_part() -> bool:
+        if not finish_word() or redirect is not None or not (parts[-1].words or parts[-1].writes):
+            return False  # `; ls`, `ls && && x`, a redirection without a target
+        parts.append(Simple([]))
+        return True
+
+    while i < n:
+        c = command[i]
+        if c in " \t":
+            if not finish_word():
+                return None
+            i += 1
+        elif ord(c) < 32 or c == "\x7f":
+            return None  # newline, CR and other control characters split differently in bash
+        elif c in _PLAIN_REJECT:
+            return None
+        elif c == "'":
+            j = command.find("'", i + 1)
+            if j == -1:
+                return None
+            buf = [*(buf or []), command[i + 1 : j]]
+            i = j + 1
+        elif c == '"':
+            j = i + 1
+            while j < n and command[j] != '"':
+                if command[j] in "$`\\":
+                    return None
+                j += 1
+            if j >= n:
+                return None
+            buf = [*(buf or []), command[i + 1 : j]]
+            i = j + 1
+        elif c == "$":
+            m = _VAR.match(command, i)
+            if m is None:
+                return None  # ${...}, $(...), $'...', $"...", $1, $$ ...
+            buf = [*(buf or []), m.group(0)]
+            var = True
+            i = m.end()
+        elif command.startswith(("|&", ";;", ";&"), i):
+            return None  # stderr pipe, case terminators
+        elif command.startswith(("&&", "||"), i):
+            if not new_part():
+                return None
+            i += 2
+        elif c in "|;":
+            if not new_part():
+                return None
+            i += 1
+        elif c in "<>" or command.startswith("&>", i):
+            # an fd prefix is an all-digit word written right before the operator (`2>`, not `2 >`)
+            if (
+                buf is not None
+                and "".join(buf).isdigit()
+                and not glob
+                and not var
+                and i > 0
+                and command[i - 1].isdigit()
+            ):
+                buf = None
+            elif not finish_word():
+                return None
+            if redirect is not None:
+                return None
+            if not parts[-1].words:
+                parts[-1].redirect_first = True
+            m = re.match(r"&>>|&>|>>|>&|<&|>|<", command[i:])
+            if m is None:
+                return None
+            op = m.group(0)
+            i += len(op)
+            if command.startswith(("<", ">", "|", "&"), i):
+                return None  # << <<< <> >| and friends
+            if op in (">&", "<&"):  # descriptor duplication: 2>&1, >&2
+                k = i
+                while k < n and command[k].isdigit():
+                    k += 1
+                if k == i or (k < n and command[k] not in " \t;|&"):
+                    return None  # >&file writes a file; anything unusual asks
+                i = k
+            else:
+                while i < n and command[i] in " \t":
+                    i += 1
+                redirect = op
+        elif c == "&":
+            return None  # a background job
+        else:
+            if c in "|;&<>":
+                return None  # (unreachable: every operator is handled above; kept so a change can't leak one)
+            if c in "*?":
+                glob = True
+            buf = [*(buf or []), c]
+            i += 1
+    if not finish_word() or redirect is not None:
+        return None
+    if not parts[-1].words and not parts[-1].writes:
+        if len(parts) == 1:
+            return None
+        parts.pop()  # a trailing `;`
+    return parts
 
 
 # ----------------------------------------------------------------------------- warnings and rules
@@ -279,12 +444,11 @@ SPECS: dict[str, Spec] = {
                         "--unbuffered", "--posix", "--sandbox", "--debug"),
                 long_val=_f("--expression", "--line-length"), pattern_opts=_f("-e", "--expression"),
                 pattern_first=True, reads_operands=True),
-    "jq": Spec(short="rjacnesSCMR", short_val="f",
+    "jq": Spec(short="rjacnesSCMR",
                long=_f("--raw-output", "--join-output", "--ascii-output", "--compact-output", "--null-input",
                        "--exit-status", "--slurp", "--sort-keys", "--color-output", "--monochrome-output", "--raw-input",
                        "--tab", "--seq", "--stream", "--stream-errors", "--args", "--jsonargs", "--raw-output0", "--unbuffered"),
-               long_val=_f("--indent", "--from-file"), file_opts=_f("-f", "--from-file"),
-               pattern_opts=_f("-f", "--from-file"),
+               long_val=_f("--indent"),  # no -f/--from-file: the filter it loads is invisible here
                pairs=(("--arg", False), ("--argjson", False), ("--slurpfile", True), ("--rawfile", True)),
                pattern_first=True, reads_operands=True),
     "tree": Spec(short="adfxiqsDFhpugvtrnCJl", short_val="LPI",
@@ -310,16 +474,27 @@ CONTENT_READERS = {name for name, spec in SPECS.items() if spec.reads_operands}
 
 SAFE_GIT = {
     "status", "diff", "log", "show", "rev-parse", "ls-files", "blame", "describe", "shortlog", "merge-base",
-    "cat-file", "ls-tree", "grep", "reflog", "whatchanged", "branch", "tag", "remote", "config", "stash",
+    "cat-file", "ls-tree", "grep", "reflog", "whatchanged", "branch", "tag", "remote", "stash",
 }  # fmt: skip
 SAFE_GIT_GLOBAL = {"--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs", "--no-replace-objects"}
 # Options that write files, run programs or read files outside the repository (abbreviations count).
-_GIT_FORBIDDEN = ("--output", "--open-files-in-pager", "--no-index", "--contents")
-_GIT_CONFIG_READ = {
-    "--get", "--get-all", "--get-regexp", "--list", "-l", "--show-origin", "--show-scope", "--global",
-    "--system", "--local", "--worktree", "--name-only", "--null", "-z", "--bool", "--int", "--path",
-    "--bool-or-int", "--expiry-date", "--includes", "--no-includes",
+_GIT_FORBIDDEN = (
+    "--output", "--open-files-in-pager", "--no-index", "--contents", "--untracked", "--no-exclude-standard",
+    "--ignore-revs-file", "--file",
+)  # fmt: skip
+_GIT_BRANCH_LIST = {
+    "-a", "--all", "-r", "--remotes", "-l", "--list", "-v", "-vv", "--verbose", "--show-current", "--column",
+    "--no-column", "--color", "--no-color", "-i", "--ignore-case", "--omit-empty",
 }  # fmt: skip
+_GIT_BRANCH_VALUE = {
+    "--contains",
+    "--no-contains",
+    "--merged",
+    "--no-merged",
+    "--points-at",
+    "--sort",
+    "--format",
+}
 _FIND_VALUE = {
     "-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-type", "-xtype", "-maxdepth",
     "-mindepth", "-mtime", "-mmin", "-atime", "-amin", "-ctime", "-cmin", "-newer", "-anewer", "-cnewer",
@@ -336,6 +511,7 @@ _FIND_FLAG = {
 # $name expansions that only print harmless values (everything else may leak a secret or, through
 # ${x@P}, ${!x} or array subscripts, run code).
 _BENIGN_VARS = {
+    "?",  # the last exit status: digits
     "HOME",
     "PWD",
     "OLDPWD",
@@ -388,6 +564,7 @@ class _Parsed:
     operands: list[str]
     files: list[str]  # option values that name files to read
     patterns: list[str]  # option values that are the pattern/script/filter
+    pattern_given: bool = False  # a pattern option was used (-e PAT or -f FILE): every operand is a file
 
 
 def parse_options(spec: Spec, args: list[str]) -> _Parsed | None:
@@ -418,6 +595,7 @@ def parse_options(spec: Spec, args: list[str]) -> _Parsed | None:
                     if i >= len(args):
                         return None
                     value = args[i]
+                res.pattern_given = res.pattern_given or name in spec.pattern_opts
                 (
                     res.files if name in spec.file_opts else res.patterns if name in spec.pattern_opts else []
                 ).append(value)
@@ -441,6 +619,7 @@ def parse_options(spec: Spec, args: list[str]) -> _Parsed | None:
                                 return None
                             value = args[i]
                         opt = f"-{ch}"
+                        res.pattern_given = res.pattern_given or opt in spec.pattern_opts
                         (
                             res.files
                             if opt in spec.file_opts
@@ -462,35 +641,45 @@ def parse_options(spec: Spec, args: list[str]) -> _Parsed | None:
 PathOk = Callable[[str], bool]
 
 
-def vet_operand(tok: str, cwds: Sequence[Path], path_ok: PathOk | None) -> bool:
-    """Whether reading ``tok`` as a file is provably harmless (no secrets, inside the workspace)."""
+def vet_operand(
+    tok: str,
+    cwds: Sequence[Path],
+    path_ok: PathOk | None,
+    *,
+    glob: bool | None = None,
+    to_native: Callable[[str], str] = str,
+) -> bool:
+    """Whether reading ``tok`` as a file is provably harmless (no secrets, inside the workspace).
+
+    ``glob`` says whether bash expands it (an unquoted * or ?); None means "assume it does if it can".
+    """
     if has_expansion(tok, benign_ok=False):
         return False  # cat $HOME/x, cat {.e,x}nv
+    tok = to_native(tok)
     if tok.startswith("~") and expand_user(tok) is None:
         return False  # ~- / ~+ are $OLDPWD / $PWD: somewhere we can't see
     if "[" in tok:
         return False  # bash bracket expressions ([[:alpha:]], [^x]) aren't Python's: can't expand them faithfully
     candidates = [tok]
-    if "*" in tok or "?" in tok:
+    if glob if glob is not None else ("*" in tok or "?" in tok):
         home = expand_user(tok) if tok.startswith("~") else None
         pattern = str(home) if home is not None else tok
         for cwd in cwds:
-            try:
+            try:  # include_hidden=False is bash's default: `*` skips dotfiles, `.e*` still matches .env
                 if os.path.isabs(pattern):
-                    found = list(
-                        itertools.islice(globlib.iglob(pattern, include_hidden=True), _MAX_GLOB_MATCHES + 1)
-                    )
+                    found = list(itertools.islice(globlib.iglob(pattern), _MAX_GLOB_MATCHES + 1))
+                    shown = found
                 else:  # relative to cwd, without cwd's own path becoming part of the pattern
-                    found = [
-                        str(cwd / m)
-                        for m in itertools.islice(
-                            globlib.iglob(pattern, root_dir=cwd, include_hidden=True), _MAX_GLOB_MATCHES + 1
-                        )
-                    ]
+                    shown = list(
+                        itertools.islice(globlib.iglob(pattern, root_dir=cwd), _MAX_GLOB_MATCHES + 1)
+                    )
+                    found = [str(cwd / m) for m in shown]
             except (OSError, ValueError, re.error):
                 return False
             if len(found) > _MAX_GLOB_MATCHES:
                 return False
+            if any(m.startswith("-") for m in shown):
+                return False  # a file named --expression=... would reach the program as an option
             candidates += found  # `cat .e*` reads .env: every match must pass on its own
     for c in candidates:
         if looks_secret(c) or ("/proc/" in c.replace("\\", "/") and "environ" in c):
@@ -504,13 +693,13 @@ def vet_operand(tok: str, cwds: Sequence[Path], path_ok: PathOk | None) -> bool:
     return True
 
 
-def _regular_file(tok: str, cwds: Sequence[Path]) -> bool:
+def _regular_file(tok: str, cwds: Sequence[Path], to_native: Callable[[str], str] = str) -> bool:
     """``tok`` names one regular file from every possible working directory (no glob, no directory)."""
     if tok == "-":
         return True
     if any(c in tok for c in "*?["):
         return False
-    p = expand_user(tok)
+    p = expand_user(to_native(tok))
     return p is not None and all((p if p.is_absolute() else c / p).is_file() for c in cwds)
 
 
@@ -551,31 +740,37 @@ def _git_read_only(args: list[str]) -> bool:
         name = a.split("=", 1)[0]
         if name.startswith("--") and len(name) >= 4 and any(f.startswith(name) for f in _GIT_FORBIDDEN):
             return False  # git accepts unambiguous abbreviations of long options too
-        if sub == "grep" and a.startswith("-") and not a.startswith("--") and "O" in a:
-            return False  # -O<pager> runs a program on the matching files
+        if a.startswith("-") and not a.startswith("--"):
+            if sub == "grep" and any(ch in a for ch in "Of"):
+                return False  # -O<pager> runs a program; -f FILE reads patterns from any file
+            if sub == "blame" and "S" in a:
+                return False  # -S <revs-file> reads any file and echoes its lines in errors
     if sub == "reflog":
         return not rest or rest[0] == "show" or rest[0].startswith("-")
-    if sub == "branch":
-        return not any(
-            a in ("-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy", "-f", "--force", "-u",
-                  "--set-upstream-to", "--unset-upstream", "--edit-description")
+    if sub == "branch":  # listing only: every option known, values only for the listing filters
+        i = 0
+        while i < len(rest):
+            name, eq, _ = rest[i].partition("=")
+            if name in _GIT_BRANCH_VALUE:
+                i += 1 if eq else 2
+                continue
+            if not (name in _GIT_BRANCH_LIST or (not name.startswith("-") and "--list" in rest)):
+                return False  # -u/--set-upstream-to and --edit-description write .git/config; NAME creates
+            i += 1  # (patterns only after --list: before git 2.20, `-l NAME` created a branch)
+        return True
+    if sub == "tag":  # listing: `git tag NAME` creates a tag
+        listing = any(a in ("-l", "--list") for a in rest)
+        return all(
+            a in ("-l", "--list")
+            or re.fullmatch(r"-n\d*", a)
+            or a.startswith("--sort=")
+            or (listing and not a.startswith("-"))
             for a in rest
-        ) and all(a.startswith("-") for a in rest)  # fmt: skip
-    if sub == "tag":
-        return all(a in ("-l", "--list", "-n") or a.startswith("--sort") for a in rest)
-    if sub == "remote":
-        return rest in ([], ["-v"], ["--verbose"]) or (
-            bool(rest) and rest[0] == "get-url" and all(a in ("--push", "--all") for a in rest[2:])
         )
+    if sub == "remote":
+        return not rest  # names only: -v and get-url print URLs, which can embed tokens
     if sub == "stash":
         return bool(rest) and rest[0] in ("list", "show")
-    if sub == "config":
-        options = [a for a in rest if a.startswith("-")]
-        names = [a for a in rest if not a.startswith("-")]
-        if not all(a.split("=", 1)[0] in _GIT_CONFIG_READ or a.startswith("--type=") for a in options):
-            return False
-        reading = any(a in ("--get", "--get-all", "--get-regexp", "--list", "-l") for a in options)
-        return len(names) <= 2 if reading else len(names) == 1  # `git config NAME` reads; NAME VALUE writes
     return True
 
 
@@ -609,29 +804,43 @@ def _date_read_only(args: list[str]) -> bool:
     return True
 
 
+def _simple_from_tokens(tokens: list[str]) -> Simple:
+    """A :class:`Simple` from shlex-style tokens (the older API): globs and variables assumed where possible."""
+    words, writes, inputs = redirects(tokens)
+    return Simple(
+        [Word(t, glob="*" in t or "?" in t, var="$" in t) for t in words],
+        writes=writes,
+        inputs=inputs,
+        redirect_first=bool(tokens) and bool(set(tokens[0]) & set("<>")),
+    )
+
+
 def is_read_only(
-    tokens: list[str],
+    tokens: list[str] | Simple,
     path_ok: PathOk | None = None,
     cwd: Path | Sequence[Path] | None = None,
     *,
     program_ok: Callable[[str], bool] | None = None,
+    to_native: Callable[[str], str] = str,
 ) -> bool:
     """Whether a simple command provably has no side effects (and reads nothing sensitive).
 
+    ``tokens`` is a :class:`Simple` from :func:`lex` (or plain tokens, judged conservatively).
     ``path_ok`` vets files the command reads (the bash tool passes a workspace check); ``cwd`` is the
     working directory, or every directory it may be after an earlier ``cd``; ``program_ok`` vets
     where the program resolves (default: found on PATH, outside the working directory).
     """
+    sc = tokens if isinstance(tokens, Simple) else _simple_from_tokens(tokens)
     cwds = [Path.cwd()] if cwd is None else ([cwd] if isinstance(cwd, Path) else list(cwd))
-    tokens, writes, inputs = redirects(tokens)
-    if not tokens or writes:
+    if not sc.words or sc.writes or sc.redirect_first:
         return False
-    prog, args = tokens[0], tokens[1:]
-    if any(c in prog for c in "=/\\$"):
+    texts = sc.texts
+    prog, args = texts[0], texts[1:]
+    if any(c in prog for c in "=/\\$") or sc.words[0].glob:
         return False  # VAR=value prefixes; a path such as tools/cat can be a program shipped by the repo
-    if any(has_expansion(t) for t in tokens):
+    if any(has_expansion(t) for t in texts):
         return False  # ${x@P}, ${!x}, $_ ... can run code or print secrets
-    if not all(vet_operand(t, cwds, path_ok) for t in inputs):
+    if not all(vet_operand(t, cwds, path_ok, glob=False, to_native=to_native) for t in sc.inputs):
         return False  # cat < .env
     if prog == "cd":  # the directory change itself is harmless; unsafe_parts follows where it leads
         return len([a for a in args if not a.startswith("-")]) <= 1
@@ -642,9 +851,9 @@ def is_read_only(
         if not ok(prog):
             return False
     if prog == "git":
-        return _git_read_only(args)
+        return not any(w.glob for w in sc.words) and _git_read_only(args)
     if prog == "find":
-        return _find_read_only(args)
+        return _find_read_only(args)  # its operands are start points and patterns: names only
     if prog == "date":
         return _date_read_only(args)
     if prog in ("test", "["):
@@ -654,6 +863,8 @@ def is_read_only(
     spec = SPECS.get(prog)
     if spec is None:
         return False
+    if any(w.glob and w.text.startswith("-") for w in sc.words):
+        return False  # a glob in an option: its matches decide what the option means
     parsed = parse_options(spec, args)
     if parsed is None:
         return False
@@ -661,37 +872,44 @@ def is_read_only(
     if (
         prog == "rg"
         and not operands
-        and not parsed.patterns
+        and not parsed.pattern_given
         and any(a in ("--files", "--type-list") for a in args)
     ):
         return True  # lists file names or types; reads no contents
-    if spec.pattern_first and not parsed.patterns:
+    if spec.pattern_first and not parsed.pattern_given:
         if not operands:
             return False
         parsed.patterns.append(operands[0])
         operands = operands[1:]
     if spec.needs_operand and not operands:
         return False  # `rg PATTERN` searches the whole working directory, secret files included
-    if spec.files_only and not all(_regular_file(op, cwds) for op in operands):
+    if spec.files_only and not all(_regular_file(op, cwds, to_native) for op in operands):
         return False
     if prog == "sed" and not all(_sed_script_ok(s) for s in parsed.patterns):
         return False
     if prog == "jq" and any(_JQ_UNSAFE.search(t) for t in args):
         return False  # env / $__prog_args print the environment; import/include read other files
-    files = parsed.files + (operands if spec.reads_operands else [])
-    return all(vet_operand(f, cwds, path_ok) for f in files if f != "-")
+    if not spec.reads_operands:
+        return True
+    globbed = {w.text for w in sc.words if w.glob}
+    files = [(f, False) for f in parsed.files] + [(op, op in globbed) for op in operands]
+    return all(vet_operand(f, cwds, path_ok, glob=g, to_native=to_native) for f, g in files if f != "-")
 
 
 def unsafe_parts(
-    parts: list[list[str]],
+    parts: Sequence[list[str] | Simple],
     cwd: Path,
     roots: Sequence[Path],
     *,
     extra_dirs: Sequence[Path] = (),
-    to_native: Callable[[str], str] = lambda s: s,
+    to_native: Callable[[str], str] = str,
 ) -> list[list[str]]:
-    """Simple commands that need approval. ``cd`` is followed conservatively: a later command is judged
-    against every directory it may run in (the ``cd`` may fail, or run in a pipeline's subshell)."""
+    """Simple commands (as word lists) that need approval.
+
+    ``cd`` is followed conservatively: a later command is judged against every directory it may run
+    in (the ``cd`` may fail, or run in a pipeline's subshell), and a ``cd`` target must lie inside the
+    workspace both as bash's logical path and as the physical one.
+    """
 
     def inside(p: Path) -> bool:
         return any(is_within(p, r) for r in roots)
@@ -709,22 +927,32 @@ def unsafe_parts(
                 return False
         return True
 
-    unsafe = []
+    unsafe: list[list[str]] = []
     for part in parts:
-        if part[0] == "cd":
-            target = [a for a in part[1:] if not a.startswith("-")]
-            raw = to_native(target[0]) if len(target) == 1 else ""
+        sc = part if isinstance(part, Simple) else _simple_from_tokens(part)
+        texts = sc.texts
+        if texts and texts[0] == "cd" and not sc.writes and not sc.redirect_first and not sc.inputs:
+            target = [w for w in sc.words[1:] if not w.text.startswith("-")]
+            raw = to_native(target[0].text) if len(target) == 1 and not target[0].glob else ""
             dest = (
                 None
                 if not raw or has_expansion(raw, benign_ok=False) or any(c in raw for c in "*?[")
                 else expand_user(raw)
             )
+            if (
+                dest is not None
+                and not dest.is_absolute()
+                and os.environ.get("CDPATH")
+                and not raw.startswith(".")
+            ):
+                dest = None  # CDPATH may send a relative `cd` anywhere
             new = [] if dest is None else [dest if dest.is_absolute() else c / dest for c in cwds]
-            if dest is None or not all(inside(d) for d in new):
-                unsafe.append(part)  # `cd`, `cd -`, `cd $HOME`, `cd ~-`, `cd */`, or outside the workspace
+            logical = [Path(os.path.normpath(d)) for d in new]  # bash's cd resolves .. before symlinks
+            if dest is None or not all(inside(d) for d in [*new, *logical]):
+                unsafe.append(texts)  # `cd`, `cd -`, `cd $HOME`, `cd ~-`, `cd */`, or outside the workspace
                 continue
-            cwds = list(dict.fromkeys([*cwds, *new]))
+            cwds = list(dict.fromkeys([*cwds, *(d.resolve() for d in new)]))
             continue
-        if not is_read_only(part, path_ok, cwds, program_ok=program_ok):
-            unsafe.append(part)
+        if not is_read_only(sc, path_ok, cwds, program_ok=program_ok, to_native=to_native):
+            unsafe.append(texts)
     return unsafe

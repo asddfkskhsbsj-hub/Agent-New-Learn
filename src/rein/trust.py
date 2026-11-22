@@ -8,13 +8,17 @@ Some files a repository can ship change what rein does on its own, before any ap
 * ``.rein/permissions.local.json``: standing "don't ask again" grants;
 * ``.mcp.json`` and ``.rein/mcp.json``: MCP servers, started as programs when rein launches;
 * ``.env``: ``REIN_*`` settings (``REIN_PERMISSION_MODE=bypass``) and endpoint overrides such as
-  ``ANTHROPIC_BASE_URL``, next to keys.
+  ``ANTHROPIC_BASE_URL``, next to keys;
+* ``.rein/knowledge.db``: a knowledge index whose passages the model would be given as search results
+  (rein writes it there itself; it is git-ignored, so one that comes with a repository was put there).
 
 A cloned repository could use any of them to run code or send your API key elsewhere, so they take
 effect only in projects you trust: the terminal UI asks once per project, and ``rein trust`` records
-it for headless runs. User-level files (``~/.rein/...``) are always trusted. Instructions
-(``AGENTS.md``) and prompt templates (``.rein/commands/``) are text the model reads and are loaded
-regardless; they can't run anything by themselves.
+it for headless runs. In an untrusted project "don't ask again" also lasts for the session only (a
+saved grant would be indistinguishable from one the repository shipped). User-level files
+(``~/.rein/...``) are always trusted. Instructions (``AGENTS.md``) and prompt templates
+(``.rein/commands/``) are text the model reads and are loaded regardless; they can't run anything by
+themselves, and a project's command never replaces a user command of the same name.
 """
 
 from __future__ import annotations
@@ -35,6 +39,7 @@ PROJECT_FILES = (
     ".mcp.json",
     ".rein/mcp.json",
     ".env",
+    ".rein/knowledge.db",
 )
 
 

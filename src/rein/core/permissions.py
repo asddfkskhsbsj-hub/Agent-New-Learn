@@ -182,8 +182,9 @@ class PermissionEngine:
         if self.mode == "plan" and not (tool.read_only or tool.plan_safe or check.read_only):
             return PermissionCheck(
                 Decision.DENY,
-                reason="Plan mode is active: only read-only tools may run. Finish researching, then present "
-                "your plan with exit_plan_mode and wait for the user's approval.",
+                reason="Plan mode is active: only read-only tools may run (to read or search files, use "
+                "read_file, grep and glob rather than the shell). Finish researching, then present your plan "
+                "with exit_plan_mode and wait for the user's approval.",
             )
         if self.mode == "bypass" or check.decision is Decision.ALLOW:
             return PermissionCheck(Decision.ALLOW, subjects=subjects)

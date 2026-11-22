@@ -324,7 +324,8 @@ class ReinApp:
         )
         options = ["Yes"]
         if req.suggest:
-            options.append(f"Yes, and don't ask again for {describe_rule(req.suggest)}")
+            scope = "" if self.rt.permissions.persist else " in this session"
+            options.append(f"Yes, and don't ask again for {describe_rule(req.suggest)}{scope}")
         options.append("No, and tell Rein what to do differently")
         choice = await select(options, hint="enter to confirm · esc to decline")
         if choice is None:

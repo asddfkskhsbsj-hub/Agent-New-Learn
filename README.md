@@ -143,11 +143,13 @@ the startup banner warn when a `.env` file is readable by other users or isn't g
 
 A repository can ship files that change what rein does by itself: `.rein/config.toml` (hooks, permission
 rules and modes, `[providers]`/`base_url` endpoints), `.rein/permissions.local.json`, `.mcp.json` (servers
-started at launch) and `.env` (`REIN_*` settings, `ANTHROPIC_BASE_URL`). Each of these could run programs
-or send your API key elsewhere, so they take effect only in projects you trust. The first interactive start
-in such a project asks; `rein trust` records it for headless runs (`rein trust --remove` withdraws it).
-Until then rein says which files it is ignoring. Your own `~/.rein/` files always apply, and `AGENTS.md`
-and `.rein/commands/` are loaded regardless (they are text, not settings).
+started at launch), `.env` (`REIN_*` settings, `ANTHROPIC_BASE_URL`) and `.rein/knowledge.db` (passages
+the model would get as search results). Each of these could run programs, send your API key elsewhere or
+feed the model text, so they take effect only in projects you trust. The first interactive start in such a
+project asks; `rein trust` records it for headless runs (`rein trust --remove` withdraws it). Until then
+rein says which files it is ignoring, and "don't ask again" lasts for the session only. Your own `~/.rein/`
+files always apply, and `AGENTS.md` and `.rein/commands/` are loaded regardless (they are text, not
+settings); a project command never replaces one of yours with the same name.
 
 ## Using rein
 
@@ -319,15 +321,17 @@ prompted). Several can run in parallel; only their final reports enter the main 
 rolls up into the session.
 
 **Permissions and hooks.** Rules like `bash(npm test:*)`, `edit_file(src/**)`, `web_fetch(domain:x.com)`
-or `mcp__github__*`, with deny-first evaluation. Shell commands are split quote-aware at `&&`, `|`, `;`.
-Provably read-only commands (`ls`, `git status`, `grep -n x file` …) run without asking. This is decided
-by an allowlist of programs, each with the exact options it may take; file arguments are vetted like
-`read_file` paths, and any shell expansion it can't evaluate means "ask". Every other part must be covered
-by a rule or approved. A command too complex to split (`$(…)`, heredocs) never matches a rule with a
-pattern, and dangerous patterns get a warning and no "always allow" offer.
-"Don't ask again" grants are saved per project. Hooks follow the Claude Code contract (JSON on stdin, exit
-2 blocks with stderr as the reason) for `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`
-and `Stop`; Python callables can be registered too.
+or `mcp__github__*`, with deny-first evaluation. Shell commands are read by a strict lexer that accepts
+only a small, unambiguous subset of bash, and split at `&&`, `||`, `|`, `;`. Provably read-only commands
+(`ls`, `git status`, `grep -n x file` …) run without asking. This is decided by an allowlist of programs,
+each with the exact options it may take; file arguments are vetted like `read_file` paths, and any shell
+expansion it can't evaluate means "ask". Every other part must be covered by a rule or approved. A command
+outside the subset (`$(…)`, heredocs, comments, braces …) never matches a rule with a pattern, and dangerous
+patterns get a warning and no "always allow" offer.
+"Don't ask again" grants are saved per project (in a project you haven't trusted, for the session only).
+Hooks follow the Claude Code contract (JSON on stdin, exit 2 blocks with stderr as the reason) for
+`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse` and `Stop`; Python callables can be
+registered too.
 
 **Observability.** Every API call is logged with tokens, cache reads/writes, cost (per model, including
 fallback and compaction hops) and latency; `/cost` and `/context` read it. Logs go to

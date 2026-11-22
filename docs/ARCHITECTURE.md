@@ -221,8 +221,13 @@ emitted meanwhile would print over it (a real-terminal run during development sh
 approval marker and awaits a future; the agent's event pump resolves it only after yielding everything
 queued before it, and yields nothing else until the approver returns.
 
-**Shell classification.** `split_command` tokenizes with `shlex` (punctuation-aware, quote-aware) into
-simple commands; command substitution, process substitution and heredocs make the whole command opaque.
+**Shell classification.** `shlex` is not a bash parser (comments, `f() (…)`, `$'…'`, nested braces and a
+carriage return all split differently), so approval decisions are made on `shell_policy.lex`, a strict lexer
+for a small subset of bash whose meaning is unambiguous: plain words, `'…'`, `"…"` without `$`, backticks
+or backslashes, `$NAME` and `$?`, unquoted `*`/`?` globs and a leading `~`, the operators `&&` `||` `|` `;`,
+`<file`, descriptor duplication (`2>&1`) and output redirection (anything but `/dev/null` counts as a
+write). Anything else (substitutions, heredocs, comments, braces, brackets, backslashes, `!`, control
+characters, `&`, `|&`, `;;`) makes the whole command opaque: it always asks.
 `tools/shell_policy.is_read_only` is an allowlist, because its verdict skips approval in every mode. A
 simple command is read-only only if:
 
@@ -232,18 +237,23 @@ simple command is read-only only if:
   `$'…'`), since `${x@P}`, `${!x}` and array subscripts can run code;
 - every option is listed for that command in `SPECS`. An unknown option, or an abbreviation of a known one
   (getopt accepts `--in` for `--in-place`), means "ask". `git`, `find` and `date` have their own parsers:
-  for git that means no `-C`/`-c`, no `--no-index`/`--output`/`--contents`, and only listing forms of
-  `branch`/`tag`/`remote`/`config`/`stash`.
+  for git that means no `-C`/`-c`, no `--no-index`/`--output`/`--contents`/`--untracked`/
+  `--ignore-revs-file` (abbreviations included), no `git config`, and only listing forms of
+  `branch`/`tag`/`remote`/`stash`.
 
 Every file the command reads (operands of content readers, `-f FILE` values, `< file` redirects) is vetted
-like a `read_file` path. A glob is expanded, hidden files included, and every match must pass; bracket
-expressions are refused (bash's `[[:alpha:]]`/`[^x]` aren't Python's). Real targets are checked too
-(symlinks, Windows short names). After a `cd`, later commands are judged against every directory they may run
-in, since the `cd` may fail or run in a pipeline's subshell.
+like a `read_file` path; once a pattern comes from `-e`/`-f`, every operand is a file. A glob is expanded
+the way bash does (`*` skips dotfiles, `.e*` doesn't) and every match must pass; a match that starts with
+`-` would reach the program as an option, so it asks. Bracket expressions are refused (bash's
+`[[:alpha:]]`/`[^x]` aren't Python's). Real targets are checked too (symlinks, Windows short names), and on
+Windows paths are converted from Git Bash's spelling (`/c/…`, `~` from `HOME`) first. After a `cd`, later
+commands are judged against every directory they may run in, since the `cd` may fail or run in a
+pipeline's subshell; the target must be inside the workspace both logically (bash resolves `..` first)
+and physically, a redirection in front of `cd` makes it opaque, and with `CDPATH` set a relative target asks.
 
-Only the unsafe parts are matched against rules. A command too complex to split (substitutions, heredocs)
-never matches an allow rule with a pattern, and deny rules are matched against every place a command could
-start in it. The bash tool also sets `safe.bareRepository=explicit` for git, so a bare repository shipped
+Only the unsafe parts are matched against rules. A command outside the subset never matches an allow rule
+with a pattern, and deny rules are matched against every place a command could start in it, for read-only
+verdicts too. The bash tool also sets `safe.bareRepository=explicit` for git, so a bare repository shipped
 in a project can't make `git status` run its configured programs.
 
 **Shell execution.** Each call runs `bash -c` with an `EXIT` trap that records the final working directory

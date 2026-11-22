@@ -1,11 +1,14 @@
 """The bash tool.
 
-Permission model: the command is split into simple commands at ``&&``, ``||``,
-``;``, ``|`` and ``&`` (quote-aware). Commands that are provably read-only
-(``ls``, ``git status``, ``grep`` ...) run without asking; every other simple
-command must be covered by an allow rule such as ``bash(npm test:*)`` or be
-approved. Command substitution, heredocs and output redirection always count
-as not-read-only. Dangerous patterns get a warning and no "always allow" offer.
+Permission model: the command is read by a strict lexer (``shell_policy.lex``)
+that accepts only an unambiguous subset of bash, and split into simple commands
+at ``&&``, ``||``, ``;`` and ``|``. Commands that are provably read-only (``ls``,
+``git status``, ``grep`` ...) run without asking; every other simple command
+must be covered by an allow rule such as ``bash(npm test:*)`` or be approved.
+Anything outside the subset (substitutions, heredocs, comments, braces ...) is
+opaque: it always asks and never matches a rule with a pattern. Output
+redirection counts as not-read-only. Dangerous patterns get a warning and no
+"always allow" offer.
 
 "Read-only" is judged conservatively, because it bypasses approval even in plan
 mode and in sub-agents: options of otherwise-safe tools that execute programs
@@ -43,11 +46,12 @@ from rein.procutil import group_kwargs, kill_tree, which
 from rein.providers import all_key_envs
 from rein.tools.base import Tool, ToolContext, ToolResult, error
 from rein.tools.shell_policy import (
+    Simple,
     danger,
     fragments,
     is_read_only,
+    lex,
     split_command,
-    subject,
     suggest_rule,
     unsafe_parts,
 )
@@ -89,27 +93,30 @@ class Bash(Tool):
         cmd = args.command.strip()
         title = args.description or "Run shell command"
         warning = danger(cmd)
-        parts = split_command(cmd)
+        deny_subjects = fragments(cmd)  # deny rules apply wherever a command could start
+        parts = lex(cmd)
         if parts is None:
-            # Substitutions/heredocs: too complex to judge. No allow rule with a pattern may match the
-            # raw text (`npm test && evil #$(` starts with "npm test"), deny rules are checked against
-            # every place a command could start, and no standing rule is offered.
+            # Outside the subset of bash the classifier models exactly (substitutions, heredocs, comments,
+            # control characters...): never read-only, no allow rule with a pattern may match the raw text
+            # (`npm test && evil #$(` starts with "npm test"), and no standing rule is offered.
             return PermissionCheck(
                 Decision.ASK,
                 subjects=[],
-                deny_subjects=fragments(cmd),
+                deny_subjects=deny_subjects,
                 title=title,
                 detail=cmd,
                 warning=warning,
             )
         unsafe = _unsafe_parts(parts, ctx)
-        subjects = [subject(p) for p in parts]
+        subjects = [" ".join(p.texts) for p in parts]
         if not unsafe and warning is None:
-            return PermissionCheck(Decision.ALLOW, subjects=subjects, read_only=True)
+            return PermissionCheck(
+                Decision.ALLOW, subjects=subjects, deny_subjects=[*subjects, *deny_subjects], read_only=True
+            )
         return PermissionCheck(
             Decision.ASK,
-            subjects=[subject(p) for p in unsafe],
-            deny_subjects=[*subjects, *fragments(cmd)],
+            subjects=[" ".join(p) for p in unsafe],
+            deny_subjects=[*subjects, *deny_subjects],
             title=title,
             detail=cmd,
             warning=warning,
@@ -268,7 +275,7 @@ class _Capture:
         )
 
 
-def _unsafe_parts(parts: list[list[str]], ctx: ToolContext) -> list[list[str]]:
+def _unsafe_parts(parts: list[Simple], ctx: ToolContext) -> list[list[str]]:
     """Simple commands that need approval (see :func:`rein.tools.shell_policy.unsafe_parts`)."""
     from rein.tools.fs import allowed_roots
 
@@ -286,9 +293,13 @@ def _unsafe_parts(parts: list[list[str]], ctx: ToolContext) -> list[list[str]]:
 
 
 def _msys_to_native(raw: str) -> str:
-    """Git Bash spells C:\\Users as /c/Users; judge such paths as the Windows paths they are."""
+    """Git Bash spells C:\\Users as /c/Users, and expands ~ from $HOME (which may differ from the
+    Windows profile Python uses); judge such paths as the Windows paths bash will open."""
     if m := re.match(r"^/([A-Za-z])(/|$)", raw):
         return f"{m.group(1).upper()}:/{raw[3:]}"
+    home = os.environ.get("HOME")
+    if home and (raw == "~" or raw.startswith(("~/", "~\\"))):
+        return _msys_to_native(home.replace("\\", "/")) + raw[1:]
     return raw
 
 

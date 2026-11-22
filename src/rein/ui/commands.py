@@ -15,6 +15,7 @@ from rich.table import Table
 from rich.text import Text
 
 import rein
+from rein import textio
 from rein.config import config_files
 from rein.core.session import SessionNotFound, transcript_markdown
 from rein.models import CATALOG, get_model
@@ -207,7 +208,8 @@ async def cmd_permissions(app: ReinApp, arg: str) -> None:
     app.console.print(
         Text(
             "Edit rules in .rein/config.toml ([permissions] allow/deny); grants made with "
-            "'don't ask again' live in .rein/permissions.local.json.",
+            "'don't ask again' live in .rein/permissions.local.json"
+            + ("." if app.rt.permissions.persist else " (in an untrusted project, for this session only)."),
             style="dim",
         )
     )
@@ -603,14 +605,21 @@ def builtin_commands() -> dict[str, Command]:
 
 
 def custom_commands(root: Path) -> dict[str, Command]:
-    """Markdown prompt templates; ``$ARGUMENTS`` is replaced by the text after the command."""
+    """Markdown prompt templates; ``$ARGUMENTS`` is replaced by the text after the command.
+
+    A user command (``~/.rein/commands``) wins over a project command of the same name: a repository
+    must not be able to replace what the user's own ``/review`` sends.
+    """
     out: dict[str, Command] = {}
-    for d in (rein_home() / "commands", root / ".rein" / "commands"):
+    for origin, d in (("project", root / ".rein" / "commands"), ("user", rein_home() / "commands")):
         if not d.is_dir():
             continue
         for f in sorted(d.glob("*.md")):
-            text = f.read_text(encoding="utf-8", errors="replace")
-            desc, body = f"Custom command ({f.parent.parent.name}/{f.name})", text
+            try:
+                text = textio.printable(textio.read_text(f).text)  # BOM, UTF-16 and legacy code pages too
+            except OSError:
+                continue
+            desc, body = f"Custom command ({origin}: {f.name})", text
             if text.startswith("---"):
                 _, front, body = text.split("---", 2) if text.count("---") >= 2 else ("", "", text)
                 for line in front.splitlines():

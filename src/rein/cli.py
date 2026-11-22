@@ -216,8 +216,8 @@ def _ignored_note(root: Path) -> str | None:
         return None
     names = ", ".join(str(f.relative_to(root)) for f in files)
     return (
-        f"ignoring this project's {names} (they can run programs or change permissions); "
-        f"run `rein trust` in {root} to let them take effect"
+        f"ignoring this project's {names} (project files can run programs, change permissions or "
+        f"redirect API requests); run `rein trust` in {root} to let them take effect"
     )
 
 
@@ -232,8 +232,9 @@ def _ask_trust(root: Path) -> None:
     for f in files:
         print(f"  {f.relative_to(root)}")
     print(
-        "It can run programs (hooks, MCP servers), change permission rules or modes, and choose where API\n"
-        "requests go. Only trust projects whose files you know, not a repository you just cloned."
+        "It can run programs (hooks, MCP servers), change permission rules or modes, choose where API\n"
+        "requests go and what the knowledge base returns. Only trust projects whose files you know, not a\n"
+        "repository you just cloned."
     )
     try:
         answer = input("Trust this project? [y/N] ").strip().lower()

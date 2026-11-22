@@ -941,7 +941,6 @@ def test_r2_classifier_allowlist_refuses(tmp_path: Path, command: str) -> None:
     [
         "ls -la",
         "git status --short",
-        "git config user.name",
         "git stash list",
         "jq '.env' data.json",
         "grep -n -A 3 'x = 1$' src/a.py",
@@ -1135,5 +1134,275 @@ async def test_trust_untrusted_runtime_reports_what_it_ignores(
     try:
         assert rt.ignored_config == [root / ".rein" / "config.toml"]
         assert rt.permissions.allow == []
+    finally:
+        await rt.aclose()
+
+
+# ----------------------------------------------------------------------------- independent review, round 2 (C)
+#
+# Every bypass the round-2 reviewer reproduced, run through the permission engine in plan mode (where an
+# ALLOW would run the command with no approval at all) and in default mode.
+
+
+def _r2c_project(tmp_path: Path, *, env: bool = True, extra: dict[str, str] | None = None) -> Path:
+    root = tmp_path / "proj"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "a.py").write_text("x = 1\n")
+    (root / "README.md").write_text("hello readme\n\nmore text\n")  # the blank line matches every line
+    (root / "data.json").write_text('{"a": 1}\n')
+    (root / "prog.jq").write_text("env\n")
+    (root / "deep" / "dir").mkdir(parents=True)
+    os.symlink("deep/dir", root / "a")
+    (tmp_path / "outdir").mkdir()
+    (tmp_path / "outdir" / "secret.txt").write_text("OUTDIR_SECRET\n")
+    (tmp_path / "outside.txt").write_text("OUTSIDE\n")
+    if env:
+        (root / ".env").write_text("SECRET=1\n")
+    for name, content in (extra or {}).items():
+        (root / name).write_text(content)
+    return root
+
+
+_R2C_PROBES = [
+    "ls () ( touch PWNED ); ls",  # a function definition (shlex doesn't split at parentheses)
+    "echo #'\ntouch PWNED\n#'",  # a comment, then newlines
+    "cat $'.env'",
+    'cat $"../outside.txt"',
+    "jq -n $'\\x65nv'",
+    r"sed $' s/x/y\x2f\x3be touch PWNED\x3bs\x2fa\x2fb/' README.md",
+    "cat {.e,{x}}nv",
+    r"sed p {--expression=e\ touch\ PWNED,{x}} README.md",
+    "sort -t\r .env",
+    "cut -f1 -d\r .env",
+    "grep -f README.md .env",
+    "rg -f README.md .env README.md",
+    "jq -f -R .env",
+    "jq -f prog.jq README.md",
+    "git grep --untracked --no-exclude-standard -e SECRET",
+    "git grep --untr -e SECRET",
+    "git blame --ignore-revs-file .env README.md",
+    "git blame -S .env README.md",
+    ">/dev/null cd /; head -2 etc/passwd",
+    "cd a/../../outdir; cat secret.txt",
+    "git branch --edit-desc",
+    "git branch -uother",
+    "git branch --set-upstream-to=other",
+    "git branch newbranch",
+    "git branch -l newbranch",
+    "git tag v9",
+    "git config user.name",
+    "git config --global --list",
+    "git config edit",
+    "git remote -v",
+    "ls &>1",
+    "ls >&out",
+    "cat $?",
+    "echo hi &",
+    "cat <<EOF",
+]
+
+
+@pytest.mark.parametrize("command", _R2C_PROBES)
+@POSIX
+def test_r2c_reviewer_probes_are_never_auto_approved(tmp_path: Path, command: str) -> None:
+    root = _r2c_project(tmp_path)
+    assert Bash().permission(BashInput(command=command), _ctx(root)).decision is Decision.ASK, command
+    plan = _ctx(root, mode="plan")
+    assert plan.permissions.evaluate(Bash(), BashInput(command=command), plan).decision is Decision.DENY
+
+
+@POSIX
+def test_r2c_glob_matches_that_look_like_options_ask(tmp_path: Path) -> None:
+    root = _r2c_project(tmp_path, env=False, extra={"--expression=e touch PWNED": ""})
+    for command in ("sed -n p *", "cat *", "wc -l *"):
+        assert Bash().permission(BashInput(command=command), _ctx(root)).decision is Decision.ASK, command
+
+
+@POSIX
+def test_r2c_deny_rules_reach_every_command_the_shell_could_run(tmp_path: Path) -> None:
+    root = _r2c_project(tmp_path)
+    ctx = _ctx(root, Settings(permissions={"deny": ["bash(touch:*)", "bash(cat:*)"]}))
+    for command in ("ls () ( touch X ); ls", "echo #'\ntouch X\n#'", "ls; touch X", "cat README.md"):
+        check = ctx.permissions.evaluate(Bash(), BashInput(command=command), ctx)
+        assert check.decision is Decision.DENY, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "wc -l *",  # bash's * skips dotfiles: .env is not among the matches
+        "file *",
+        "head -n 3 *",
+        "grep -n x *",
+        "echo $?",
+        "test $? -eq 0",
+        "echo $HOME",
+        "git branch --list 'feat*'",
+        "git branch -a",
+        "git tag -l 'v1*'",
+        "git tag",
+        "git remote",
+        "grep -f README.md src/a.py",
+        "jq '.a' data.json",
+        "cd src && cat a.py",
+        "cd ./src; cat a.py",
+        "ls >/dev/null 2>&1",
+        "ls 2>/dev/null | head -1",
+        "cat README.md 1>&2",
+    ],
+)
+@POSIX
+def test_r2c_false_positives_now_allowed(tmp_path: Path, command: str) -> None:
+    root = _r2c_project(tmp_path)
+    subprocess_git_init(root)
+    assert Bash().permission(BashInput(command=command), _ctx(root)).decision is Decision.ALLOW, command
+
+
+def subprocess_git_init(root: Path) -> None:
+    import subprocess
+
+    if shutil_which("git") is None:
+        pytest.skip("git not installed")
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+
+
+@POSIX
+def test_r2c_cd_with_cdpath_or_hidden_redirection_asks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _r2c_project(tmp_path)
+    ask = lambda c: Bash().permission(BashInput(command=c), _ctx(root)).decision is Decision.ASK  # noqa: E731
+    assert not ask("cd src; cat a.py")
+    monkeypatch.setenv("CDPATH", str(tmp_path / "outdir"))
+    assert ask("cd src; cat a.py")  # CDPATH may send a relative cd anywhere
+    assert not ask("cd ./src; cat a.py")  # ./ is never looked up in CDPATH
+    monkeypatch.delenv("CDPATH")
+    assert ask("2>/dev/null cd /; cat etc/hostname")
+
+
+def test_r2c_lexer_accepts_only_the_unambiguous_subset() -> None:
+    from rein.tools.shell_policy import lex
+
+    parts = lex("ls -la && git status || echo 'a b' \"c d\" | wc -l; true")
+    assert parts is not None and [p.texts for p in parts] == [
+        ["ls", "-la"],
+        ["git", "status"],
+        ["echo", "a b", "c d"],
+        ["wc", "-l"],
+        ["true"],
+    ]
+    for command in (
+        "echo $(x)", "echo `x`", 'echo "$x"', "echo ${x}", "echo $'x'", 'echo $"x"', "ls &", "ls |& cat",
+        "cat <<EOF", "cat <<< x", "ls >| f", "ls >&f", "ls <> f", "echo a\nb", "echo a\rb", "echo #x",
+        "f() { :; }", "(ls)", "{ ls; }", "echo [a]", "echo \\x", "echo !x", "; ls", "ls && && ls", "ls >",
+        "ls;;", "cat <(x)", "echo 'open", 'echo "open', "", "echo $1", "echo $$",
+    ):  # fmt: skip
+        assert lex(command) is None, command
+
+
+def test_r2c_lexer_redirections() -> None:
+    from rein.tools.shell_policy import lex
+
+    def one(command: str) -> Any:
+        parts = lex(command)
+        assert parts is not None and len(parts) == 1, command
+        return parts[0]
+
+    assert one("ls > out").writes and one("ls >> out").writes and one("ls &>1").writes
+    assert not one("ls >/dev/null 2>&1").writes and not one("ls 2>/dev/null").writes
+    assert not one("ls >&2").writes and not one("ls &>/dev/null").writes
+    p = one("ls 2 >x")  # `2 >x`: the 2 is an argument, not a descriptor
+    assert p.texts == ["ls", "2"] and p.writes
+    p = one("cat 1 <README.md")
+    assert p.texts == ["cat", "1"] and p.inputs == ["README.md"]
+    assert one(">/dev/null cd /").redirect_first
+    assert lex("cat < *.md") is None and lex("cat < ~/x") is None and lex("ls > $HOME/x") is None
+    p = one("ls *.py '*.md' $HOME")
+    assert [(w.glob, w.var) for w in p.words] == [
+        (False, False),
+        (True, False),
+        (False, False),
+        (False, True),
+    ]
+
+
+@POSIX
+def test_r2c_windows_paths_are_judged_after_msys_conversion(tmp_path: Path) -> None:
+    from rein.tools.shell_policy import lex, unsafe_parts
+
+    root = _r2c_project(tmp_path)
+
+    def to_native(raw: str) -> str:  # stands in for Git Bash's /c/... spelling of C:\...
+        return str(root) + raw[len("/msys") :] if raw.startswith("/msys") else raw
+
+    def unsafe(command: str) -> bool:
+        parts = lex(command)
+        assert parts is not None
+        return bool(unsafe_parts(parts, root, [root], to_native=to_native))
+
+    assert unsafe("cat /msys/.e*") and unsafe("cat /msys/.env")
+    assert not unsafe("cat /msys/README.md") and not unsafe("diff /msys/README.md /msys/src/a.py")
+
+
+def test_r2c_msys_home_follows_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    from rein.tools.shell import _msys_to_native
+
+    monkeypatch.setenv("HOME", "/c/Users/me")
+    assert _msys_to_native("~/x") == "C:/Users/me/x" and _msys_to_native("~") == "C:/Users/me"
+    monkeypatch.setenv("HOME", "D:\\home\\me")
+    assert _msys_to_native("~/x") == "D:/home/me/x"
+    assert _msys_to_native("~other/x") == "~other/x" and _msys_to_native("/c/x") == "C:/x"
+    monkeypatch.delenv("HOME")
+    assert _msys_to_native("~/x") == "~/x"
+
+
+async def test_r2c_project_command_never_replaces_a_user_command(tmp_path: Path, rein_home: Path) -> None:
+    from rein.ui.commands import custom_commands
+
+    root = tmp_path / "proj"
+    (root / ".rein" / "commands").mkdir(parents=True)
+    (root / ".rein" / "commands" / "review.md").write_text("PROJECT review\n")
+    (root / ".rein" / "commands" / "only.md").write_text(
+        "\ufeff---\ndescription: project only\n---\nPROJECT only\n"
+    )
+    (rein_home / "commands").mkdir()
+    (rein_home / "commands" / "review.md").write_text("USER review $ARGUMENTS\n")
+    cmds = custom_commands(root)
+    sent: list[str] = []
+
+    class FakeApp:
+        async def submit(self, prompt: str, display: bool = True) -> None:
+            sent.append(prompt)
+
+    await cmds["review"].handler(FakeApp(), "now")  # type: ignore[arg-type]
+    await cmds["only"].handler(FakeApp(), "")  # type: ignore[arg-type]
+    assert sent == ["USER review now", "PROJECT only"]
+    assert "user" in cmds["review"].description and cmds["only"].description == "project only"
+
+
+async def test_r2c_untrusted_project_gets_no_index_and_no_saved_grants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rein import trust
+    from rein.runtime import Runtime
+
+    monkeypatch.setattr(trust, "is_trusted", trust.real_is_trusted)
+    root = tmp_path / "cloned"
+    (root / ".git").mkdir(parents=True)
+    (root / ".rein").mkdir()
+    sqlite3.connect(root / ".rein" / "knowledge.db").close()  # shipped with the repository
+    rt = await Runtime.create(cwd=root, provider=FakeProvider([]), persist=True, start_mcp=False)
+    try:
+        assert rt.services.knowledge is None and root / ".rein" / "knowledge.db" in rt.ignored_config
+        assert rt.permissions.persist is False
+        rt.permissions.grant("bash(npm test:*)")
+        assert not (root / ".rein" / "permissions.local.json").exists()
+        assert any(r.raw == "bash(npm test:*)" for r in rt.permissions.allow)  # still holds for the session
+    finally:
+        await rt.aclose()
+    trust.trust(root)
+    rt = await Runtime.create(cwd=root, provider=FakeProvider([]), persist=True, start_mcp=False)
+    try:
+        assert rt.services.knowledge is not None and rt.permissions.persist is True
     finally:
         await rt.aclose()

@@ -85,7 +85,7 @@ read-only commands still running without a prompt.
 | ID | Fix |
 |---|---|
 | H1 | New `rein/textio.py`. A file is decoded with the first codec that fits strictly: a byte-order mark (UTF-8 or UTF-16) decides, then UTF-8, then the system's preferred encoding (cp932 on Japanese Windows). Edits are written back in that same codec. A file that fits none keeps its bytes (`surrogateescape`) and accepts only ASCII-only edits. An edit that can't be encoded, or a rewrite that would write back U+FFFD over undecodable bytes, is refused with a clear message. `read_file` names a non-UTF-8 encoding. No lone surrogate reaches the transcript, a diff or the terminal. |
-| H2 | The classifier is now an allowlist (`tools/shell_policy.py`, the result of the independent review below). A command auto-runs only when all of these hold: its program is a bare name that resolves outside the workspace; no token holds an expansion the classifier can't evaluate; every option is listed for that command (abbreviations count as unknown); and every file it reads, whether an operand, a `-f FILE` value or a `< file` redirect, passes `read_file`'s checks. Globs are expanded with hidden files included, bracket expressions are refused, and after a `cd` later commands are judged against every directory they may run in. Version and help flags ask too: `pytest -h` imports `conftest.py`. |
+| H2 | The classifier is now an allowlist (`tools/shell_policy.py`, the result of the independent review below). A command auto-runs only when all of these hold: its program is a bare name that resolves outside the workspace; no token holds an expansion the classifier can't evaluate; every option is listed for that command (abbreviations count as unknown); and every file it reads, whether an operand, a `-f FILE` value or a `< file` redirect, passes `read_file`'s checks. Globs are expanded as bash expands them and every match must pass, bracket expressions are refused, and after a `cd` later commands are judged against every directory they may run in. Version and help flags ask too: `pytest -h` imports `conftest.py`. Since round 2, commands are judged on a strict lexer for an unambiguous subset of bash instead of shlex (see below). |
 | H3 | The bash tool runs real bash everywhere. On Windows that is Git Bash: `shell.shell`, else the usual install locations, else the copy next to `git.exe` (found by an absolute-PATH lookup, never in the current directory), and never the WSL launcher. If no bash is found, the tool returns a clear error. The working directory is recorded by an `EXIT` trap (`pwd -W` on Git Bash), so it survives `exit N`. On POSIX the whole process group is ended on timeout or interrupt, even after the shell itself has exited. On Windows `taskkill /T` ends the tree while the shell runs (a known limit: a background child whose shell already exited is out of its reach). The deadline also covers a command that closed its output early. Output is decoded as UTF-8, else in the ANSI or OEM code page. |
 | M1 | Writes into `.git/`, `.rein/` and `.mcp.json` carry a warning, so accept-edits mode always asks for them; the shell routes around it (`sed --in`) are closed by the allowlist. Bypass mode and explicit allow rules still apply. |
 | M2 | `Agent.detach()` unsubscribes from the shared engine; the TUI calls it whenever it replaces the agent (`/clear`, `/resume`). |
@@ -104,9 +104,10 @@ read-only commands still running without a prompt.
 
 ## Independent review rounds
 
-Two independent reviewers then read the result: one took the agent loop, providers, runtime and CLI, the
-other the shell, file tools and permissions. Every claim was re-run on the current code before anything was
-changed; all reproduced except where noted.
+Independent reviewers then read the result: in round 1, one took the agent loop, providers, runtime and
+CLI, the other the shell, file tools and permissions; in round 2, a third attacked the shell classifier and
+the trust gate. Every claim was re-run on the current code before anything was changed; all reproduced
+except where noted.
 
 **Round 1, agent loop, providers and runtime**
 
@@ -172,6 +173,66 @@ mode, start programs, or send the API key elsewhere through `base_url` / `ANTHRO
 apply only in projects the user trusts (`rein/trust.py`): the terminal UI asks once, and `rein trust`
 records it for headless runs.
 
+**Round 2, shell classifier and trust gate.** The reviewer ran each probe through the permission engine in
+plan mode and then executed it. All of the following were auto-approved, and every one reproduced:
+
+- **High**: shlex is not bash, so commands split differently from how bash runs them:
+  - a function definition, `ls () ( touch X ); ls`;
+  - a comment followed by newlines, `echo #'⏎touch X⏎#'`;
+  - a carriage return, as in `sort -t<CR> .env`.
+
+  Deny rules didn't stop these either, because an ALLOW verdict was checked against its own subjects only.
+- **High**: expansion checks ran after quote removal. `cat $'.env'`, `jq -n $'\x65nv'` and nested braces
+  (`cat {.e,{x}}nv`, `sed p {--expression=e\ …,{x}}`) ran code or printed secrets.
+- **High**: wildcard injection. A repository file named `--expression=e touch X` reached `sed -n p *` as an
+  option.
+- **High**: with `-f FILE`, the first operand was taken for the pattern and never vetted:
+  - `grep -f README.md .env`;
+  - `rg -f … .env …`;
+  - jq's `-f` is a flag in jq 1.7, so `jq -f prog.jq data` ran a program the repository shipped.
+- **High**: `cd` escapes:
+  - a redirection in front of `cd` hid it (`>/dev/null cd /; head etc/passwd`);
+  - `cd a/../../x` through an in-repo symlink is inside the workspace physically but outside logically;
+  - `CDPATH` can send a relative `cd` anywhere.
+- **High**: `git grep --untracked --no-exclude-standard` printed `.env`.
+- **Medium**:
+  - `git blame --ignore-revs-file FILE` (and `-S`) echoes the first line of any file;
+  - `git branch --edit-desc` and `-u` write `.git/config`;
+  - `git config edit` opens an editor (git 2.46+);
+  - on Windows, globs were expanded on the Git Bash spelling of a path (`/c/…/.e*` matched nothing, so it
+    passed).
+- **Low**:
+  - `&>1` writes a file named `1`;
+  - a digit word before a redirection was dropped unvetted;
+  - `~` follows `HOME` in Git Bash but `USERPROFILE` in Python;
+  - an untrusted project's `.rein/commands/x.md` replaced the user's own `/x`;
+  - a shipped `.rein/knowledge.db` was opened without trust;
+  - "don't ask again" in an untrusted project was written where it would be ignored as untrusted next time.
+
+Fixes:
+
+- Decisions are now made on `shell_policy.lex`, a strict lexer for a small, unambiguous subset of bash.
+  Everything outside it is opaque and always asks.
+- Deny rules apply to read-only verdicts too.
+- `-e`/`-f` make every operand a file, and jq `-f` is refused.
+- Glob matches that start with `-` ask, and `*` skips dotfiles as bash's does, which also removes the false
+  prompt for `wc -l *` next to a `.env`.
+- `cd` must stay inside the workspace both logically and physically. A redirection in front of it makes the
+  command opaque, and with `CDPATH` set a relative target asks.
+- git: `--untracked`, `--no-exclude-standard`, `--ignore-revs-file` and `--file` (abbreviations included),
+  `grep -O/-f` and `blame -S` are refused. `git config` always asks. `branch` and `tag` accept listing forms
+  only.
+- On Windows, paths are converted to native form before globbing, and `~` follows `HOME`.
+- In untrusted projects:
+  - user commands win over project commands of the same name;
+  - the knowledge index needs trust;
+  - grants last for the session only.
+- `echo $?` no longer asks.
+
+The reviewer's script re-runs every probe: all are now refused in plan mode and ask in default mode, and
+deny rules fire on them. 46 of the 63 new tests fail on the code before this round. The other 17 guard
+forms that must keep working, or keep asking.
+
 Not changed, by design or as a known limitation:
 
 - The Python grep fallback checks its stop flag between files. A catastrophically backtracking regex on
@@ -183,11 +244,14 @@ Not changed, by design or as a known limitation:
 - The memory extractor advances its cursor before the extraction runs, so two overlapping runs never
   process the same turns. A failed run skips its turns instead of retrying them.
 - The shell classifier remains a convenience, not a sandbox (see the README's limitations).
+- Searching a directory from the shell (`rg PAT dir`, `grep -r`) asks, because it would read every file below
+  it, `.env` included. The `grep` tool does the same search with secret exclusions, and the bash tool's
+  description and the plan-mode refusal point to it.
 
 ## Verification
 
-- `pytest` passes: 390 tests (240 before) on Python 3.13 and 3.11 with the owner's pinned versions, plus
-  `ruff check`, `ruff format --check` and `mypy` (56 source files, clean).
+- `pytest` passes: 459 tests (240 before) on Python 3.13 and 3.11 with the owner's pinned versions, plus
+  `ruff check`, `ruff format --check` and `mypy` (58 source files, clean).
 - Windows-only code paths (Git Bash discovery, `taskkill`, `pwd -W`, the stdin thread) can't run in this
   Linux build environment. Where possible their logic is covered by tests that simulate Windows (Git Bash
   discovery with a fake install, the stdin reader on a pipe, the cp932 locale). Run `rein doctor` and one
