@@ -8,7 +8,6 @@ import contextlib
 import difflib
 import os
 import re
-import shutil
 import tempfile
 import threading
 import time
@@ -20,6 +19,7 @@ from pydantic import BaseModel, Field
 from rein import textio
 from rein.core.permissions import Decision, PermissionCheck
 from rein.paths import display_path, expand_user, is_within
+from rein.procutil import which
 from rein.tools.base import Tool, ToolContext, ToolResult, error
 from rein.tools.walk import SECRET_DIRS, SECRET_PATTERNS, glob_match, looks_secret, walk_files
 
@@ -33,6 +33,7 @@ IMAGE_TYPES = {
     ".webp": "image/webp",
 }
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
+STREAM_LINE_CHARS = 64 * 1024  # a streamed line longer than this is cut (a minified file, a dump)
 # Files up to this size are read whole; larger ones are streamed line by line (offset/limit).
 WHOLE_READ_BYTES = 16 * 1024 * 1024
 GREP_PY_MAX_FILE_BYTES = 8 * 1024 * 1024  # the Python fallback skips bigger files (logs, dumps)
@@ -103,9 +104,21 @@ def _numbered(lines: list[str], start: int) -> str:
     return "\n".join(out)
 
 
+def _read_umask() -> int:
+    if os.name == "nt":
+        return 0
+    old = os.umask(0)  # reading the umask means setting it: done once, at import, before any threads
+    os.umask(old)
+    return old
+
+
+_UMASK = _read_umask()
+
+
 def _atomic_write(p: Path, data: str | bytes) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
-    mode = p.stat().st_mode if p.exists() else None
+    # Existing files keep their mode; new ones get the usual 0666 & ~umask (mkstemp would make them 0600).
+    mode = p.stat().st_mode if p.exists() else 0o666 & ~_UMASK
     fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=f".{p.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as f:
@@ -246,11 +259,16 @@ class ReadFile(Tool):
 def _stream_lines(p: Path, start: int, limit: int) -> tuple[textio.Decoded, list[str], int | None]:
     """Lines ``start``..``start+limit-1`` of a large file; the total is None when not read to the end."""
     sample = textio.read_text(p, limit=64 * 1024)
-    enc = sample.encoding if sample.exact else "utf-8"
+    enc = textio.stream_codec(sample) if sample.exact else "utf-8"
     chunk: list[str] = []
     n = 0
     with open(p, encoding=enc, errors="replace", newline="") as f:
-        for n, line in enumerate(f, 1):
+        while line := f.readline(STREAM_LINE_CHARS):
+            if not line.endswith(("\n", "\r")) and len(line) == STREAM_LINE_CHARS:
+                while (rest := f.readline(STREAM_LINE_CHARS)) and not rest.endswith(("\n", "\r")):
+                    pass  # skip the rest of an over-long line instead of holding it in memory
+                line += " … [line truncated]"
+            n += 1
             if n < start:
                 continue
             if len(chunk) >= limit:
@@ -397,7 +415,8 @@ class EditFile(Tool):
             if args.old_string != "":
                 return f"File not found: {p}"
             return "", args.new_string, 0, args.new_string.encode("utf-8")
-        dec = read_decoded(p)
+        raw = p.read_bytes()
+        dec = textio.decode(raw)
         text = dec.text
         old, new = args.old_string, args.new_string
         if old == "":
@@ -420,7 +439,10 @@ class EditFile(Tool):
                 "unique, or set replace_all to true to change every occurrence."
             )
         new_text = text.replace(old, new) if args.replace_all else text.replace(old, new, 1)
-        encoded = _encode_like(new_text, dec, p.name)
+        if dec.roundtrip:
+            encoded = _encode_like(new_text, dec, p.name)
+        else:  # re-encoding would rewrite bytes outside the edit: replace only the matched bytes
+            encoded = _splice(raw, text, old, new, dec, args.replace_all, p.name)
         if isinstance(encoded, str):
             return encoded
         return text, new_text, text.find(old), encoded
@@ -463,6 +485,39 @@ class EditFile(Tool):
         return ToolResult(
             f"{summary}. Edited region:\n{snippet}", summary=summary, display={"kind": "diff", "diff": diff}
         )
+
+
+def _splice(
+    raw: bytes, text: str, old: str, new: str, like: textio.Decoded, replace_all: bool, name: str
+) -> bytes | str:
+    """Replace ``old`` by ``new`` in the file's bytes, leaving every other byte as it was.
+
+    For codecs with duplicate codes (cp932's NEC and IBM extensions) every character still encodes
+    to as many bytes as it was read from, so byte offsets follow from the text; each match is
+    checked against the original bytes before it is replaced.
+    """
+    enc = like.encoding
+    try:
+        new_b = new.encode(enc)
+    except UnicodeEncodeError as e:
+        return (
+            f"{name} is encoded as {enc}, which can't represent {new[e.start : e.end]!r} in the new text. Use "
+            f"characters {enc} supports, or convert the file to UTF-8 first."
+        )
+    out: list[bytes] = []
+    pos, t, b = text.find(old), 0, len(like.bom)
+    last = 0
+    while pos != -1:
+        b += len(text[t:pos].encode(enc))
+        size = len(old.encode(enc))
+        if raw[b : b + size].decode(enc, "replace") != old:
+            return f"{name}: can't map this edit onto the file's {enc} bytes exactly; edit it with a script."
+        out += [raw[last:b], new_b]
+        b += size
+        t, last = pos + len(old), b
+        pos = text.find(old, t) if replace_all else -1
+    out.append(raw[last:])
+    return b"".join(out)
 
 
 def _encode_like(text: str, like: textio.Decoded, name: str, *, whole_file: bool = False) -> bytes | str:
@@ -594,11 +649,11 @@ class Grep(Tool):
             re.compile(args.pattern)
         except re.error as e:
             # ripgrep syntax is close to Python's; reject clearly broken patterns early.
-            if shutil.which("rg") is None:
+            if which("rg", exclude=[ctx.root]) is None:
                 return error(f"Invalid regular expression: {e}")
         cap = max(1, args.max_results)
-        if shutil.which("rg"):
-            res = await self._rg(args, base, ctx, keep=cap * 4)
+        if rg := which("rg", exclude=[ctx.root]):  # never an rg(.exe) shipped in the project
+            res = await self._rg(args, base, ctx, keep=cap * 4, rg=rg)
         else:
             stop = threading.Event()  # the thread can't be cancelled; tell it to stop instead
             try:
@@ -620,18 +675,21 @@ class Grep(Tool):
         return ToolResult(body, summary=f"Found {len(lines)}{plus} {unit}{'s' if len(lines) != 1 else ''}")
 
     async def _rg(
-        self, args: GrepInput, base: Path, ctx: ToolContext, keep: int
+        self, args: GrepInput, base: Path, ctx: ToolContext, keep: int, rg: str = "rg"
     ) -> tuple[list[str], bool] | ToolResult:
-        cmd = ["rg", "--color=never", "--no-messages", "--hidden", "--glob", "!.git"]
-        if ctx.settings.permissions.protect_secrets and not base.is_file():
-            for pat in SECRET_PATTERNS:  # --hidden would otherwise search .env and keys
-                cmd += ["--glob", f"!{pat}"]
-            for d in sorted(SECRET_DIRS):
-                cmd += ["--glob", f"!{d}/"]
-        if args.case_insensitive:
-            cmd.append("-i")
+        cmd = [rg, "--color=never", "--no-messages", "--no-config", "--hidden"]
         if args.glob:
             cmd += ["--glob", args.glob]
+        # Exclusions come after the user's glob: in ripgrep the later glob wins, so `glob=".env"`
+        # can't re-include what they exclude. Case-insensitive, like the file systems on Windows/macOS.
+        cmd += ["--glob", "!.git", "--glob", "!.rein/"]
+        if ctx.settings.permissions.protect_secrets and not base.is_file():
+            for pat in SECRET_PATTERNS:  # --hidden would otherwise search .env and keys
+                cmd += ["--iglob", f"!{pat}"]
+            for d in sorted(SECRET_DIRS):
+                cmd += ["--iglob", f"!{d}/"]
+        if args.case_insensitive:
+            cmd.append("-i")
         if args.output_mode == "files_with_matches":
             cmd += ["-l", "--sortr", "modified"]
         elif args.output_mode == "count":
@@ -688,6 +746,7 @@ class Grep(Tool):
         except re.error as e:
             return error(f"Invalid regular expression: {e}")
         deadline = time.monotonic() + GREP_TIMEOUT_S
+        roots = allowed_roots(ctx)
         if base.is_file():
             files = iter([base])
         else:
@@ -697,6 +756,10 @@ class Grep(Tool):
         for f in files:
             if (stop is not None and stop.is_set()) or time.monotonic() > deadline:
                 return out, True
+            if f != base and f.is_symlink():  # a link out of the project is a read outside it
+                target = f.resolve()
+                if not any(is_within(target, r) for r in roots) or looks_secret(target):
+                    continue
             if args.glob and not glob_match(
                 args.glob, f.relative_to(base).as_posix() if f != base else f.name, basename_anywhere=True
             ):

@@ -164,11 +164,24 @@ class Credentials:
         *,
         environ: Mapping[str, str] | None = None,
         files: Iterable[Path] | None = None,
+        trusted: bool | None = None,
     ) -> None:
         self.environ: Mapping[str, str] = os.environ if environ is None else environ
         if files is None:
+            from rein import trust
+
+            # A cloned repository's .env could point ANTHROPIC_BASE_URL elsewhere or set REIN_* modes:
+            # it counts only in a trusted project.
+            use_project = project_root is not None and (
+                trust.is_trusted(project_root) if trusted is None else trusted
+            )
             files = [
-                p for p in ((project_root / DOTENV_NAME) if project_root else None, user_env_file()) if p
+                p
+                for p in (
+                    (project_root / DOTENV_NAME) if use_project and project_root else None,
+                    user_env_file(),
+                )
+                if p
             ]
         self.files: list[DotenvFile] = []
         seen: set[Path] = set()

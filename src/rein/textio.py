@@ -28,6 +28,10 @@ class Decoded:
     text: str
     encoding: str  # codec that decoded the bytes (and encodes them back)
     exact: bool = True  # False: no codec fit; undecodable bytes are kept as lone surrogates
+    bom: bytes = b""  # a byte-order mark the codec doesn't write itself (UTF-16 LE/BE)
+    # False when encoding the text gives different bytes (cp932 has duplicate codes for ≒, 髙 ...):
+    # an edit must then splice bytes instead of re-encoding the whole file.
+    roundtrip: bool = True
 
     @property
     def label(self) -> str:
@@ -50,22 +54,41 @@ def decode(data: bytes) -> Decoded:
             return Decoded(data.decode("utf-8-sig"), "utf-8-sig")
         except UnicodeDecodeError:
             pass
-    elif data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+    else:
+        for bom, enc in ((codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be")):
+            if data.startswith(bom):
+                try:
+                    return Decoded(data[len(bom) :].decode(enc), enc, bom=bom)
+                except UnicodeDecodeError:
+                    break
+    try:
+        return Decoded(data.decode("utf-8"), "utf-8")
+    except UnicodeDecodeError:
+        pass
+    for enc in legacy_encodings():
         try:
-            return Decoded(data.decode("utf-16"), "utf-16")
-        except UnicodeDecodeError:
-            pass
-    for enc in ("utf-8", *legacy_encodings()):
-        try:
-            return Decoded(data.decode(enc), enc)
+            text = data.decode(enc)
         except UnicodeDecodeError:
             continue
+        return Decoded(text, enc, roundtrip=_encodes_back(text, enc, data))
     return Decoded(data.decode("utf-8", "surrogateescape"), "utf-8", exact=False)
+
+
+def _encodes_back(text: str, enc: str, data: bytes) -> bool:
+    try:
+        return text.encode(enc) == data
+    except UnicodeEncodeError:
+        return False
 
 
 def encode(text: str, like: Decoded) -> bytes:
     """``text`` in the encoding of ``like``. Raises ``UnicodeEncodeError`` if it can't be represented."""
-    return text.encode(like.encoding, "strict" if like.exact else "surrogateescape")
+    return like.bom + text.encode(like.encoding, "strict" if like.exact else "surrogateescape")
+
+
+def stream_codec(like: Decoded) -> str:
+    """The codec name to open a file with for streaming (it consumes the byte-order mark itself)."""
+    return "utf-16" if like.bom else like.encoding
 
 
 def read_text(path: Path, limit: int | None = None) -> Decoded:

@@ -157,6 +157,11 @@ class KnowledgeBase:
             if looks_secret(f):  # .env, keys, credentials: never into an index the model can query
                 log.info("not indexing %s (looks like it holds secrets)", f)
                 continue
+            if f.is_symlink():  # a link out of the project would index a file outside it
+                target = f.resolve()
+                if not target.is_relative_to(self.root) or looks_secret(target):
+                    log.info("not indexing %s (links outside the project)", f)
+                    continue
             try:
                 size = f.stat().st_size
             except OSError:  # vanished or unreadable since the walk

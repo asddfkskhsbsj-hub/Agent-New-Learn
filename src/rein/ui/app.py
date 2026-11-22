@@ -442,6 +442,11 @@ class ReinApp:
         )
         for warning in key_warnings(rt, self.session.model):
             self.console.print(Text(f"  ⚠ {warning}", style="warn"))
+        if rt.ignored_config:
+            names = ", ".join(str(display_path(f, rt.root)) for f in rt.ignored_config)
+            self.console.print(
+                Text(f"  ⚠ Ignoring this project's {names} until you trust it (`rein trust`).", style="warn")
+            )
         if not spec.known:
             self.console.print(
                 Text(

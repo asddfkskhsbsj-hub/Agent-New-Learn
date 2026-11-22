@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from rein import textio
 from rein.config import HookConfig
 from rein.procutil import group_kwargs, kill_tree
 
@@ -110,6 +111,8 @@ class HookManager:
             "REIN_SESSION_ID": self.session_id,
             "REIN_HOOK_EVENT": event,
         }
+        if os.name == "nt":  # Python hooks print UTF-8 to the pipe instead of the ANSI code page
+            env.setdefault("PYTHONIOENCODING", "utf-8")
         proc = await asyncio.create_subprocess_shell(
             h.command,
             cwd=self.root,
@@ -130,7 +133,7 @@ class HookManager:
         except BaseException:  # cancelled (user interrupt): don't leave the hook running
             await _kill_group(proc)
             raise
-        stdout, stderr = out.decode(errors="replace").strip(), err.decode(errors="replace").strip()
+        stdout, stderr = textio.decode_output(out).strip(), textio.decode_output(err).strip()
         if proc.returncode == 2:
             return HookResult(blocked=True, reason=stderr or stdout or f"blocked by hook: {h.command}")
         if proc.returncode != 0:

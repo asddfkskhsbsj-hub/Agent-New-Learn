@@ -122,8 +122,8 @@ async def test_glob_respects_gitignore(tmp_path, ctx):
 @pytest.mark.parametrize("use_rg", [True, False])
 async def test_grep_modes(tmp_path, ctx, monkeypatch, use_rg):
     if not use_rg:
-        monkeypatch.setattr(fs.shutil, "which", lambda name: None)
-    elif fs.shutil.which("rg") is None:
+        monkeypatch.setattr(fs, "which", lambda name, **kw: None)
+    elif fs.which("rg") is None:
         pytest.skip("ripgrep not installed")
     (tmp_path / "a.py").write_text("def alpha():\n    return 1\n\ndef beta():\n    pass\n")
     (tmp_path / "b.txt").write_text("alpha beta\n")

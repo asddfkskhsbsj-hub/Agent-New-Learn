@@ -16,6 +16,11 @@ from rein.runtime import Runtime
 def rein_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path_factory.mktemp("rein_home")
     monkeypatch.setenv("REIN_HOME", str(home))
+    # Test projects are trusted (their config takes effect); tests of the trust gate itself use
+    # rein.trust.real_is_trusted.
+    import rein.trust
+
+    monkeypatch.setattr(rein.trust, "is_trusted", lambda root: True)
     for var in ("REIN_MODEL", "REIN_EFFORT", "REIN_PERMISSION_MODE", "VOYAGE_API_KEY", "REIN_FAKE_SCRIPT"):
         monkeypatch.delenv(var, raising=False)
     return home

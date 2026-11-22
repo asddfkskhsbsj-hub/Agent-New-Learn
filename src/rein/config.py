@@ -25,6 +25,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from rein import trust
 from rein.paths import project_state_dir, rein_home
 
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
@@ -300,15 +301,23 @@ def config_files(project_root: Path) -> list[Path]:
 
 
 def load_settings(
-    project_root: Path, overrides: dict[str, Any] | None = None, *, env: Lookup | None = None
+    project_root: Path,
+    overrides: dict[str, Any] | None = None,
+    *,
+    env: Lookup | None = None,
+    trusted: bool | None = None,
 ) -> Settings:
     """``env`` resolves environment variables (default: ``os.environ``; the runtime passes
-    :meth:`rein.credentials.Credentials.get` so ``.env`` files count too)."""
+    :meth:`rein.credentials.Credentials.get` so ``.env`` files count too). The project's own files
+    apply only when it is ``trusted`` (default: as recorded by :mod:`rein.trust`)."""
+    if trusted is None:
+        trusted = trust.is_trusted(project_root)
     data: dict[str, Any] = {}
-    for f in config_files(project_root):
+    for f in config_files(project_root) if trusted else config_files(project_root)[:1]:
         data = _merge(data, _read_toml(f))
     data = _merge(data, _env_layer(env or os.environ.get))
-    data = _merge(data, _granted_permissions(project_root))
+    if trusted:
+        data = _merge(data, _granted_permissions(project_root))
     if overrides:
         data = _merge(data, overrides)
     try:

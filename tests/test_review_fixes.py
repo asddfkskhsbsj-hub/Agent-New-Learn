@@ -136,8 +136,8 @@ async def test_grep_skips_secret_files(make_runtime: Any, monkeypatch: pytest.Mo
     import rein.tools.fs as fs
 
     if not use_rg:
-        monkeypatch.setattr(fs.shutil, "which", lambda name: None)
-    elif fs.shutil.which("rg") is None:
+        monkeypatch.setattr(fs, "which", lambda name, **kw: None)
+    elif fs.which("rg") is None:
         pytest.skip("ripgrep not installed")
     res = await Grep().run(GrepInput(pattern="hunter2", output_mode="content"), ctx)
     assert "app.py" in res.content and "sk-hunter2" not in res.content and ".env" not in res.content

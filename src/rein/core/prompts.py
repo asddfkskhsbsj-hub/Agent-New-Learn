@@ -19,6 +19,7 @@ from pathlib import Path
 from rein import textio
 from rein.core.messages import Block
 from rein.paths import rein_home
+from rein.procutil import which
 
 _CORE_PROMPT = """\
 You are Rein, an AI agent working in the user's terminal through the rein harness. You help with software \
@@ -201,9 +202,12 @@ def _read(path: Path) -> str:
 def _git_summary(root: Path) -> str:
     if not (root / ".git").exists():
         return "no"
+    git = which("git", exclude=[root])  # never a git(.exe) shipped in the project
+    if git is None:
+        return "yes"
     try:
         branch = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            [git, "rev-parse", "--abbrev-ref", "HEAD"],
             cwd=root,
             capture_output=True,
             encoding="utf-8",
@@ -211,7 +215,7 @@ def _git_summary(root: Path) -> str:
             timeout=3,
         ).stdout.strip()
         dirty = subprocess.run(
-            ["git", "status", "--porcelain"],
+            [git, "status", "--porcelain"],
             cwd=root,
             capture_output=True,
             encoding="utf-8",

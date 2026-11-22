@@ -55,8 +55,15 @@ class McpServerSpec:
     disabled: bool = False
 
 
-def load_mcp_specs(root: Path, lookup: Lookup | None = None) -> dict[str, McpServerSpec]:
-    """``lookup`` resolves ``${VAR}`` (default ``os.environ``; the runtime adds ``.env`` files)."""
+def load_mcp_specs(
+    root: Path, lookup: Lookup | None = None, *, trusted: bool | None = None
+) -> dict[str, McpServerSpec]:
+    """``lookup`` resolves ``${VAR}`` (default ``os.environ``; the runtime adds ``.env`` files). The
+    project's own server lists start programs, so they count only in a trusted project."""
+    from rein import trust
+
+    if trusted is None:
+        trusted = trust.is_trusted(root)
     base = lookup or os.environ.get
 
     def get(name: str) -> str | None:
@@ -67,7 +74,10 @@ def load_mcp_specs(root: Path, lookup: Lookup | None = None) -> dict[str, McpSer
         return expand_env(value, get)
 
     specs: dict[str, McpServerSpec] = {}
-    for f in (rein_home() / "mcp.json", root / ".mcp.json", root / ".rein" / "mcp.json"):
+    files = [rein_home() / "mcp.json"] + (
+        [root / ".mcp.json", root / ".rein" / "mcp.json"] if trusted else []
+    )
+    for f in files:
         if not f.is_file():
             continue
         try:

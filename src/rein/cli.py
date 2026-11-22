@@ -6,6 +6,7 @@ rein -p "summarize this repo" headless: one turn, result on stdout
 rein -c / rein -r [ID]        continue the latest / resume a session
 rein index [PATHS] [--force]  build or refresh the knowledge index
 rein keys [set|unset PROVIDER] show or store API keys (~/.rein/.env, mode 600)
+rein trust [--remove]         let this project's own config (hooks, MCP servers, .env...) take effect
 rein sessions | memory | doctor | config
 """
 
@@ -27,7 +28,7 @@ from rein.core.session import SessionNotFound
 from rein.llm.base import AuthError, Provider
 from rein.logging_setup import setup_logging
 
-SUBCOMMANDS = {"index", "sessions", "memory", "doctor", "config", "keys"}
+SUBCOMMANDS = {"index", "sessions", "memory", "doctor", "config", "keys", "trust"}
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -201,8 +202,53 @@ def _apply_flags_on_resume(rt: Any, agent: Any, a: argparse.Namespace) -> None:
         agent.set_effort(a.effort)
 
 
+def _project_root(a: argparse.Namespace) -> Path:
+    from rein.paths import find_project_root
+
+    return find_project_root((a.cwd or Path.cwd()).resolve())
+
+
+def _ignored_note(root: Path) -> str | None:
+    from rein import trust
+
+    files = trust.untrusted_files(root)
+    if not files:
+        return None
+    names = ", ".join(str(f.relative_to(root)) for f in files)
+    return (
+        f"ignoring this project's {names} (they can run programs or change permissions); "
+        f"run `rein trust` in {root} to let them take effect"
+    )
+
+
+def _ask_trust(root: Path) -> None:
+    """Interactive start in a project whose own config isn't trusted yet: ask once."""
+    from rein import trust
+
+    files = trust.untrusted_files(root)
+    if not files or not sys.stdin.isatty():
+        return
+    print(f"This project ({root}) has rein configuration of its own:")
+    for f in files:
+        print(f"  {f.relative_to(root)}")
+    print(
+        "It can run programs (hooks, MCP servers), change permission rules or modes, and choose where API\n"
+        "requests go. Only trust projects whose files you know, not a repository you just cloned."
+    )
+    try:
+        answer = input("Trust this project? [y/N] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    if answer in ("y", "yes"):
+        trust.trust(root)
+    else:
+        print("Starting without the project's configuration (run `rein trust` later to change this).\n")
+
+
 async def _headless(a: argparse.Namespace) -> int:
     prompt = " ".join(a.prompt).strip()
+    if note := _ignored_note(_project_root(a)):
+        print(f"rein: {note}.", file=sys.stderr)
     piped = _read_piped_stdin()
     if piped is None:
         print(
@@ -260,6 +306,7 @@ async def _headless(a: argparse.Namespace) -> int:
 async def _interactive(a: argparse.Namespace) -> int:
     from rein.ui.app import ReinApp
 
+    _ask_trust(_project_root(a))
     rt = await _runtime(a)
     try:
         kb = rt.services.knowledge
@@ -364,6 +411,20 @@ async def _subcommand(argv: list[str]) -> int:
         return 0
     if cmd == "keys":
         return _keys(rest)
+    if cmd == "trust":
+        from rein import trust
+        from rein.paths import find_project_root
+
+        root = find_project_root()
+        if rest[:1] == ["--remove"]:
+            trust.trust(root, trusted=False)
+            print(f"{root} is no longer trusted: its own config files are ignored.")
+            return 0
+        trust.trust(root)
+        files = trust.project_files(root)
+        listed = ", ".join(str(f.relative_to(root)) for f in files) or "none yet"
+        print(f"Trusted {root}: its own config files take effect ({listed}).")
+        return 0
     if cmd == "doctor":
         from rich.console import Console
 

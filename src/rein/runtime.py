@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from rein import models
+from rein import models, trust
 from rein.config import Settings, load_settings
 from rein.core.agent import Agent, Approver
 from rein.core.hooks import HookManager
@@ -61,6 +61,7 @@ class Runtime:
     embedder: Any = None
     registry: ToolRegistry = field(default_factory=ToolRegistry)
     background: set[asyncio.Task[Any]] = field(default_factory=set)
+    ignored_config: list[Path] = field(default_factory=list)  # the project's files, until it is trusted
 
     @classmethod
     async def create(
@@ -75,8 +76,9 @@ class Runtime:
     ) -> Runtime:
         cwd = (cwd or Path.cwd()).resolve()
         root = find_project_root(cwd)
-        creds = credentials if credentials is not None else Credentials(root)
-        settings = load_settings(root, overrides, env=creds.get)
+        trusted = trust.is_trusted(root)
+        creds = credentials if credentials is not None else Credentials(root, trusted=trusted)
+        settings = load_settings(root, overrides, env=creds.get, trusted=trusted)
         configure_models(settings)
         db = Database(state_db_path() if persist else ":memory:")
         provider = provider or ProviderRouter(settings, creds)
@@ -91,6 +93,7 @@ class Runtime:
             services=Services(),
             credentials=creds,
         )
+        rt.ignored_config = [] if trusted else trust.project_files(root)
         embedder = rt.embedder = make_embedder(settings.rag, creds.get)
         if settings.sql.connections:
             rt.services.sql = SqlManager(settings.sql.connections, root, lookup=creds.get)
@@ -105,7 +108,7 @@ class Runtime:
         if settings.memory.enabled:
             rt.services.memory = MemoryStore(db, str(root), embedder)
         if settings.mcp.enabled and start_mcp:
-            specs = load_mcp_specs(root, lookup=creds.get)
+            specs = load_mcp_specs(root, lookup=creds.get, trusted=trusted)
             if specs:
                 rt.services.mcp = McpManager(specs, settings.mcp, root)
                 await rt.services.mcp.start()
