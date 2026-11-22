@@ -925,6 +925,9 @@ def _r2_project(tmp_path: Path) -> Path:
         "sed --in s/hi/x/ README.md",
         "git remote -v add evil https://example.invalid/x.git",
         "less README.md",
+        "diff -N . src",  # compares the files directly inside both directories: prints .env
+        "rg SECRET",  # searches the working directory recursively
+        "rg SECRET src",
     ],
 )
 @POSIX
@@ -947,6 +950,9 @@ def test_r2_classifier_allowlist_refuses(tmp_path: Path, command: str) -> None:
         "wc -l < README.md",
         "find . -name '*.py' -type f",
         "date +%Y-%m-%d",
+        "diff README.md src/a.py",
+        "rg -n x src/a.py",
+        "rg --files",
     ],
 )
 @POSIX

@@ -73,6 +73,8 @@ async def _ctx(make_runtime: Any) -> Any:
         # shims and rust-toolchain.toml pick project-specified binaries), so they ask since review 2.
         "python3 --version",
         "docker version",
+        # rg on a directory (or on none: the working directory) reads every file below it.
+        "rg TODO src",
     ],
 )
 async def test_shell_bypasses_now_need_approval(make_runtime: Any, command: str):
@@ -90,7 +92,7 @@ async def test_shell_bypasses_now_need_approval(make_runtime: Any, command: str)
         "git diff HEAD~1",
         "cat README.md",
         "grep -n foo README.md",
-        "rg TODO src",
+        "rg TODO README.md",
         "sed -n 1,20p README.md",
         "sed 's/a/b/g' README.md",
         "find . -name '*.py'",
@@ -102,6 +104,7 @@ async def test_shell_bypasses_now_need_approval(make_runtime: Any, command: str)
 async def test_read_only_commands_still_run_without_asking(make_runtime: Any, command: str):
     rt, ctx = await _ctx(make_runtime)
     (rt.root / "src").mkdir(exist_ok=True)
+    (rt.root / "README.md").write_text("TODO\n")
     assert Bash().permission(BashInput(command=command), ctx).decision is Decision.ALLOW, command
 
 

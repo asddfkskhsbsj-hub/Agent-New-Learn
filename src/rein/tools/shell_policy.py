@@ -172,6 +172,10 @@ class Spec:
     pattern_first: bool = False  # without a pattern option, the first operand is the pattern/script
     reads_operands: bool = False  # operands are files whose contents are printed (vetted)
     digits: bool = False  # -NUM is allowed (head -20, fold -80)
+    # Operands must be regular files: on a directory the command reads every file inside it (diff compares
+    # directories, and with -N prints files that exist on one side only, .env included; rg recurses).
+    files_only: bool = False
+    needs_operand: bool = False  # without a file operand the command searches the working directory (rg)
     max_operands: int | None = None
     builtin: bool = False  # a bash builtin: no executable lookup
 
@@ -239,9 +243,9 @@ SPECS: dict[str, Spec] = {
                          "--expand-tabs", "--initial-tab", "--show-c-function", "--minimal", "--speed-large-files",
                          "--normal", "--new-file", "--unidirectional-new-file", "--color", "--unified", "--context"),
                  long_val=_f("--width", "--label", "--show-function-line", "--ignore-matching-lines", "--tabsize", "--ifdef"),
-                 reads_operands=True),
+                 reads_operands=True, files_only=True),
     "cmp": Spec(short="bls", short_val="in", long=_f("--print-bytes", "--verbose", "--quiet", "--silent"),
-                long_val=_f("--bytes", "--ignore-initial"), reads_operands=True),
+                long_val=_f("--bytes", "--ignore-initial"), reads_operands=True, files_only=True),
     "md5sum": _SUMS, "sha1sum": _SUMS, "sha224sum": _SUMS, "sha256sum": _SUMS, "sha384sum": _SUMS,
     "sha512sum": _SUMS, "b2sum": _SUMS,
     "shasum": Spec(short="bctwz0", short_val="a", long=_SUMS.long, long_val=_f("--algorithm"), reads_operands=True),
@@ -267,6 +271,8 @@ SPECS: dict[str, Spec] = {
         pattern_opts=_f("-e", "--regexp", "-f", "--file"),
         pattern_first=True,
         reads_operands=True,
+        files_only=True,
+        needs_operand=True,
     ),
     "sed": Spec(short="nErszu", short_val="el",
                 long=_f("--quiet", "--silent", "--regexp-extended", "--separate", "--null-data", "--zero-terminated",
@@ -498,6 +504,16 @@ def vet_operand(tok: str, cwds: Sequence[Path], path_ok: PathOk | None) -> bool:
     return True
 
 
+def _regular_file(tok: str, cwds: Sequence[Path]) -> bool:
+    """``tok`` names one regular file from every possible working directory (no glob, no directory)."""
+    if tok == "-":
+        return True
+    if any(c in tok for c in "*?["):
+        return False
+    p = expand_user(tok)
+    return p is not None and all((p if p.is_absolute() else c / p).is_file() for c in cwds)
+
+
 def resolve_program(name: str, cwd: Path, extra_dirs: Sequence[Path] = ()) -> Path | None:
     """The executable bash would run for a bare ``name`` (PATH order; relative entries count from cwd)."""
     dirs: list[Path] = [*extra_dirs]
@@ -642,11 +658,22 @@ def is_read_only(
     if parsed is None:
         return False
     operands = parsed.operands
+    if (
+        prog == "rg"
+        and not operands
+        and not parsed.patterns
+        and any(a in ("--files", "--type-list") for a in args)
+    ):
+        return True  # lists file names or types; reads no contents
     if spec.pattern_first and not parsed.patterns:
         if not operands:
-            return prog == "rg" and not parsed.files  # `rg --files`, `rg --type-list`
+            return False
         parsed.patterns.append(operands[0])
         operands = operands[1:]
+    if spec.needs_operand and not operands:
+        return False  # `rg PATTERN` searches the whole working directory, secret files included
+    if spec.files_only and not all(_regular_file(op, cwds) for op in operands):
+        return False
     if prog == "sed" and not all(_sed_script_ok(s) for s in parsed.patterns):
         return False
     if prog == "jq" and any(_JQ_UNSAFE.search(t) for t in args):
