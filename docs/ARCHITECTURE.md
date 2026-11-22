@@ -254,7 +254,13 @@ and physically, a redirection in front of `cd` makes it opaque, and with `CDPATH
 Only the unsafe parts are matched against rules. A command outside the subset never matches an allow rule
 with a pattern, and deny rules are matched against every place a command could start in it, for read-only
 verdicts too. The bash tool also sets `safe.bareRepository=explicit` for git, so a bare repository shipped
-in a project can't make `git status` run its configured programs.
+in a project can't make `git status` run its configured programs. A non-bare `.git` that came with the
+project (an archive rather than a clone) can carry config and hooks too, so a git command is read-only only
+after `tools/gitcheck.repository_ok` has read the configuration git would use: the repository's and that
+of every checked-out submodule, found through the index's gitlinks. Anything that runs a program (fsmonitor,
+filters other than Git LFS's, textconv/external diff, `post-index-change` hooks), includes, or a work tree
+outside the project makes git ask. The config parser follows git's grammar, and values are checked in both
+readings git versions use (git 2.43 turns whitespace inside a value into spaces; newer versions keep it).
 
 **Shell execution.** Each call runs `bash -c` with an `EXIT` trap that records the final working directory
 (it fires after `exit N` too, and keeps the exit status). On POSIX the child gets its own session and the

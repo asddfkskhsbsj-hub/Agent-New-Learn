@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from rein.paths import expand_user, is_within
+from rein.tools.gitcheck import repository_ok
 from rein.tools.walk import looks_secret
 
 # ----------------------------------------------------------------------------- splitting
@@ -850,8 +851,10 @@ def is_read_only(
         )
         if not ok(prog):
             return False
-    if prog == "git":
-        return not any(w.glob for w in sc.words) and _git_read_only(args)
+    if prog == "git":  # (a repository's own config can make even `git status` run programs)
+        return (
+            not any(w.glob for w in sc.words) and _git_read_only(args) and all(repository_ok(c) for c in cwds)
+        )
     if prog == "find":
         return _find_read_only(args)  # its operands are start points and patterns: names only
     if prog == "date":

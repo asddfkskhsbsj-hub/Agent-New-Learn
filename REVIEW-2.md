@@ -233,6 +233,31 @@ The reviewer's script re-runs every probe: all are now refused in plan mode and 
 deny rules fire on them. 46 of the 63 new tests fail on the code before this round. The other 17 guard
 forms that must keep working, or keep asking.
 
+**Found while verifying round 2: a repository's own git configuration (High).** `git clone` never copies
+`.git/config` or hooks, but a project directory that arrives as an archive or a shared folder can carry
+them. The classifier auto-approved `git status`, `git diff` and `git log`, and each of these was confirmed
+to run a program with git 2.43:
+
+- `core.fsmonitor`;
+- a filter (`clean`) or `textconv` driver;
+- a `post-index-change` hook, which runs whenever `git status` refreshes the index.
+
+Separately, `blame.ignoreRevsFile` echoed a file from outside the repository, and `git status` recurses
+into submodules with *their* configuration.
+
+Read-only git commands are now auto-approved only after `tools/gitcheck.py` has read the configuration git
+would use: the repository's, its worktree config, and every checked-out submodule's, found through the
+index's gitlink entries (index versions 2–4). The check is conservative:
+
+- anything that runs a program counts as unsafe, except Git LFS's standard filter;
+- so do includes, and a work tree outside the project;
+- anything the parser can't read the way git does counts as unsafe; the command then asks.
+
+The parser follows git's grammar. Values are checked in both readings git versions use: git 2.43 turns
+whitespace inside a value into spaces, newer versions keep it, and that changes where `core.hooksPath`
+points.
+It agreed with `git config --list` on 18,000 random configs and on 600 configs written by git itself.
+
 Not changed, by design or as a known limitation:
 
 - The Python grep fallback checks its stop flag between files. A catastrophically backtracking regex on
@@ -250,8 +275,8 @@ Not changed, by design or as a known limitation:
 
 ## Verification
 
-- `pytest` passes: 459 tests (240 before) on Python 3.13 and 3.11 with the owner's pinned versions, plus
-  `ruff check`, `ruff format --check` and `mypy` (58 source files, clean).
+- `pytest` passes: 506 tests (240 before) on Python 3.13 and 3.11 with the owner's pinned versions, plus
+  `ruff check`, `ruff format --check` and `mypy` (59 source files, clean).
 - Windows-only code paths (Git Bash discovery, `taskkill`, `pwd -W`, the stdin thread) can't run in this
   Linux build environment. Where possible their logic is covered by tests that simulate Windows (Git Bash
   discovery with a fake install, the stdin reader on a pipe, the cp932 locale). Run `rein doctor` and one
