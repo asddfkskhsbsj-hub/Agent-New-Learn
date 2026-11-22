@@ -201,14 +201,17 @@ rein -p "run the tests and fix failures" --allow "bash(pytest:*)" --permission-m
 ```
 
 `--output-format` is `text` (final answer), `json` (result, session id, stop reason, tool calls, cost,
-duration) or `stream-json` (every event as a JSON line). Piped stdin is attached to the prompt. Without an
+duration) or `stream-json` (every event as a JSON line). Piped stdin is attached to the prompt (rein waits up
+to 3 s for its first byte, then reads to the end). Without an
 interactive approver, any call that would need approval is refused and reported to the model, so runs never
 hang. Exit code 0 means the turn ended normally.
 
 ### Sessions and other subcommands
 
 Every conversation is persisted. `rein -c` continues the latest session in the project, `rein -r <id>`
-resumes a specific one (a unique prefix or suffix of the id is enough), and `/resume` offers a picker.
+resumes a specific one (a unique prefix or suffix of the id is enough), and `/resume` offers a picker. A
+resumed session keeps its model, effort and permission mode unless `-m`, `--effort` or `--permission-mode`
+is given on the command line.
 
 ```bash
 rein sessions              # recent sessions for this project
@@ -384,7 +387,7 @@ pytest -q
 make check                       # ruff, mypy and the test suite
 ```
 
-The suite (317 tests) runs offline in about 20 seconds. Most tests drive the real agent loop with a scripted
+The suite (335 tests) runs offline in about 20 seconds. Most tests drive the real agent loop with a scripted
 `FakeProvider`; `tests/test_anthropic_provider.py` drives the real Anthropic SDK against a mocked HTTP
 transport with hand-built SSE streams (request bodies and beta headers per model, stream parsing, cost
 accounting across fallback and compaction hops, retries, mid-stream errors, feature renegotiation);

@@ -191,6 +191,7 @@ def test_h1_decode_helpers() -> None:
         "grep -f /etc/passwd README.md",
         "jq -R . -e /etc/passwd",  # jq's -e takes no value
         "sed -n -e p /etc/passwd",
+        "rg -g '*.py' TODO",  # a glob re-includes ignored and hidden files
     ],
 )
 @POSIX
@@ -208,10 +209,9 @@ def test_h2_expansions_and_aliases_of_secret_reads_need_approval(tmp_path: Path,
         "cat src/*.py",
         "grep -n 'a.*b' README.md",
         "grep -e TODO README.md",
-        "rg -g '*.py' TODO",
         "sed -n 1,5p README.md",
         "jq .name package.json",
-        "jq --arg x '$v' .name package.json",
+        "jq --arg x v .name package.json",
         "head -n 3 README.md",
         "cut -d , -f 1 README.md",
         "echo $HOME",
@@ -273,9 +273,10 @@ def test_h3_git_bash_is_found_and_wsl_launcher_is_not(
     bash.write_text("")
     for var in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)", "LOCALAPPDATA"):
         monkeypatch.delenv(var, raising=False)
-    monkeypatch.setattr(
-        shell.shutil, "which", lambda name: r"C:\Windows\System32\bash.exe" if name == "bash" else None
-    )
+    def fake_which(name: str, **kw: Any) -> str | None:
+        return r"C:\Windows\System32\bash.exe" if name == "bash" else None
+
+    monkeypatch.setattr(shell, "which", fake_which)
     assert shell._git_bash() is None  # the WSL launcher runs another system: never used
     monkeypatch.setenv("ProgramFiles", str(tmp_path))
     assert shell._git_bash() == str(bash)

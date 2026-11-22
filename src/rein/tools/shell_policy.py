@@ -1,0 +1,703 @@
+"""Which shell commands are provably read-only, so the bash tool may run them without approval.
+
+The verdict bypasses approval in every mode (plan mode and sub-agents included), so it is an
+**allowlist**, not a denylist. A simple command counts as read-only only when:
+
+* its program is a bare name that resolves (as bash would, through ``PATH``) to an executable outside
+  the workspace, or is a bash builtin, so a repository can't ship its own ``cat``;
+* no token contains a shell expansion the classifier can't evaluate (``${...}``, ``$(...)``,
+  ``$name`` except a few harmless variables, ``$'...'``), since ``${x@P}``, ``${!x}`` and array
+  subscripts can run code;
+* every option is one this table lists for that command: an unknown option, or an abbreviation of a
+  known one (``--in`` for ``--in-place``), means "not provably read-only";
+* every operand or option value that names a file to read passes the same checks as ``read_file``:
+  no secret file, nothing outside the workspace, no expansion it can't evaluate. Globs are expanded
+  (hidden files included) and every match is vetted, and bracket expressions are refused because
+  bash's syntax (``[[:alpha:]]``, ``[^x]``) differs from Python's.
+
+Everything else needs approval, which is safe, merely slower. This is a convenience for running
+inspection commands quickly; it is not a sandbox.
+"""
+
+from __future__ import annotations
+
+import glob as globlib
+import itertools
+import os
+import re
+import shlex
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from rein.paths import expand_user, is_within
+from rein.tools.walk import looks_secret
+
+# ----------------------------------------------------------------------------- splitting
+
+
+def split_command(command: str) -> list[list[str]] | None:
+    """Split into simple commands (token lists). None means "too complex to judge"."""
+    if "<<" in command or "$(" in command or "`" in command or "<(" in command or ">(" in command:
+        return None
+    try:
+        lex = shlex.shlex(command.replace("\n", " ; "), posix=True, punctuation_chars=";&|<>")
+        lex.whitespace_split = True
+        lex.commenters = ""
+        tokens = list(lex)
+    except ValueError:
+        return None
+    parts: list[list[str]] = [[]]
+    for tok in tokens:
+        if tok in (";", "&&", "||", "|", "&", "|&", ";;"):
+            if parts[-1]:
+                parts.append([])
+        else:
+            parts[-1].append(tok)
+    return [p for p in parts if p]
+
+
+def redirects(tokens: list[str]) -> tuple[list[str], bool, list[str]]:
+    """(tokens without redirections, whether one writes a file, files read by ``<``)."""
+    out: list[str] = []
+    writes = False
+    inputs: list[str] = []
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t and set(t) <= set("<>&|") and ("<" in t or ">" in t):
+            target = tokens[i + 1] if i + 1 < len(tokens) else ""
+            if out and out[-1].isdigit():
+                out.pop()  # the fd number in "2>"
+            if ">" in t and not ((t in (">&", "&>") and target.isdigit()) or target == "/dev/null"):
+                writes = True  # also `<>`, which opens the file read-write
+            elif t == "<" and target:
+                inputs.append(target)
+            i += 2
+            continue
+        out.append(t)
+        i += 1
+    return out, writes, inputs
+
+
+def strip_redirects(tokens: list[str]) -> tuple[list[str], bool]:
+    """Remove redirections; report whether any of them writes to a file."""
+    out, writes, _ = redirects(tokens)
+    return out, writes
+
+
+def subject(tokens: list[str]) -> str:
+    """Normalized simple command used for rule matching (redirections removed)."""
+    return " ".join(strip_redirects(tokens)[0]) or " ".join(tokens)
+
+
+def fragments(command: str) -> list[str]:
+    """Every place a command could start in ``command`` (deny rules are checked against all of them)."""
+    pieces = re.split(r"&&|\|\||[;&|\n(){}`]|\$\(|[<>]\(", command)
+    return [p.strip() for p in [command, *pieces] if p.strip()]
+
+
+# ----------------------------------------------------------------------------- warnings and rules
+
+# Never offered as "don't ask again": one approval must not become a standing licence. Interpreters and
+# command wrappers run whatever their arguments say.
+NO_STANDING_RULE = {
+    "rm", "rmdir", "dd", "mkfs", "shred", "truncate", "chmod", "chown", "kill", "pkill", "killall", "sudo",
+    "su", "doas", "mv", "python", "python3", "py", "node", "deno", "bun", "ruby", "perl", "php", "bash",
+    "sh", "zsh", "dash", "fish", "pwsh", "powershell", "cmd", "env", "xargs", "eval", "exec", "nohup",
+    "timeout", "nice", "time", "watch", "command", "builtin", "source", ".", "ssh", "curl", "wget",
+}  # fmt: skip
+TWO_WORD_TOOLS = {
+    "npm", "pnpm", "yarn", "bun", "npx", "uv", "poetry", "pip", "cargo", "go", "make", "docker", "kubectl",
+    "git", "dotnet", "mvn", "gradle", "rake", "bundle", "deno", "terraform", "gh", "just",
+}  # fmt: skip
+DANGEROUS = [
+    (
+        re.compile(
+            r"\brm\s+(?:(?:-[a-zA-Z]*[rRf][a-zA-Z]*|--recursive|--force)\s+)+"
+            r"[\"']?(?:/\*?|~(?:/\*?)?|\$HOME(?:/\*?)?|\$\{HOME\}(?:/\*?)?|\*|\.\.?(?:/\*?)?)[\"']?(?:\s|$)"
+        ),
+        "recursive delete of a broad path",
+    ),
+    (re.compile(r"--no-preserve-root"), "disables rm's protection of /"),
+    (re.compile(r"\bsudo\b"), "runs with elevated privileges"),
+    (re.compile(r"\b(mkfs|fdisk|diskutil\s+erase)\b|\bdd\s+if="), "can destroy disks or partitions"),
+    (re.compile(r"\bgit\s+push\b.*(--force|-f\b)"), "force-push rewrites remote history"),
+    (re.compile(r"\bgit\s+(reset\s+--hard|clean\s+-[a-z]*f)"), "discards local changes"),
+    (re.compile(r"(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba|z|da)?sh\b"), "pipes a download into a shell"),
+    (re.compile(r"\bchmod\s+-R\s+777\b|\bchown\s+-R\b"), "recursive permission change"),
+    (re.compile(r":\(\)\s*\{.*\};\s*:"), "fork bomb"),
+    (re.compile(r"\b(shutdown|reboot|halt|poweroff)\b"), "shuts the machine down"),
+    (re.compile(r">\s*/dev/(sd|nvme|disk)"), "writes to a raw device"),
+]
+
+
+def danger(command: str) -> str | None:
+    for rx, why in DANGEROUS:
+        if rx.search(command):
+            return why
+    return None
+
+
+def suggest_rule(tokens: list[str]) -> str | None:
+    tokens = [t for t in strip_redirects(tokens)[0] if "=" not in t or t.startswith("-")] or tokens
+    cmd = os.path.basename(tokens[0])
+    if cmd in NO_STANDING_RULE:
+        return None
+    if cmd in TWO_WORD_TOOLS and len(tokens) > 1 and not tokens[1].startswith("-"):
+        return f"bash({cmd} {tokens[1]}:*)"
+    return f"bash({cmd}:*)"
+
+
+# ----------------------------------------------------------------------------- the allowlist
+
+
+def _f(*names: str) -> frozenset[str]:
+    return frozenset(names)
+
+
+@dataclass(frozen=True, slots=True)
+class Spec:
+    """The options a read-only command may take; anything else means "not provably read-only"."""
+
+    short: str = ""  # option letters without a value
+    short_val: str = ""  # option letters that take a value (attached, or the next token)
+    long: frozenset[str] = frozenset()  # long options without a value (``--color=never`` is fine too)
+    long_val: frozenset[str] = frozenset()  # long options that take a value (``=V`` or the next token)
+    any_option: bool = False  # every option is harmless: the command only prints names or metadata
+    forbidden: frozenset[str] = frozenset()  # with any_option: these long options (and abbreviations)
+    file_opts: frozenset[str] = frozenset()  # value names a file that is read (vetted like operands)
+    pattern_opts: frozenset[str] = frozenset()  # value is the pattern/script/filter itself
+    pairs: tuple[tuple[str, bool], ...] = ()  # options with two values (jq --arg N V); True: 2nd is a file
+    pattern_first: bool = False  # without a pattern option, the first operand is the pattern/script
+    reads_operands: bool = False  # operands are files whose contents are printed (vetted)
+    digits: bool = False  # -NUM is allowed (head -20, fold -80)
+    max_operands: int | None = None
+    builtin: bool = False  # a bash builtin: no executable lookup
+
+
+_GREP = Spec(
+    short="ivwxclLnhHoqsbaIEFGPzZTUy",
+    short_val="emABCf",
+    long=_f(
+        "--ignore-case", "--no-ignore-case", "--invert-match", "--word-regexp", "--line-regexp", "--count",
+        "--files-with-matches", "--files-without-match", "--line-number", "--no-filename", "--with-filename",
+        "--only-matching", "--quiet", "--silent", "--no-messages", "--byte-offset", "--text",
+        "--extended-regexp", "--fixed-strings", "--basic-regexp", "--perl-regexp", "--null", "--null-data",
+        "--initial-tab", "--line-buffered", "--color", "--colour", "--context",
+    ),
+    long_val=_f("--max-count", "--after-context", "--before-context", "--regexp", "--file", "--label", "--binary-files"),
+    file_opts=_f("-f", "--file"),
+    pattern_opts=_f("-e", "--regexp", "-f", "--file"),
+    pattern_first=True,
+    reads_operands=True,
+)  # fmt: skip
+_SUMS = Spec(
+    short="bctwz",
+    long=_f("--binary", "--check", "--tag", "--text", "--zero", "--ignore-missing", "--quiet", "--status", "--strict", "--warn"),
+    reads_operands=True,
+)  # fmt: skip
+_ANY = Spec(any_option=True)
+
+SPECS: dict[str, Spec] = {
+    "cat": Spec(
+        short="AbeEnstTuv",
+        long=_f("--show-all", "--number-nonblank", "--show-ends", "--number", "--squeeze-blank", "--show-tabs", "--show-nonprinting"),
+        reads_operands=True,
+    ),
+    "head": Spec(short="qvz", short_val="nc", long=_f("--quiet", "--silent", "--verbose", "--zero-terminated"),
+                 long_val=_f("--lines", "--bytes"), digits=True, reads_operands=True),
+    "tail": Spec(short="qvzfFr", short_val="ncs", long=_f("--quiet", "--silent", "--verbose", "--zero-terminated", "--retry", "--follow"),
+                 long_val=_f("--lines", "--bytes", "--pid", "--sleep-interval", "--max-unchanged-stats"), digits=True, reads_operands=True),
+    "wc": Spec(short="cmlLw", long=_f("--bytes", "--chars", "--lines", "--words", "--max-line-length"), long_val=_f("--total"), reads_operands=True),
+    "nl": Spec(short="p", short_val="bdfhilnsvw", long=_f("--no-renumber"),
+               long_val=_f("--body-numbering", "--section-delimiter", "--footer-numbering", "--header-numbering", "--line-increment",
+                           "--join-blank-lines", "--number-format", "--number-separator", "--starting-line-number", "--number-width"),
+               reads_operands=True),
+    "tac": Spec(short="br", short_val="s", long=_f("--before", "--regex"), long_val=_f("--separator"), reads_operands=True),
+    "rev": Spec(reads_operands=True),
+    "fold": Spec(short="bs", short_val="w", long=_f("--bytes", "--spaces"), long_val=_f("--width"), digits=True, reads_operands=True),
+    "expand": Spec(short="i", short_val="t", long=_f("--initial"), long_val=_f("--tabs"), digits=True, reads_operands=True),
+    "column": Spec(short="tx", short_val="sco", long=_f("--table", "--fillrows"),
+                   long_val=_f("--separator", "--output-separator", "--output-width", "--table-columns"), reads_operands=True),
+    "comm": Spec(short="123iz", long=_f("--check-order", "--nocheck-order", "--total", "--zero-terminated"),
+                 long_val=_f("--output-delimiter"), reads_operands=True),
+    "cut": Spec(short="nsz", short_val="bcdf", long=_f("--complement", "--only-delimited", "--zero-terminated"),
+                long_val=_f("--bytes", "--characters", "--fields", "--delimiter", "--output-delimiter"), reads_operands=True),
+    "sort": Spec(short="bdfghiMnRrVcCmsuz", short_val="ktS",
+                 long=_f("--ignore-leading-blanks", "--dictionary-order", "--ignore-case", "--general-numeric-sort",
+                         "--human-numeric-sort", "--ignore-nonprinting", "--month-sort", "--numeric-sort", "--random-sort",
+                         "--reverse", "--version-sort", "--merge", "--stable", "--unique", "--zero-terminated", "--check"),
+                 long_val=_f("--key", "--field-separator", "--buffer-size", "--parallel"), reads_operands=True),
+    "uniq": Spec(short="cdDiuz", short_val="fsw",
+                 long=_f("--count", "--repeated", "--all-repeated", "--ignore-case", "--unique", "--zero-terminated", "--group"),
+                 long_val=_f("--skip-fields", "--skip-chars", "--check-chars"), reads_operands=True, max_operands=1),
+    "diff": Spec(short="qsiwbBEZaytTpNu", short_val="UCWFID",
+                 long=_f("--brief", "--report-identical-files", "--ignore-case", "--ignore-tab-expansion",
+                         "--ignore-trailing-space", "--ignore-space-change", "--ignore-all-space", "--ignore-blank-lines",
+                         "--strip-trailing-cr", "--text", "--side-by-side", "--left-column", "--suppress-common-lines",
+                         "--expand-tabs", "--initial-tab", "--show-c-function", "--minimal", "--speed-large-files",
+                         "--normal", "--new-file", "--unidirectional-new-file", "--color", "--unified", "--context"),
+                 long_val=_f("--width", "--label", "--show-function-line", "--ignore-matching-lines", "--tabsize", "--ifdef"),
+                 reads_operands=True),
+    "cmp": Spec(short="bls", short_val="in", long=_f("--print-bytes", "--verbose", "--quiet", "--silent"),
+                long_val=_f("--bytes", "--ignore-initial"), reads_operands=True),
+    "md5sum": _SUMS, "sha1sum": _SUMS, "sha224sum": _SUMS, "sha256sum": _SUMS, "sha384sum": _SUMS,
+    "sha512sum": _SUMS, "b2sum": _SUMS,
+    "shasum": Spec(short="bctwz0", short_val="a", long=_SUMS.long, long_val=_f("--algorithm"), reads_operands=True),
+    "file": Spec(short="bikLhN0",
+                 long=_f("--brief", "--mime", "--mime-type", "--mime-encoding", "--keep-going", "--dereference",
+                         "--no-dereference", "--no-pad", "--print0", "--extension", "--apple"),
+                 reads_operands=True),
+    "grep": _GREP, "egrep": _GREP, "fgrep": _GREP,
+    "rg": Spec(
+        short="isSvwxclnNoqFPUaHI0bp",
+        short_val="emABCtTMjErf",
+        long=_f("--ignore-case", "--smart-case", "--case-sensitive", "--invert-match", "--word-regexp", "--line-regexp",
+                "--count", "--count-matches", "--files-with-matches", "--files-without-match", "--line-number",
+                "--no-line-number", "--only-matching", "--quiet", "--fixed-strings", "--pcre2", "--multiline", "--text",
+                "--with-filename", "--no-filename", "--heading", "--no-heading", "--vimgrep", "--json", "--stats",
+                "--column", "--no-column", "--trim", "--files", "--type-list", "--null", "--byte-offset", "--pretty",
+                "--no-messages", "--passthru", "--crlf", "--no-config"),
+        long_val=_f("--max-count", "--after-context", "--before-context", "--context", "--type", "--type-not",
+                    "--max-columns", "--max-depth", "--max-filesize", "--sort", "--sortr", "--regexp", "--file",
+                    "--replace", "--threads", "--encoding", "--color", "--colors", "--path-separator",
+                    "--context-separator", "--field-match-separator", "--field-context-separator"),
+        file_opts=_f("-f", "--file"),
+        pattern_opts=_f("-e", "--regexp", "-f", "--file"),
+        pattern_first=True,
+        reads_operands=True,
+    ),
+    "sed": Spec(short="nErszu", short_val="el",
+                long=_f("--quiet", "--silent", "--regexp-extended", "--separate", "--null-data", "--zero-terminated",
+                        "--unbuffered", "--posix", "--sandbox", "--debug"),
+                long_val=_f("--expression", "--line-length"), pattern_opts=_f("-e", "--expression"),
+                pattern_first=True, reads_operands=True),
+    "jq": Spec(short="rjacnesSCMR", short_val="f",
+               long=_f("--raw-output", "--join-output", "--ascii-output", "--compact-output", "--null-input",
+                       "--exit-status", "--slurp", "--sort-keys", "--color-output", "--monochrome-output", "--raw-input",
+                       "--tab", "--seq", "--stream", "--stream-errors", "--args", "--jsonargs", "--raw-output0", "--unbuffered"),
+               long_val=_f("--indent", "--from-file"), file_opts=_f("-f", "--from-file"),
+               pattern_opts=_f("-f", "--from-file"),
+               pairs=(("--arg", False), ("--argjson", False), ("--slurpfile", True), ("--rawfile", True)),
+               pattern_first=True, reads_operands=True),
+    "tree": Spec(short="adfxiqsDFhpugvtrnCJl", short_val="LPI",
+                 long=_f("--gitignore", "--noreport", "--dirsfirst", "--prune", "--matchdirs", "--ignore-case"),
+                 long_val=_f("--filelimit", "--charset", "--sort", "--timefmt")),
+    "ls": _ANY, "stat": _ANY, "df": _ANY, "basename": _ANY, "dirname": _ANY, "realpath": _ANY, "readlink": _ANY,
+    "which": _ANY, "id": _ANY, "seq": _ANY, "sleep": _ANY, "tr": _ANY,
+    "du": Spec(any_option=True, forbidden=_f("--files0-from")),
+    "uname": Spec(any_option=True, max_operands=0),
+    "uptime": Spec(any_option=True, max_operands=0),
+    "whoami": Spec(max_operands=0),
+    "hostname": Spec(short="sfdiIAa", long=_f("--short", "--fqdn", "--long", "--domain", "--ip-address",
+                                              "--all-ip-addresses", "--all-fqdns", "--alias"), max_operands=0),
+    "pwd": Spec(short="LP", max_operands=0, builtin=True),
+    "echo": Spec(any_option=True, builtin=True),
+    "printf": Spec(builtin=True),  # no options: `printf -v` assigns, and subscripts can run code
+    "true": Spec(any_option=True, builtin=True),
+    "false": Spec(any_option=True, builtin=True),
+    "type": Spec(any_option=True, builtin=True),
+}  # fmt: skip
+BUILTINS = {"cd", "test", "[", "echo", "printf", "pwd", "true", "false", "type"}
+CONTENT_READERS = {name for name, spec in SPECS.items() if spec.reads_operands}
+
+SAFE_GIT = {
+    "status", "diff", "log", "show", "rev-parse", "ls-files", "blame", "describe", "shortlog", "merge-base",
+    "cat-file", "ls-tree", "grep", "reflog", "whatchanged", "branch", "tag", "remote", "config", "stash",
+}  # fmt: skip
+SAFE_GIT_GLOBAL = {"--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs", "--no-replace-objects"}
+# Options that write files, run programs or read files outside the repository (abbreviations count).
+_GIT_FORBIDDEN = ("--output", "--open-files-in-pager", "--no-index", "--contents")
+_GIT_CONFIG_READ = {
+    "--get", "--get-all", "--get-regexp", "--list", "-l", "--show-origin", "--show-scope", "--global",
+    "--system", "--local", "--worktree", "--name-only", "--null", "-z", "--bool", "--int", "--path",
+    "--bool-or-int", "--expiry-date", "--includes", "--no-includes",
+}  # fmt: skip
+_FIND_VALUE = {
+    "-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-type", "-xtype", "-maxdepth",
+    "-mindepth", "-mtime", "-mmin", "-atime", "-amin", "-ctime", "-cmin", "-newer", "-anewer", "-cnewer",
+    "-size", "-perm", "-user", "-group", "-uid", "-gid", "-links", "-inum", "-regex", "-iregex",
+    "-regextype", "-printf", "-lname", "-ilname", "-samefile", "-used",
+}  # fmt: skip
+_FIND_FLAG = {
+    "-print", "-print0", "-ls", "-prune", "-not", "!", "-o", "-or", "-a", "-and", "(", ")", "-depth",
+    "-follow", "-xdev", "-mount", "-readable", "-writable", "-executable", "-empty", "-true", "-false",
+    "-quit", "-noleaf", "-daystart", "-nouser", "-nogroup", "-ignore_readdir_race",
+    "-noignore_readdir_race", "-nowarn", "-warn", "-L", "-P", "-H",
+}  # fmt: skip
+
+# $name expansions that only print harmless values (everything else may leak a secret or, through
+# ${x@P}, ${!x} or array subscripts, run code).
+_BENIGN_VARS = {
+    "HOME",
+    "PWD",
+    "OLDPWD",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "TERM",
+    "TMPDIR",
+    "PATH",
+    "HOSTNAME",
+}
+_EXPANSION = re.compile(r"\$(\{|\(|\[|'|\"|[A-Za-z_][A-Za-z0-9_]*|[0-9!@*#?$-])")
+_JQ_UNSAFE = re.compile(r"(?<![\w.])env\b|\binput_filename\b|\bimport\b|\binclude\b|\$__prog")
+_BRACE_EXPANSION = re.compile(r"\{[^{}]*(?:,|\.\.)[^{}]*\}")
+_MAX_GLOB_MATCHES = 1000
+
+_SED_ADDR = r"(?:\d+|\$|/(?:[^/\\]|\\.)*/)"
+_SED_RANGE = re.compile(rf"^{_SED_ADDR}(?:\s*,\s*(?:{_SED_ADDR}|[+~]\d+))?")
+_SED_SUBST = re.compile(r"^s(.)(?:(?!\1)[^\\]|\\.)*\1(?:(?!\1)[^\\]|\\.)*\1[gpiImM0-9]*$")
+_SED_TRANSLIT = re.compile(r"^y(.)(?:(?!\1)[^\\]|\\.)*\1(?:(?!\1)[^\\]|\\.)*\1$")
+
+
+def has_expansion(tok: str, *, benign_ok: bool = True) -> bool:
+    """Whether ``tok`` contains a shell expansion the classifier can't evaluate."""
+    for m in _EXPANSION.finditer(tok):
+        if benign_ok and m.group(1) in _BENIGN_VARS:
+            continue
+        return True
+    return bool(_BRACE_EXPANSION.search(tok))
+
+
+def _sed_script_ok(script: str) -> bool:
+    """Only plain print/delete/substitute scripts: GNU sed's ``e`` runs commands, ``w`` writes files."""
+    for piece in re.split(r"[;\n]", script):
+        p = piece.strip()
+        if m := _SED_RANGE.match(p):
+            p = p[m.end() :].strip()
+        p = p.removeprefix("!").strip()
+        if not p or re.fullmatch(r"[pdqQ=lnNDPhHgGxz]", p):
+            continue
+        if _SED_SUBST.match(p) or _SED_TRANSLIT.match(p):
+            continue
+        return False
+    return True
+
+
+@dataclass(slots=True)
+class _Parsed:
+    operands: list[str]
+    files: list[str]  # option values that name files to read
+    patterns: list[str]  # option values that are the pattern/script/filter
+
+
+def parse_options(spec: Spec, args: list[str]) -> _Parsed | None:
+    """Split ``args`` by ``spec``; None when an option isn't allowed (unknown, abbreviated, forbidden)."""
+    res = _Parsed([], [], [])
+    pairs = dict(spec.pairs)
+    i, only_operands = 0, False
+    while i < len(args):
+        a = args[i]
+        if only_operands or a == "-" or not a.startswith("-"):
+            res.operands.append(a)
+        elif a == "--":
+            only_operands = True
+        elif a.startswith("--"):
+            name, eq, value = a.partition("=")
+            if spec.any_option:
+                if any(len(name) >= 3 and f.startswith(name) for f in spec.forbidden):
+                    return None
+            elif name in pairs:  # jq --arg NAME VALUE, --rawfile NAME FILE
+                if i + 2 >= len(args):
+                    return None
+                if pairs[name]:
+                    res.files.append(args[i + 2])
+                i += 2
+            elif name in spec.long_val:
+                if not eq:
+                    i += 1
+                    if i >= len(args):
+                        return None
+                    value = args[i]
+                (
+                    res.files if name in spec.file_opts else res.patterns if name in spec.pattern_opts else []
+                ).append(value)
+            elif name not in spec.long:
+                return None  # unknown, or an abbreviation (getopt accepts those: --in is --in-place)
+        else:  # a cluster of short options: -n, -ie PAT, -iePAT, -n5, -20
+            letters = a[1:]
+            if spec.any_option:
+                pass
+            elif spec.digits and letters.isdigit():
+                pass
+            else:
+                for k, ch in enumerate(letters):
+                    if ch in spec.short:
+                        continue
+                    if ch in spec.short_val:
+                        value = letters[k + 1 :]
+                        if not value:
+                            i += 1
+                            if i >= len(args):
+                                return None
+                            value = args[i]
+                        opt = f"-{ch}"
+                        (
+                            res.files
+                            if opt in spec.file_opts
+                            else res.patterns
+                            if opt in spec.pattern_opts
+                            else []
+                        ).append(value)
+                        break
+                    return None
+        i += 1
+    if spec.max_operands is not None and len(res.operands) > spec.max_operands:
+        return None
+    return res
+
+
+# ----------------------------------------------------------------------------- vetting
+
+
+PathOk = Callable[[str], bool]
+
+
+def vet_operand(tok: str, cwds: Sequence[Path], path_ok: PathOk | None) -> bool:
+    """Whether reading ``tok`` as a file is provably harmless (no secrets, inside the workspace)."""
+    if has_expansion(tok, benign_ok=False):
+        return False  # cat $HOME/x, cat {.e,x}nv
+    if tok.startswith("~") and expand_user(tok) is None:
+        return False  # ~- / ~+ are $OLDPWD / $PWD: somewhere we can't see
+    if "[" in tok:
+        return False  # bash bracket expressions ([[:alpha:]], [^x]) aren't Python's: can't expand them faithfully
+    candidates = [tok]
+    if "*" in tok or "?" in tok:
+        home = expand_user(tok) if tok.startswith("~") else None
+        pattern = str(home) if home is not None else tok
+        for cwd in cwds:
+            try:
+                if os.path.isabs(pattern):
+                    found = list(
+                        itertools.islice(globlib.iglob(pattern, include_hidden=True), _MAX_GLOB_MATCHES + 1)
+                    )
+                else:  # relative to cwd, without cwd's own path becoming part of the pattern
+                    found = [
+                        str(cwd / m)
+                        for m in itertools.islice(
+                            globlib.iglob(pattern, root_dir=cwd, include_hidden=True), _MAX_GLOB_MATCHES + 1
+                        )
+                    ]
+            except (OSError, ValueError, re.error):
+                return False
+            if len(found) > _MAX_GLOB_MATCHES:
+                return False
+            candidates += found  # `cat .e*` reads .env: every match must pass on its own
+    for c in candidates:
+        if looks_secret(c) or ("/proc/" in c.replace("\\", "/") and "environ" in c):
+            return False
+        for cwd in cwds:  # the real target: symlinks, and Windows short names such as ENV~1
+            p = expand_user(c)
+            if p is not None and looks_secret((p if p.is_absolute() else cwd / p).resolve()):
+                return False
+        if path_ok is not None and not path_ok(c):
+            return False
+    return True
+
+
+def resolve_program(name: str, cwd: Path, extra_dirs: Sequence[Path] = ()) -> Path | None:
+    """The executable bash would run for a bare ``name`` (PATH order; relative entries count from cwd)."""
+    dirs: list[Path] = [*extra_dirs]
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        dirs.append(
+            Path(entry) if os.path.isabs(entry) else cwd / entry
+        )  # "" and "." are the working directory
+    names = [name, f"{name}.exe"] if os.name == "nt" else [name]
+    for folder in dirs:
+        for n in names:
+            c = folder / n
+            if c.is_file() and os.access(c, os.X_OK):
+                return c
+    return None
+
+
+# ----------------------------------------------------------------------------- commands
+
+
+def _git_read_only(args: list[str]) -> bool:
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        if args[i] in SAFE_GIT_GLOBAL:
+            i += 1
+        elif args[i] == "--version" and len(args) == 1:
+            return True
+        else:
+            return False  # -C, -c, --git-dir, --exec-path...: other repositories and configs can run programs
+    if i >= len(args):
+        return True
+    sub, rest = args[i], args[i + 1 :]
+    if sub not in SAFE_GIT:
+        return False
+    for a in rest:
+        name = a.split("=", 1)[0]
+        if name.startswith("--") and len(name) >= 4 and any(f.startswith(name) for f in _GIT_FORBIDDEN):
+            return False  # git accepts unambiguous abbreviations of long options too
+        if sub == "grep" and a.startswith("-") and not a.startswith("--") and "O" in a:
+            return False  # -O<pager> runs a program on the matching files
+    if sub == "reflog":
+        return not rest or rest[0] == "show" or rest[0].startswith("-")
+    if sub == "branch":
+        return not any(
+            a in ("-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy", "-f", "--force", "-u",
+                  "--set-upstream-to", "--unset-upstream", "--edit-description")
+            for a in rest
+        ) and all(a.startswith("-") for a in rest)  # fmt: skip
+    if sub == "tag":
+        return all(a in ("-l", "--list", "-n") or a.startswith("--sort") for a in rest)
+    if sub == "remote":
+        return rest in ([], ["-v"], ["--verbose"]) or (
+            bool(rest) and rest[0] == "get-url" and all(a in ("--push", "--all") for a in rest[2:])
+        )
+    if sub == "stash":
+        return bool(rest) and rest[0] in ("list", "show")
+    if sub == "config":
+        options = [a for a in rest if a.startswith("-")]
+        names = [a for a in rest if not a.startswith("-")]
+        if not all(a.split("=", 1)[0] in _GIT_CONFIG_READ or a.startswith("--type=") for a in options):
+            return False
+        reading = any(a in ("--get", "--get-all", "--get-regexp", "--list", "-l") for a in options)
+        return len(names) <= 2 if reading else len(names) == 1  # `git config NAME` reads; NAME VALUE writes
+    return True
+
+
+def _find_read_only(args: list[str]) -> bool:
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in _FIND_VALUE or re.fullmatch(r"-newer[aBcmt][aBcmt]", a):
+            i += 2
+            continue
+        if a not in _FIND_FLAG and (a.startswith("-") or a in ("!", "(", ")")):
+            return False  # -exec, -delete, -fprint, -files0-from, -D ...
+        i += 1
+    return True
+
+
+def _date_read_only(args: list[str]) -> bool:
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-d", "--date"):
+            i += 1
+        elif not (
+            a.startswith("+")
+            or a in ("-u", "--utc", "--universal", "-R", "--rfc-email", "--debug")
+            or a.startswith(("-I", "--iso-8601", "--rfc-3339=", "--date="))
+            or (a.startswith("-d") and len(a) > 2)
+        ):
+            return False  # -s/--set, -f/--file (prints the file's lines), -r ...
+        i += 1
+    return True
+
+
+def is_read_only(
+    tokens: list[str],
+    path_ok: PathOk | None = None,
+    cwd: Path | Sequence[Path] | None = None,
+    *,
+    program_ok: Callable[[str], bool] | None = None,
+) -> bool:
+    """Whether a simple command provably has no side effects (and reads nothing sensitive).
+
+    ``path_ok`` vets files the command reads (the bash tool passes a workspace check); ``cwd`` is the
+    working directory, or every directory it may be after an earlier ``cd``; ``program_ok`` vets
+    where the program resolves (default: found on PATH, outside the working directory).
+    """
+    cwds = [Path.cwd()] if cwd is None else ([cwd] if isinstance(cwd, Path) else list(cwd))
+    tokens, writes, inputs = redirects(tokens)
+    if not tokens or writes:
+        return False
+    prog, args = tokens[0], tokens[1:]
+    if any(c in prog for c in "=/\\$"):
+        return False  # VAR=value prefixes; a path such as tools/cat can be a program shipped by the repo
+    if any(has_expansion(t) for t in tokens):
+        return False  # ${x@P}, ${!x}, $_ ... can run code or print secrets
+    if not all(vet_operand(t, cwds, path_ok) for t in inputs):
+        return False  # cat < .env
+    if prog == "cd":  # the directory change itself is harmless; unsafe_parts follows where it leads
+        return len([a for a in args if not a.startswith("-")]) <= 1
+    if prog not in BUILTINS:
+        ok = program_ok or (
+            lambda n: (p := resolve_program(n, cwds[0])) is not None and not is_within(p, cwds[0])
+        )
+        if not ok(prog):
+            return False
+    if prog == "git":
+        return _git_read_only(args)
+    if prog == "find":
+        return _find_read_only(args)
+    if prog == "date":
+        return _date_read_only(args)
+    if prog in ("test", "["):
+        return "-v" not in args and "-R" not in args  # -v evaluates array subscripts
+    if prog == "ps":
+        return not any(not a.startswith("-") and "e" in a for a in args)  # BSD `ps e` prints environments
+    spec = SPECS.get(prog)
+    if spec is None:
+        return False
+    parsed = parse_options(spec, args)
+    if parsed is None:
+        return False
+    operands = parsed.operands
+    if spec.pattern_first and not parsed.patterns:
+        if not operands:
+            return prog == "rg" and not parsed.files  # `rg --files`, `rg --type-list`
+        parsed.patterns.append(operands[0])
+        operands = operands[1:]
+    if prog == "sed" and not all(_sed_script_ok(s) for s in parsed.patterns):
+        return False
+    if prog == "jq" and any(_JQ_UNSAFE.search(t) for t in args):
+        return False  # env / $__prog_args print the environment; import/include read other files
+    files = parsed.files + (operands if spec.reads_operands else [])
+    return all(vet_operand(f, cwds, path_ok) for f in files if f != "-")
+
+
+def unsafe_parts(
+    parts: list[list[str]],
+    cwd: Path,
+    roots: Sequence[Path],
+    *,
+    extra_dirs: Sequence[Path] = (),
+    to_native: Callable[[str], str] = lambda s: s,
+) -> list[list[str]]:
+    """Simple commands that need approval. ``cd`` is followed conservatively: a later command is judged
+    against every directory it may run in (the ``cd`` may fail, or run in a pipeline's subshell)."""
+
+    def inside(p: Path) -> bool:
+        return any(is_within(p, r) for r in roots)
+
+    cwds = [cwd]
+
+    def path_ok(raw: str) -> bool:
+        p = expand_user(to_native(raw))
+        return p is not None and all(inside(p if p.is_absolute() else c / p) for c in cwds)
+
+    def program_ok(name: str) -> bool:
+        for c in cwds:
+            found = resolve_program(name, c, extra_dirs)
+            if found is None or inside(found):
+                return False
+        return True
+
+    unsafe = []
+    for part in parts:
+        if part[0] == "cd":
+            target = [a for a in part[1:] if not a.startswith("-")]
+            raw = to_native(target[0]) if len(target) == 1 else ""
+            dest = (
+                None
+                if not raw or has_expansion(raw, benign_ok=False) or any(c in raw for c in "*?[")
+                else expand_user(raw)
+            )
+            new = [] if dest is None else [dest if dest.is_absolute() else c / dest for c in cwds]
+            if dest is None or not all(inside(d) for d in new):
+                unsafe.append(part)  # `cd`, `cd -`, `cd $HOME`, `cd ~-`, `cd */`, or outside the workspace
+                continue
+            cwds = list(dict.fromkeys([*cwds, *new]))
+            continue
+        if not is_read_only(part, path_ok, cwds, program_ok=program_ok):
+            unsafe.append(part)
+    return unsafe

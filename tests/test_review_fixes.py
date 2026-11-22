@@ -69,6 +69,10 @@ async def _ctx(make_runtime: Any) -> Any:
         "cat /etc/passwd",
         "cd / && cat etc/passwd",
         "cd .. && cat secret.txt",
+        # Version and help flags can run repository code (pytest -h imports conftest.py; asdf/mise
+        # shims and rust-toolchain.toml pick project-specified binaries), so they ask since review 2.
+        "python3 --version",
+        "docker version",
     ],
 )
 async def test_shell_bypasses_now_need_approval(make_runtime: Any, command: str):
@@ -89,8 +93,6 @@ async def test_shell_bypasses_now_need_approval(make_runtime: Any, command: str)
         "rg TODO src",
         "sed -n 1,20p README.md",
         "sed 's/a/b/g' README.md",
-        "python3 --version",
-        "docker version",
         "find . -name '*.py'",
         "wc -l README.md | sort -n",
         "cd src && ls",

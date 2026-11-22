@@ -55,6 +55,7 @@ class PermissionCheck:
     detail: str = ""
     display: dict[str, Any] | None = None
     read_only: bool = False  # this particular call is read-only (e.g. `git status`)
+    deny_subjects: list[str] | None = None  # what deny rules are matched against, when wider than subjects
 
 
 @dataclass(slots=True)
@@ -166,12 +167,13 @@ class PermissionEngine:
     def evaluate(self, tool: Tool, args: Any, ctx: ToolContext) -> PermissionCheck:
         check = tool.permission(args, ctx)
         kind, subjects = tool.rule_kind, check.subjects
+        deny_subjects = check.deny_subjects if check.deny_subjects is not None else subjects
 
         for r in self.deny:
             hit = (
                 r.matches(tool.name, kind, None, self.root)
-                if not subjects
-                else any(r.matches(tool.name, kind, s, self.root) for s in subjects)
+                if not deny_subjects
+                else any(r.matches(tool.name, kind, s, self.root) for s in deny_subjects)
             )
             if hit:
                 return PermissionCheck(Decision.DENY, reason=f"Denied by permission rule `{r.raw}`.")

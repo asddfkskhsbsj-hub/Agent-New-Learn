@@ -42,7 +42,7 @@ pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX shell semantics")
         ("git branch -D old", False),
         ("git branch --show-current", True),
         ("FOO=1 ls", False),
-        ("python --version", True),
+        ("python --version", False),  # version managers and `pytest -h` can run repository code: asks
     ],
 )
 def test_read_only_classification(cmd, read_only):
