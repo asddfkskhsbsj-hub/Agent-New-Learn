@@ -85,9 +85,9 @@ read-only commands still running without a prompt.
 | ID | Fix |
 |---|---|
 | H1 | New `rein/textio.py`. A file is decoded with the first codec that fits strictly: a byte-order mark (UTF-8 or UTF-16) decides, then UTF-8, then the system's preferred encoding (cp932 on Japanese Windows). Edits are written back in that same codec. A file that fits none keeps its bytes (`surrogateescape`) and accepts only ASCII-only edits. An edit that can't be encoded, or a rewrite that would write back U+FFFD over undecodable bytes, is refused with a clear message. `read_file` names a non-UTF-8 encoding. No lone surrogate reaches the transcript, a diff or the terminal. |
-| H2 | Every file operand of a command that prints file contents is now vetted. An operand with a shell expansion the classifier can't evaluate (`$`, backtick, `{a,b}`, `~-`/`~+`) needs approval. A glob is expanded against the tracked working directory, hidden files included, and every match must pass the secret and workspace checks. Only a pattern-first command's actual pattern is exempt (the `-e`/`--regexp` value, also in attached form, or else the first operand). A `cd` is followed only to a plain path. Secret names match case-insensitively. A jq filter that uses `env`/`$ENV`/`import`/`include`, `date -f`, `du --files0-from`, `tree --fromfile`, `grep -d recurse` and `less +cmd` all need approval. |
-| H3 | The bash tool runs real bash everywhere. On Windows that is Git Bash: `shell.shell`, else the usual install locations, else the copy next to `git.exe`, and never the WSL launcher. If no bash is found, the tool returns a clear error. The working directory is recorded by an `EXIT` trap (`pwd -W` on Git Bash), so it also survives `exit N`. Process trees are ended with `taskkill /T` on Windows and process groups on POSIX, for both commands and hooks (`rein/procutil.py`). Output is decoded as UTF-8, else in the ANSI or OEM code page, and Python children print UTF-8. |
-| M1 | Writes into `.git/`, `.rein/` and `.mcp.json` carry a warning, so accept-edits mode always asks for them. Bypass mode and explicit allow rules still apply. |
+| H2 | The classifier is now an allowlist (`tools/shell_policy.py`, the result of the independent review below). A command auto-runs only when all of these hold: its program is a bare name that resolves outside the workspace; no token holds an expansion the classifier can't evaluate; every option is listed for that command (abbreviations count as unknown); and every file it reads, whether an operand, a `-f FILE` value or a `< file` redirect, passes `read_file`'s checks. Globs are expanded with hidden files included, bracket expressions are refused, and after a `cd` later commands are judged against every directory they may run in. Version and help flags ask too: `pytest -h` imports `conftest.py`. |
+| H3 | The bash tool runs real bash everywhere. On Windows that is Git Bash: `shell.shell`, else the usual install locations, else the copy next to `git.exe` (found by an absolute-PATH lookup, never in the current directory), and never the WSL launcher. If no bash is found, the tool returns a clear error. The working directory is recorded by an `EXIT` trap (`pwd -W` on Git Bash), so it survives `exit N`. On POSIX the whole process group is ended on timeout or interrupt, even after the shell itself has exited. On Windows `taskkill /T` ends the tree while the shell runs (a known limit: a background child whose shell already exited is out of its reach). The deadline also covers a command that closed its output early. Output is decoded as UTF-8, else in the ANSI or OEM code page. |
+| M1 | Writes into `.git/`, `.rein/` and `.mcp.json` carry a warning, so accept-edits mode always asks for them; the shell routes around it (`sed --in`) are closed by the allowlist. Bypass mode and explicit allow rules still apply. |
 | M2 | `Agent.detach()` unsubscribes from the shared engine; the TUI calls it whenever it replaces the agent (`/clear`, `/resume`). |
 | M3 | Sub-agents run the user's `PreToolUse`/`PostToolUse` hooks; prompt and session hooks stay with the lead agent. |
 | M4 | A duplicate MCP tool name is skipped with a log warning. |
@@ -97,12 +97,85 @@ read-only commands still running without a prompt.
 | M8 | Piped stdin on Windows is read by a thread with the same grace period, and decoded as UTF-8 or the locale encoding. stdout and stderr never raise on unencodable text; redirected output on Windows is UTF-8. |
 | M9 | Every config and instruction file is read with an explicit encoding: UTF-8 (TOML/JSON accept a byte-order mark), or through `textio` for instruction files. |
 | M10 | Absolute rules match Windows paths (forward slashes, case-insensitive) and the directory itself. `glob` and `grep` suggest rules under their own names. |
-| M11 | Files above 16 MB are streamed by `read_file`; `@file` reads at most 400 KB. ripgrep output is capped while it streams. The Python fallback has a deadline, a stop flag set on cancellation, and an 8 MB per-file cap. |
-| M12 | `paths.expand_user` returns None for `~-`, `~+` and unknown users, and callers treat that as "unknown location". |
+| M11 | Files above 16 MB are streamed by `read_file`, with over-long lines cut; `@file` reads at most 400 KB. ripgrep output is capped while it streams. The Python fallback has a deadline, a stop flag set on cancellation, and an 8 MB per-file cap; it skips symlinks that lead out of the project. |
+| M12 | `paths.expand_user` returns None for `~-`, `~+` and unknown users, and every caller treats that as "unknown location" (`additional_dirs` included). |
 | M13 | When the request carried `output_config.format`, only a message naming effort itself disables effort. |
 | Low | The SQLite read-only connection uses `Path.as_uri()` and a connection factory, and user-supplied `file:` URIs work again. Hook payloads are ASCII JSON. `/model` updates the server tools. The router closes every backend. The OpenAI-compatible provider accepts plain-JSON answers and retries on decoding errors. Memory extraction tolerates code fences. A failed log rollover is silent. `rein index` uses the `.env` keys and creates `.rein/.gitignore`. `rein memory forget abc` no longer crashes. ripgrep's secret-directory exclusions use the shared list. `PostToolUse` feedback reaches multi-block results. |
 
+## Independent review rounds
+
+Two independent reviewers then read the result: one took the agent loop, providers, runtime and CLI, the
+other the shell, file tools and permissions. Every claim was re-run on the current code before anything was
+changed; all reproduced except where noted.
+
+**Round 1, agent loop, providers and runtime**
+
+- **High**, a regression of M8: the Windows stdin thread held the `BufferedReader` lock, and CPython aborted at
+  shutdown (exit 134). It now reads a duplicated descriptor with `os.read`.
+- **High**: on `-c`/`-r`, saved session state overrode explicit flags, so `rein -c --permission-mode plan`
+  could run in bypass. Explicit `-m`, `--effort` and `--permission-mode` now win.
+- **Medium**: the effort shown and the effort sent could differ after a compaction or after system messages
+  were negotiated off. Effort markers are now always queued, and compaction folds the current effort into
+  the top level.
+- **Medium**: a `.env` with a BOM or in UTF-16 (PowerShell 5's `>`) hid its keys. It is now decoded through
+  `textio`.
+- **Smaller fixes:**
+  - `!command` after a killed session left a dangling tool round (`!command` runs a shell command typed by
+    the user).
+  - A compaction back-off is now lifted when a compaction succeeds.
+  - Sub-agents no longer get a plan-mode note.
+  - A failed log rotation no longer stops logging.
+  - SessionStart hooks were documented but never run; they now run.
+  - Piped stdin waits 3 s for its first byte and says so if nothing arrives.
+  - Redirected output keeps the console's encoding (what PowerShell decodes with), and JSON output is ASCII.
+  - A summary request no longer ends in user → system → user.
+  - SQLite UNC paths work.
+  - The OpenAI-compatible provider handles a 413 and SSE labelled as JSON.
+  - A malformed `.mcp.json` entry is skipped.
+
+**Round 1, shell, file tools and permissions**
+
+- **High**: the classifier still auto-approved code execution and secret reads. Examples:
+  - `${_@P}`, `${!_}` and `test -v a[$(…)]`;
+  - a repository-shipped `tools/cat`, and `pytest -h`;
+  - option abbreviations such as `sort --compress-prog=sh` and `sed --in`;
+  - value-taking options: `sed -l 5 'e …'`;
+  - `git --no-index` and `git -C`, and an embedded bare repository whose config ran `core.sshCommand`;
+  - `cat < .env` and `rg -g '*'`/`-uu`;
+  - bash bracket globs such as `.[^x]nv`;
+  - `date -fFILE`, `du --files0=FILE` and `find -files0-from`;
+  - `cd x; cat ../y` after a failed `cd`.
+
+  This led to the allowlist rewrite (H2 above). The bash tool also sets `safe.bareRepository=explicit`.
+- **High**: allow rules prefix-matched commands too complex to split (`npm test && evil #$(` matched
+  `bash(npm test:*)`). Such commands now match only pattern-less rules, and deny rules are checked against
+  every command start, parentheses and braces included.
+- **High**: the `grep` tool's own glob overrode its secret exclusions (ripgrep: the later glob wins). The
+  exclusions now come last, are case-insensitive (`--iglob`), and exclude `.rein/` too.
+- **Medium**:
+  - cp932 has duplicate codes, so re-encoding an edited file rewrote untouched bytes; such files are now
+    edited by splicing bytes.
+  - Process groups survived the shell.
+  - The Python grep fallback followed symlinks out of the project.
+- **Low**:
+  - New files were created with mode 0600.
+  - UTF-16 BE files were rewritten as LE.
+  - `rg`, `git` and `taskkill` were found through a lookup that tries the current directory (the project)
+    first on Windows; it now uses absolute PATH entries only.
+  - Hook output on Windows was decoded as UTF-8 only.
+  - Git Bash's `/c/...` paths caused false prompts.
+  - `suggest_rule` offered standing rules for interpreters such as `bash(python:*)`.
+
+**Found while verifying round 1: project trust (High).** A cloned repository's own `.rein/config.toml`,
+`permissions.local.json`, `.mcp.json` and `.env` took effect with no prompt at all. They can turn on bypass
+mode, start programs, or send the API key elsewhere through `base_url` / `ANTHROPIC_BASE_URL`. They now
+apply only in projects the user trusts (`rein/trust.py`): the terminal UI asks once, and `rein trust`
+records it for headless runs.
+
 Not changed, by design or as a known limitation:
+
+- The Python grep fallback checks its stop flag between files. A catastrophically backtracking regex on
+  one line can't be interrupted, because Python's `re` doesn't support it; ripgrep is unaffected.
 
 - Anthropic feature switches are still per process rather than per model (only the structured-output case,
   M13, is narrowed). A gateway that rejects a beta for every model would otherwise need one failed request
@@ -113,7 +186,7 @@ Not changed, by design or as a known limitation:
 
 ## Verification
 
-- `pytest` passes: 323 tests (240 before) on Python 3.13 and 3.11 with the owner's pinned versions, plus
+- `pytest` passes: 390 tests (240 before) on Python 3.13 and 3.11 with the owner's pinned versions, plus
   `ruff check`, `ruff format --check` and `mypy` (56 source files, clean).
 - Windows-only code paths (Git Bash discovery, `taskkill`, `pwd -W`, the stdin thread) can't run in this
   Linux build environment. Where possible their logic is covered by tests that simulate Windows (Git Bash

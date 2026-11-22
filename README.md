@@ -86,7 +86,8 @@ MCP server, all pre-configured in `examples/.rein/config.toml` and `examples/.mc
 cd examples && rein
 ```
 
-Then ask, for example:
+rein first asks whether to trust the project, because its `.rein/config.toml` and `.mcp.json` configure
+a SQL connection and start an MCP server (see [Project trust](#project-trust)). Then ask, for example:
 
 - *Which product category had the most revenue from shipped orders in 2026?* (SQL: `sql_schema` → `sql_query`)
 - *How does Ledgerly retry tax-provider calls, and what should on-call do when the dead-letter queue grows? Cite the docs.* (RAG with native citations)
@@ -131,12 +132,22 @@ What depends on the provider:
 | Refusal fallbacks, per-message effort, thinking progress notes | ✔ | — |
 | Images | ✔ | OpenAI, Gemini; others get a placeholder unless `vision = true` is configured |
 
-**Keeping keys safe.** Keys are read from the environment first, then `<project>/.env`, then
-`~/.rein/.env`. Values from `.env` files are handed to the provider clients directly and are **not**
+**Keeping keys safe.** Keys are read from the environment first, then `<project>/.env` (only in a trusted
+project), then `~/.rein/.env`. Values from `.env` files are handed to the provider clients directly and are **not**
 exported to `os.environ`, so they never reach commands the agent runs; provider key variables are also
 scrubbed from the environment of the bash tool (`shell.scrub_env`). Log lines are redacted. `rein keys` and
 the startup banner warn when a `.env` file is readable by other users or isn't git-ignored. rein's own
 `.gitignore` excludes `.env` and `.env.*`.
+
+### Project trust
+
+A repository can ship files that change what rein does by itself: `.rein/config.toml` (hooks, permission
+rules and modes, `[providers]`/`base_url` endpoints), `.rein/permissions.local.json`, `.mcp.json` (servers
+started at launch) and `.env` (`REIN_*` settings, `ANTHROPIC_BASE_URL`). Each of these could run programs
+or send your API key elsewhere, so they take effect only in projects you trust. The first interactive start
+in such a project asks; `rein trust` records it for headless runs (`rein trust --remove` withdraws it).
+Until then rein says which files it is ignoring. Your own `~/.rein/` files always apply, and `AGENTS.md`
+and `.rein/commands/` are loaded regardless (they are text, not settings).
 
 ## Using rein
 
@@ -219,6 +230,7 @@ rein index docs/ --force   # build or rebuild the knowledge index
 rein memory search "deploy"
 rein doctor                # keys per provider, model, ripgrep, DB, SQL/MCP connectivity, disabled betas
 rein keys                  # API keys found (masked) and where; `rein keys set|unset <provider>`
+rein trust                 # let this project's own config take effect (see Project trust)
 rein config                # effective merged configuration as JSON
 ```
 
@@ -307,9 +319,12 @@ prompted). Several can run in parallel; only their final reports enter the main 
 rolls up into the session.
 
 **Permissions and hooks.** Rules like `bash(npm test:*)`, `edit_file(src/**)`, `web_fetch(domain:x.com)`
-or `mcp__github__*`, with deny-first evaluation. Shell commands are split quote-aware at `&&`, `|`, `;`;
-provably read-only commands (`ls`, `git status`, `grep` …) run without asking, every other part must be
-covered by a rule or approved, and dangerous patterns get a warning and no "always allow" offer.
+or `mcp__github__*`, with deny-first evaluation. Shell commands are split quote-aware at `&&`, `|`, `;`.
+Provably read-only commands (`ls`, `git status`, `grep -n x file` …) run without asking. This is decided
+by an allowlist of programs, each with the exact options it may take; file arguments are vetted like
+`read_file` paths, and any shell expansion it can't evaluate means "ask". Every other part must be covered
+by a rule or approved. A command too complex to split (`$(…)`, heredocs) never matches a rule with a
+pattern, and dangerous patterns get a warning and no "always allow" offer.
 "Don't ask again" grants are saved per project. Hooks follow the Claude Code contract (JSON on stdin, exit
 2 blocks with stderr as the reason) for `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`
 and `Stop`; Python callables can be registered too.
@@ -323,7 +338,7 @@ the screen.
 
 Settings merge from `~/.rein/config.toml`, `<project>/.rein/config.toml` (commit it),
 `<project>/.rein/config.local.toml` (personal), environment variables (also read from `.env` files) and CLI
-flags.
+flags. The project's own files apply once the project is trusted ([Project trust](#project-trust)).
 **[`rein.example.toml`](rein.example.toml) documents every option.** The most common ones:
 
 | Setting | Default | Notes |
@@ -430,10 +445,15 @@ model and an async `run`) and registering them on `runtime.registry` before crea
   the Responses API would; that costs some quality and cached tokens on long tool loops.
 - DeepSeek's vision support isn't enabled by default (its image input format wasn't verified); set
   `[models."deepseek-flash"] vision = true` to try it.
-- No OS-level sandbox: run rein in a container or VM for untrusted work, as with any coding agent.
+- No OS-level sandbox: run rein in a container or VM for untrusted work, as with any coding agent. The shell
+  classifier only decides which commands may skip the approval prompt; it is not a security boundary.
 - Windows runs natively, with two requirements: the `bash` tool uses **Git Bash** (install Git for Windows, or
   point `shell.shell` at a `bash.exe`), and `ripgrep` is recommended (the Python grep fallback is slower).
-  The pseudo-terminal TUI test is skipped on Windows; the rest of the suite is platform-neutral.
+  The pseudo-terminal TUI test is skipped on Windows; the rest of the suite is platform-neutral. On a
+  timeout or interrupt, `taskkill /T` ends the shell's process tree; a background process whose shell has
+  already exited is out of its reach (POSIX kills the whole process group).
+- The Python grep fallback checks its deadline between files, so one pathological regex on a long line can
+  run past it (Python's `re` can't be interrupted); ripgrep has no such issue.
 - Vector search is exact brute force over a cached matrix: fine up to a few hundred thousand chunks; swap
   in an ANN index beyond that.
 - The default Voyage model name (`voyage-4`) is configurable; check it against Voyage's current docs.

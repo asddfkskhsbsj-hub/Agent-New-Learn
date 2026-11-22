@@ -20,8 +20,12 @@ rein is a terminal agent harness for Claude and OpenAI-compatible APIs (OpenAI, 
   `providers.py` profiles, per-model capabilities and prices in `models.py`; when an API changes, update them
   and the mocked-transport tests (`tests/test_anthropic_provider.py`, `tests/test_openai_compat.py`).
 - Never put API keys in `os.environ` or logs; read them through `rein.credentials.Credentials`.
-- The bash classifier's read-only verdict bypasses approval (also in plan mode and sub-agents): when adding
-  a safe command, check it can't execute programs or write files through any option.
+- The bash classifier's read-only verdict bypasses approval (also in plan mode and sub-agents). It is an
+  allowlist (`tools/shell_policy.py`): to add a command, list exactly the options that can't execute
+  programs, write files or read other files (getopt accepts abbreviations, so never prefix-match), and mark
+  which arguments are files to vet. Tests: `tests/test_review2.py` (`test_r2_classifier_*`).
+- A project's own config files (`.rein/config.toml`, `.mcp.json`, `.env`, ...) take effect only when the
+  project is trusted (`rein/trust.py`); keep anything that can run code or redirect requests behind it.
 
 ## Conventions
 - Python 3.11+, type hints throughout, pydantic for tool inputs and config.
