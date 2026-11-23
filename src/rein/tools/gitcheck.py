@@ -8,23 +8,31 @@ echoes the lines of any file. Git itself treats such repositories as unsafe to w
 
 The shell classifier auto-approves read-only git commands, so before it does, :func:`repository_ok`
 reads the configuration git would use: the repository's, and that of every checked-out submodule
-(``git status`` recurses into them). Anything it can't read with certainty counts as unsafe; the command
-then simply asks.
+(``git status`` recurses into them). It is an allowlist: every key must be one known to be inert for the
+commands rein auto-approves (output settings, remotes' URLs, branch tracking ...). Anything else, such
+as a partial clone's lazy fetch through ``core.sshCommand``, or anything it can't read with certainty,
+counts as unsafe; the command then simply asks. The repository is found the way git finds it.
+
+rein itself never runs git before the user has approved something: the system prompt's branch is read
+from ``HEAD`` (:func:`head_branch`).
 """
 
 from __future__ import annotations
 
 import os
 import re
+import stat
 import struct
 from collections.abc import Iterator
 from pathlib import Path
 
-from rein.paths import expand_user, is_within
+from rein import textio
+from rein.paths import expand_user
 
 _SECTION = re.compile(r"[A-Za-z0-9.-]+")
 _KEY = re.compile(r"[A-Za-z][A-Za-z0-9-]*")
 _MAX_CONFIG = 1 << 20  # a config file larger than this isn't plausible
+_MAX_INDEX = 1 << 30
 _MAX_REPOS = 64  # repository plus submodules examined per check
 _MAX_DEPTH = 4  # submodules of submodules ...
 _GITLINK = b"\x00\x00\xe0\x00"  # an index entry's mode field for a submodule (0o160000)
@@ -159,77 +167,222 @@ def _entries(text: str) -> list[tuple[str, set[str]]] | None:
     return [(name, {a, b}) for (name, a), (_, b) in zip(new, old, strict=True)]
 
 
-def _entry_ok(name: str, readings: set[str], top: Path, config_dir: Path) -> bool:
+# Sections whose every key is inert for the commands rein auto-approves (status, diff, log, show, grep,
+# blame, ls-files ...): they configure output, or commands that never run without approval.
+_INERT_SECTIONS = {
+    "advice", "alias", "am", "apply", "branch", "checkout", "clean", "color", "column", "commit",
+    "feature", "fetch", "format", "fsmonitor", "gc", "gui", "help", "index", "init", "maintenance",
+    "notes", "pack", "pull", "push", "rebase", "repack", "rerere", "stash", "status", "tag", "user",
+    "worktree",
+}  # fmt: skip
+# Sections whose top-level keys are inert, except these
+_INERT_EXCEPT = {
+    "log": {"showsignature"},  # verifies signatures with a program
+    "blame": {"ignorerevsfile"},  # any file, whose lines blame echoes in its errors
+    "grep": {"fallbacktonoindex"},  # outside a repository, searches plain files (.env too)
+    "merge": set(),  # (merge.<driver>.driver, in a subsection, runs a program)
+}
+_CORE_INERT = {
+    "repositoryformatversion", "filemode", "bare", "logallrefupdates", "ignorecase", "precomposeunicode",
+    "protecthfs", "protectntfs", "trustctime", "splitindex", "untrackedcache", "checkstat", "quotepath",
+    "eol", "safecrlf", "autocrlf", "checkroundtripencoding", "symlinks", "longpaths", "fscache",
+    "fsyncobjectfiles", "fsync", "fsyncmethod", "preloadindex", "unsetenvvars", "restrictinheritedhandles",
+    "createobject", "notesref", "commitgraph", "usereplacerefs", "compression", "loosecompression",
+    "packedgitwindowsize", "packedgitlimit", "deltabasecachelimit", "bigfilethreshold", "whitespace",
+    "commentchar", "commentstring", "filesreflocktimeout", "packedreflocktimeout", "sparsecheckout",
+    "sparsecheckoutcone", "abbrev", "multipackindex", "warnambiguousrefs", "sharedrepository",
+    "maxtreedepth", "hidedotfiles", "fsmonitorhookversion",
+}  # fmt: skip
+_DIFF_INERT = {
+    "renames", "algorithm", "mnemonicprefix", "noprefix", "colormoved", "colormovedws", "indentheuristic",
+    "statgraphwidth", "statnamewidth", "context", "interhunkcontext", "relative", "ignoresubmodules",
+    "submodule", "wserrorhighlight", "dirstat", "suppressblankempty", "renamelimit", "srcprefix",
+    "dstprefix", "autorefreshindex", "tool", "guitool",
+}  # fmt: skip
+_DIFF_DRIVER_INERT = {"binary", "xfuncname", "funcname", "wordregex", "cachetextconv"}  # not textconv/command
+_REMOTE_INERT = {
+    "url",
+    "pushurl",
+    "fetch",
+    "push",
+    "tagopt",
+    "prune",
+    "prunetags",
+    "mirror",
+    "skipdefaultupdate",
+    "skipfetchall",
+    "followremotehead",
+}  # fmt: skip  (not uploadpack/receivepack/vcs/promisor/partialclonefilter/proxy)
+_SUBMODULE_INERT = {"url", "active", "branch", "ignore", "fetchrecursesubmodules", "shallow"}
+_SUBMODULE_TOP = {"recurse", "fetchjobs", "active", "propagatebranches"}
+_LFS_INERT = {
+    "repositoryformatversion",
+    "url",
+    "pushurl",
+    "locksverify",
+    "fetchinclude",
+    "fetchexclude",
+    "access",
+}
+
+
+def _entry_ok(name: str, readings: set[str], config_dir: Path, submodule_work: Path | None) -> bool:
+    """Whether a config entry is inert for read-only git commands (see the module docstring)."""
     section, _, key = name.rpartition(".")
-    base = section.split(".", 1)[0]
-    if base in ("include", "includeif", "gpg"):
-        return False  # other config files; programs that verify signatures (log --show-signature)
+    base, _, sub = section.partition(".")
+    if base in _INERT_SECTIONS:
+        return True
+    if base in _INERT_EXCEPT:
+        return not sub and key not in _INERT_EXCEPT[base]
+    if base == "core":
+        if sub:
+            return False
+        if key == "fsmonitor":  # true/false: git's built-in daemon (Scalar's default), or none
+            return all(_boolean(v) for v in readings)
+        if key == "hookspath":  # checked for the hook that read-only commands run, see _check_repo
+            return all("%(" not in v and expand_user(v) is not None for v in readings)
+        if key == "worktree":  # only a submodule's own, pointing back at its checkout
+            return submodule_work is not None and all(
+                _resolved(v, config_dir) == submodule_work.resolve() for v in readings
+            )
+        return key in _CORE_INERT
+    if base == "extensions":
+        if sub:
+            return False
+        allowed = {"objectformat": ("sha1", "sha256"), "refstorage": ("files", "reftable")}.get(key)
+        if allowed is not None:
+            return all(v.lower() in allowed for v in readings)
+        return key == "worktreeconfig" and all(_boolean(v) for v in readings)  # (not partialclone ...)
+    if base == "remote":
+        return key in _REMOTE_INERT if sub else key == "pushdefault"
+    if base == "submodule":
+        return key in (_SUBMODULE_INERT if sub else _SUBMODULE_TOP)
+    if base == "diff":
+        return key in (_DIFF_DRIVER_INERT if sub else _DIFF_INERT)
     if base == "filter":
         return all((name, v) in _LFS for v in readings)  # clean/smudge/process run on status and diff
-    if base == "lfs" and name.startswith(("lfs.extension.", "lfs.customtransfer.", "lfs.standalonetransfer")):
-        return False  # programs git-lfs runs from its filters
-    if base == "diff" and (key in ("textconv", "command") or name in ("diff.external", "diff.orderfile")):
-        return False
-    if name == "core.fsmonitor":
-        return all(v.lower() in ("false", "no", "off", "0") for v in readings)
-    if name == "blame.ignorerevsfile":
-        return False  # any file, whose lines blame echoes in its error messages
-    # A pager is a program too. git only pages to a terminal (and rein sets GIT_PAGER=cat), but a
-    # repository has no business choosing one; pager.<cmd> = true/false only switches paging.
-    if name == "core.pager" or (base == "pager" and not all(_boolean(v) for v in readings)):
-        return False
-    if name == "core.worktree":  # a work tree elsewhere: git diff would print files outside the project
-        for v in readings:
-            p = expand_user(v)
-            if p is None or not is_within((p if p.is_absolute() else config_dir / p).resolve(), top):
-                return False
-    return True
+    if base == "lfs":
+        return key in _LFS_INERT  # (lfs.extension.*, lfs.customtransfer.*: programs git-lfs runs)
+    if base == "pager":  # pager.<cmd> = true/false only switches paging; anything else names a program
+        return not sub and all(_boolean(v) for v in readings)
+    return False  # include, gpg, credential, http, url, protocol, core.pager/editor/sshCommand ...
+
+
+def _resolved(value: str, base: Path) -> Path | None:
+    p = expand_user(value)
+    return None if p is None else (p if p.is_absolute() else base / p).resolve()
 
 
 def _boolean(value: str) -> bool:
     return value.lower() in ("", "true", "false", "yes", "no", "on", "off", "1", "0")
 
 
-def _gitdir_of(work: Path) -> Path | None:
-    """The git directory a ``.git`` directory or ``gitdir:`` file in ``work`` names (None: neither)."""
-    dot = work / ".git"
-    if dot.is_dir():
-        return dot
-    if not dot.is_file():
+def _kind(path: Path) -> str | None:
+    """ "dir", "file" or None (missing); Unsafe for anything else, which git might block reading."""
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError:
         return None
-    with open(dot, "rb") as f:
-        data = f.read(4097)
-    m = re.fullmatch(rb"gitdir: (.+?)[\r\n]*", data)
-    if m is None or len(data) > 4096:
+    if stat.S_ISDIR(mode):
+        return "dir"
+    if stat.S_ISREG(mode):
+        return "file"
+    raise Unsafe(f"{path}: neither a file nor a directory")
+
+
+def _read(path: Path, limit: int) -> bytes:
+    with textio.open_regular(path) as f:  # (a FIFO would block here, and rein with it)
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise Unsafe(f"{path}: too large")
+    return data
+
+
+def _gitdir_of(work: Path) -> Path | None:
+    """The git directory a ``.git`` directory or ``gitdir:`` file in ``work`` names, as git's discovery
+    sees it: a ``.git`` directory that isn't a repository is passed over (None), as git does."""
+    dot = work / ".git"
+    kind = _kind(dot)
+    if kind != "file":
+        return dot if kind == "dir" and _is_git_directory(dot) else None
+    m = re.fullmatch(rb"gitdir: (.+?)[\r\n]*", _read(dot, 4096))
+    if m is None:
         raise Unsafe(f"{dot}: not a gitdir file")
     p = Path(os.fsdecode(m.group(1)))
-    return p if p.is_absolute() else work / p
+    p = p if p.is_absolute() else work / p
+    if not _is_git_directory(p):
+        raise Unsafe(f"{dot}: names no repository")  # (git stops with an error here)
+    return p
+
+
+def _is_git_directory(d: Path) -> bool:
+    """git's is_git_directory(): a valid HEAD, and objects/ and refs/ in the common directory."""
+    head = d / "HEAD"
+    if head.is_symlink():
+        if not os.readlink(head).startswith("refs/"):
+            return False
+    elif _kind(head) != "file":
+        return False
+    else:
+        text = _read(head, 255).decode("latin-1")
+        if not (text.startswith("ref:") and text[4:].lstrip().startswith("refs/")) and not re.match(
+            r"[0-9a-f]{40}", text
+        ):
+            return False
+    common = _common_dir(d)
+    objects = os.environ.get("GIT_OBJECT_DIRECTORY")
+    return (
+        _kind(Path(objects) if objects else common / "objects") == "dir" and _kind(common / "refs") == "dir"
+    )
+
+
+def head_branch(root: Path) -> str | None:
+    """What ``HEAD`` of the repository at ``root`` names, read from its files: a branch name,
+    "detached at <commit>", or None when that can't be told. Running git for this would let the
+    repository's own configuration run programs (fsmonitor, hooks, a lazy fetch)."""
+    try:
+        gitdir = _gitdir_of(root)
+        if gitdir is None:
+            return None
+        head = gitdir / "HEAD"
+        text = os.readlink(head) if head.is_symlink() else _read(head, 255).decode("utf-8", "replace").strip()
+    except (Unsafe, OSError, ValueError):
+        return None
+    if text.startswith("ref:"):
+        text = text[4:].strip()
+    if text.startswith("refs/heads/"):
+        return text.removeprefix("refs/heads/") or None
+    if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", text):
+        return f"detached at {text[:12]}"
+    return None
 
 
 def _common_dir(gitdir: Path) -> Path:
     f = gitdir / "commondir"  # a linked worktree's: the main repository's git directory
-    if not f.is_file():
+    if _kind(f) != "file":
         return gitdir
-    p = Path(f.read_text(encoding="utf-8", errors="surrogateescape").strip())
+    p = Path(_read(f, 4096).decode("utf-8", "surrogateescape").strip())
     return p if p.is_absolute() else gitdir / p
 
 
-def _check_repo(work: Path, gitdir: Path, top: Path) -> None:
+def _check_repo(work: Path, gitdir: Path, submodule: bool) -> int:
+    """Check one repository's configuration and hooks; returns its object id length (20 or 32)."""
     common = _common_dir(gitdir)
+    id_len = 20
     # Every hooks directory any file names is checked: which value wins depends on precedence and on
     # extensions.worktreeConfig (config.worktree is ignored without it), and it needn't be guessed.
     hooks = [common / "hooks"]
     for cfg in dict.fromkeys([common / "config", common / "config.worktree", gitdir / "config.worktree"]):
-        if not cfg.is_file():
+        if _kind(cfg) is None:
             continue
-        if cfg.stat().st_size > _MAX_CONFIG:
-            raise Unsafe(f"{cfg}: too large")
-        entries = _entries(cfg.read_bytes().decode("utf-8", "surrogateescape"))
+        entries = _entries(_read(cfg, _MAX_CONFIG).decode("utf-8", "surrogateescape"))
         if entries is None:
             raise Unsafe(f"{cfg}: can't be read with certainty")
         for name, readings in entries:
-            if not _entry_ok(name, readings, top, cfg.parent):
+            if not _entry_ok(name, readings, cfg.parent, work if submodule else None):
                 raise Unsafe(f"{cfg}: {name}")
+            if name == "extensions.objectformat" and "sha256" in {v.lower() for v in readings}:
+                id_len = 32
             if name == "core.hookspath":
                 for v in readings:
                     p = expand_user(v)
@@ -242,31 +395,33 @@ def _check_repo(work: Path, gitdir: Path, top: Path) -> None:
             raise Unsafe(f"{d}: post-index-change hook")
     if (common / "objects" / "info" / "alternates").exists():
         raise Unsafe(f"{common}: borrows objects from another repository")
+    return id_len
 
 
-_LINKS_CACHE: dict[tuple[str, int, int, int], tuple[str, ...]] = {}
+_LINKS_CACHE: dict[tuple[str, int, int, int, int], tuple[str, ...]] = {}
 
 
-def _gitlinks(gitdir: Path) -> tuple[str, ...]:
+def _gitlinks(gitdir: Path, id_len: int) -> tuple[str, ...]:
     """Paths of the submodules (gitlink entries) recorded in a work tree's index."""
     index = gitdir / "index"  # per work tree: a linked worktree has its own
     for d in dict.fromkeys([gitdir, _common_dir(gitdir)]):
         for shared in d.glob("sharedindex.*"):  # a split index keeps most entries here
-            if shared.read_bytes().find(_GITLINK, 12) != -1:
+            if _read(shared, _MAX_INDEX).find(_GITLINK, 12) != -1:
                 raise Unsafe(f"{shared}: split index with submodules")
-    try:
-        st = index.stat()
-    except FileNotFoundError:
+    if _kind(index) is None:
         return ()
-    key = (str(index), st.st_mtime_ns, st.st_size, st.st_ino)
+    st = index.stat()
+    key = (str(index), st.st_mtime_ns, st.st_size, st.st_ino, id_len)
     if key not in _LINKS_CACHE:  # an index can be tens of megabytes: read it once per change
         if len(_LINKS_CACHE) > 32:
             _LINKS_CACHE.clear()
-        _LINKS_CACHE[key] = tuple(_parse_index(index.read_bytes(), index))
+        _LINKS_CACHE[key] = tuple(_parse_index(_read(index, _MAX_INDEX), index, id_len))
     return _LINKS_CACHE[key]
 
 
-def _parse_index(data: bytes, index: Path) -> Iterator[str]:
+def _parse_index(data: bytes, index: Path, id_len: int = 20) -> Iterator[str]:
+    """Gitlink paths of an index; entries are 40 bytes of stat data, the object id (``id_len``: 20 for
+    SHA-1, 32 for SHA-256), 2 bytes of flags (2 more when extended), then the path."""
     if len(data) < 12 or data[:4] != b"DIRC":
         raise Unsafe(f"{index}: not an index")
     if data.find(_GITLINK, 12) == -1:
@@ -278,8 +433,8 @@ def _parse_index(data: bytes, index: Path) -> Iterator[str]:
     try:
         for _ in range(count):
             (mode,) = struct.unpack(">I", data[pos + 24 : pos + 28])
-            (flags,) = struct.unpack(">H", data[pos + 60 : pos + 62])
-            start = pos + (64 if version >= 3 and flags & 0x4000 else 62)
+            (flags,) = struct.unpack(">H", data[pos + 40 + id_len : pos + 42 + id_len])
+            start = pos + 42 + id_len + (2 if version >= 3 and flags & 0x4000 else 0)
             if version == 4:  # the path is prefix-compressed against the previous entry's
                 byte = data[start]
                 strip, k = byte & 0x7F, start + 1
@@ -300,31 +455,35 @@ def _parse_index(data: bytes, index: Path) -> Iterator[str]:
         raise Unsafe(f"{index}: malformed") from e
 
 
-def _walk(work: Path, gitdir: Path, top: Path, depth: int, seen: list[Path]) -> None:
+def _walk(work: Path, gitdir: Path, depth: int, seen: list[Path]) -> None:
     seen.append(gitdir)
     if len(seen) > _MAX_REPOS or depth > _MAX_DEPTH:
         raise Unsafe("too many nested repositories")
-    _check_repo(work, gitdir, top)
-    for rel in _gitlinks(gitdir):
+    id_len = _check_repo(work, gitdir, submodule=depth > 0)
+    for rel in _gitlinks(gitdir, id_len):
         parts = rel.split("/")
         if os.path.isabs(rel) or any(p in ("", ".", "..") for p in parts):
             raise Unsafe(f"submodule path {rel!r}")
         sub = work.joinpath(*parts)
         sub_gitdir = _gitdir_of(sub)
         if sub_gitdir is not None:  # checked out: git status runs git inside it
-            _walk(sub, sub_gitdir, top, depth + 1, seen)
+            _walk(sub, sub_gitdir, depth + 1, seen)
 
 
 def harden_env(env: dict[str, str]) -> dict[str, str]:
     """Make git ignore bare repositories it merely finds (a cloned repo can ship one whose config runs
-    programs on `git status`); explicit --git-dir still works. Git's GIT_CONFIG_COUNT protocol."""
+    programs on `git status`; explicit --git-dir still works), and never let `git grep` fall back to
+    searching plain files outside a repository. Git's GIT_CONFIG_COUNT protocol."""
     try:
         n = int(env.get("GIT_CONFIG_COUNT", "0") or 0)
     except ValueError:
         n = 0
-    env[f"GIT_CONFIG_KEY_{n}"] = "safe.bareRepository"
-    env[f"GIT_CONFIG_VALUE_{n}"] = "explicit"
-    env["GIT_CONFIG_COUNT"] = str(n + 1)
+    for i, (key, value) in enumerate(
+        (("safe.bareRepository", "explicit"), ("grep.fallbackToNoIndex", "false"))
+    ):
+        env[f"GIT_CONFIG_KEY_{n + i}"] = key
+        env[f"GIT_CONFIG_VALUE_{n + i}"] = value
+    env["GIT_CONFIG_COUNT"] = str(n + 2)
     return env
 
 
@@ -334,12 +493,12 @@ def repository_ok(cwd: Path) -> bool:
     try:
         if env_dir := os.environ.get("GIT_DIR"):  # set in rein's environment: git uses it, no discovery
             work = Path(os.environ.get("GIT_WORK_TREE") or cwd)
-            _walk(work, Path(env_dir) if os.path.isabs(env_dir) else cwd / env_dir, work, 0, [])
+            _walk(work, Path(env_dir) if os.path.isabs(env_dir) else cwd / env_dir, 0, [])
             return True
         for work in (cwd, *cwd.parents):
             found = _gitdir_of(work)
             if found is not None:
-                _walk(work, found, work, 0, [])
+                _walk(work, found, 0, [])
                 return True
         return True
     except (Unsafe, OSError, UnicodeError, ValueError):

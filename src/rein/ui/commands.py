@@ -495,7 +495,7 @@ async def doctor_report(rt: Any, console: Any, model: str) -> None:
 
     rg = find_rg(rt.root)
     _kv(t, "ripgrep", f"{ok} {rg}" if rg else f"{bad} not found (grep falls back to Python)")
-    bash = find_bash(rt.settings.shell.shell)
+    bash = find_bash(rt.settings.shell.shell, rt.root)
     if bash is None:
         _kv(t, "bash", f"{bad} not found: the bash tool can't run (Windows: install Git for Windows)", "err")
     elif not is_bash(bash):

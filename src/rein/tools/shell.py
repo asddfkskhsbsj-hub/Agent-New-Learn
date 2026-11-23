@@ -41,7 +41,7 @@ from pydantic import BaseModel, Field
 from rein import textio
 from rein.core.events import ToolProgress
 from rein.core.permissions import Decision, PermissionCheck
-from rein.paths import expand_user, outputs_dir
+from rein.paths import expand_user, is_within, outputs_dir
 from rein.procutil import group_kwargs, kill_tree, which
 from rein.providers import all_key_envs
 from rein.tools.base import Tool, ToolContext, ToolResult, error
@@ -151,7 +151,7 @@ class Bash(Tool):
         if os.name == "nt":  # Python children print UTF-8 to the pipe instead of the ANSI code page
             env.setdefault("PYTHONIOENCODING", "utf-8")
         harden_env(env)
-        shell = find_bash(cfg.shell)
+        shell = find_bash(cfg.shell, ctx.root)
         if shell is None:
             return error(NO_BASH_HELP, summary="bash not found")
         fd, marker = tempfile.mkstemp(prefix="rein-cwd-")
@@ -315,7 +315,7 @@ def _unsafe_parts(parts: list[Simple], ctx: ToolContext) -> list[list[str]]:
     """Simple commands that need approval (see :func:`rein.tools.shell_policy.unsafe_parts`)."""
     from rein.tools.fs import allowed_roots
 
-    bash = find_bash(ctx.settings.shell.shell)
+    bash = find_bash(ctx.settings.shell.shell, ctx.root)
     if bash is None or not is_bash(bash):
         return [p.texts for p in parts]  # the classifier models bash: in another shell nothing is read-only
     extra: list[Path] = []
@@ -324,7 +324,7 @@ def _unsafe_parts(parts: list[Simple], ctx: ToolContext) -> list[list[str]]:
         extra = [root / "usr" / "bin", root / "mingw64" / "bin"]
     return unsafe_parts(
         parts,
-        ctx.cwd,
+        ctx.cwd if ctx.cwd.is_dir() else ctx.root,  # as run() does: a deleted cwd falls back to the root
         allowed_roots(ctx),
         extra_dirs=extra,
         to_native=_msys_to_native if os.name == "nt" else str,
@@ -352,34 +352,38 @@ def is_bash(shell: str) -> bool:
     return Path(shell).name.lower() in ("bash", "bash.exe")
 
 
-def _default_shell() -> str:
+def _default_shell(root: Path | None = None) -> str:
     """bash: $SHELL when it is bash, else bash on PATH or /bin/bash, and /bin/sh only as a last resort.
 
     Never zsh, although it is macOS's login shell: the read-only classifier models bash, and zsh reads
-    the same text differently (``**/`` recurses into every directory, ``=cmd`` expands to a path).
+    the same text differently (``**/`` recurses into every directory, ``=cmd`` expands to a path). Never
+    a bash inside the workspace either (``root``): the agent can rewrite files there, and every command,
+    the auto-approved ones included, would run through it.
     """
+    outside = [root] if root is not None else []
     sh = os.environ.get("SHELL", "")
-    if is_bash(sh) and Path(sh).is_file():
+    if is_bash(sh) and Path(sh).is_file() and not any(is_within(Path(sh), r) for r in outside):
         return sh
-    if found := which("bash"):
+    if found := which("bash", exclude=outside):
         return found
     return "/bin/bash" if Path("/bin/bash").exists() else "/bin/sh"
 
 
-def find_bash(configured: str | None = None) -> str | None:
+def find_bash(configured: str | None = None, root: Path | None = None) -> str | None:
     """The shell for the bash tool: ``shell.shell``, else bash (see :func:`_default_shell`), else Git
-    Bash on Windows. With a configured shell that isn't bash, no command counts as read-only."""
+    Bash on Windows; never one found inside ``root``. With a configured shell that isn't bash, no
+    command counts as read-only."""
     if configured:
         p = expand_user(configured)
         if p is not None and p.is_file():
             return str(p)
-        return which(configured)
+        return which(configured, exclude=[root] if root is not None else [])
     if os.name != "nt":
-        return _default_shell()
-    return _git_bash()
+        return _default_shell(root)
+    return _git_bash(root)
 
 
-def _git_bash() -> str | None:
+def _git_bash(root: Path | None = None) -> str | None:
     """Git for Windows' bash (never the WSL launcher in System32, which runs a different system)."""
     candidates: list[Path] = []
     for var in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"):
@@ -387,9 +391,10 @@ def _git_bash() -> str | None:
             candidates.append(Path(base) / "Git" / "bin" / "bash.exe")
     if local := os.environ.get("LOCALAPPDATA"):
         candidates.append(Path(local) / "Programs" / "Git" / "bin" / "bash.exe")
-    if git := which("git"):  # <git>/cmd/git.exe or <git>/mingw64/bin/git.exe
+    outside = [root] if root is not None else []
+    if git := which("git", exclude=outside):  # <git>/cmd/git.exe or <git>/mingw64/bin/git.exe
         candidates += [up / "bin" / "bash.exe" for up in Path(git).resolve().parents[:3]]
-    if found := which("bash"):
+    if found := which("bash", exclude=outside):
         low = found.lower().replace("/", "\\")
         if "\\windows\\system32\\" not in low and "\\windowsapps\\" not in low:
             candidates.append(Path(found))

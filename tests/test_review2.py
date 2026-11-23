@@ -288,7 +288,7 @@ def test_h3_git_bash_is_found_and_wsl_launcher_is_not(
 async def test_h3_missing_bash_is_a_clear_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import rein.tools.shell as shell
 
-    monkeypatch.setattr(shell, "find_bash", lambda configured=None: None)
+    monkeypatch.setattr(shell, "find_bash", lambda configured=None, root=None: None)
     r = await Bash().run(BashInput(command="ls"), _ctx(tmp_path))
     assert r.is_error and "Git for Windows" in r.content
 
@@ -1075,7 +1075,8 @@ def test_r2_git_ignores_bare_repositories_it_merely_finds() -> None:
 
     env = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "a.b", "GIT_CONFIG_VALUE_0": "c"}
     harden_env(env)
-    assert env["GIT_CONFIG_COUNT"] == "2" and env["GIT_CONFIG_KEY_1"] == "safe.bareRepository"
+    assert env["GIT_CONFIG_COUNT"] == "3" and env["GIT_CONFIG_KEY_1"] == "safe.bareRepository"
+    assert env["GIT_CONFIG_KEY_2"] == "grep.fallbackToNoIndex" and env["GIT_CONFIG_VALUE_2"] == "false"
 
 
 def test_r2_which_skips_relative_path_entries_and_the_project(

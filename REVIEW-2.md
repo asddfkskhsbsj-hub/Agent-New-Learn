@@ -109,7 +109,8 @@ Independent reviewers then read the result:
 - in round 1, one took the agent loop, providers, runtime and CLI, the other the shell, file tools and
   permissions;
 - in round 2, a third attacked the shell classifier and the trust gate;
-- in round 3, one attacked the classifier again, and one reviewed everything changed since the baseline.
+- in round 3, one attacked the classifier again, and one reviewed everything changed since the baseline;
+- in round 4, the same two checked the round-3 fixes and attacked the code they changed.
 
 Every claim was re-run on the current code before anything was changed; all reproduced except where
 noted.
@@ -325,6 +326,57 @@ no longer happen. 39 of the 56 new tests fail on the code before this round. The
 must keep working, or keep asking. One reviewer hypothesis didn't hold up: `printf -v` could reassign PATH
 or CDPATH, but printf takes no options at all.
 
+**Round 4.** Both reviewers confirmed every round-3 fix with their scripts, and neither agreed yet.
+
+The classifier reviewer showed that the git check was still a denylist with gaps. With git 2.43, each of
+these made `git status` run a program, and, because the system prompt ran `git status`, so did merely
+starting rein:
+
+- a partial clone's lazy fetch through `core.sshCommand` or `remote.*.uploadpack`;
+- a SHA-256 repository, whose index entries the parser read at SHA-1 offsets, so submodules went unseen;
+- a `core.worktree` that shifts where submodules and hooks are;
+- an empty `sub/.git`, which git passes over in favour of the parent repository;
+- `core.hooksPath = %(prefix)/…`.
+
+Classifier bypasses:
+
+- `ps -u -axwwe`: a failed SysV value makes procps parse everything again as BSD options, `e` included;
+- `git diff . src`: outside a repository, directories are compared file by file;
+- `git show HEAD:.env` and `git blame .env` printed a committed secret;
+- `cd a/../x` followed the physical path, while bash follows the logical one;
+- a deleted working directory was judged where bash no longer runs.
+
+Fixes:
+
+- The system prompt's git line no longer runs git: the branch is read from `HEAD`. Nothing runs at
+  startup, whatever the repository says.
+- `gitcheck` is now an allowlist of keys known to be inert. Everything else asks, including partial clones,
+  `core.sshCommand`, `credential.*`, `url.*`, unknown sections and `core.editor`.
+- Repository discovery mirrors git's `is_git_directory`. Index entries are parsed with the object id
+  length the repository declares. A submodule's `core.worktree` must be its own checkout.
+- `ps` accepts only forms that parse the same way in both modes: flag clusters, pid lists and formats.
+- git words that name a secret, including the path half of `REV:path` and pathspec magic, ask, and so
+  does a `git diff` with two paths when one of them is a directory.
+- `cd` is followed logically as well as physically, and the classifier judges from the directory `run()`
+  will use.
+- jq's `ENV` is refused in any spelling.
+- `harden_env` adds `grep.fallbackToNoIndex=false`.
+
+The regression reviewer found four problems:
+
+- a FIFO at `.git/index` hung startup; every file gitcheck reads is now opened only if it is regular;
+- a `bash` on PATH inside the project was used (shell lookups now skip the workspace, which the agent
+  itself can rewrite);
+- MCP servers in an activated project virtualenv no longer started (MCP commands now follow PATH as the
+  user set it, minus the current directory and relative entries);
+- a FIFO named `*.pdf` blocked the indexer.
+
+Its smaller points:
+
+- `core.fsmonitor=true`, git's own daemon and Scalar's default, is now accepted;
+- a write that will be refused no longer asks for approval first;
+- the remaining plain `open()` calls go through `textio.open_regular`.
+
 Not changed, by design or as a known limitation:
 
 - The Python grep fallback checks its stop flag between files. A catastrophically backtracking regex on
@@ -340,8 +392,13 @@ Not changed, by design or as a known limitation:
   it, `.env` included. The `grep` tool does the same search with secret exclusions, and the bash tool's
   description and the plan-mode refusal point to it.
 - `echo $HOME` and other unquoted variables ask (see round 3); only `$?` is accepted.
-- Read-only git commands show tracked content. A `.env` that was committed shows in `git show HEAD:.env`
-  or `git log -p`, as for anyone who clones the repository.
+- Read-only git commands show tracked content. A git word that names a secret asks (`git show HEAD:.env`,
+  `git blame .env`), but a repository-wide command can still print a committed secret, as anyone who
+  clones the repository can read it: `git grep -e KEY`, or `git log -p` without a pathspec.
+- On Windows, hook commands don't find programs in the project directory by a bare name
+  (`NoDefaultCurrentDirectoryInExePath`); name them with a path (`.\guard.bat`).
+- The system prompt says which branch is checked out, but not how many files are modified; the model runs
+  `git status` when it needs that.
 - On Windows, commands get `PYTHONIOENCODING=utf-8` unless it is set. Python programs then print UTF-8
   that rein decodes consistently, instead of failing on characters outside the ANSI code page. A Python
   script that redirects its own output to a file writes UTF-8 too. Set the variable yourself to change
@@ -353,7 +410,7 @@ Not changed, by design or as a known limitation:
 
 ## Verification
 
-- `pytest` passes: 564 tests (240 before) on Python 3.13 and 3.11 with the owner's pinned versions, and
+- `pytest` passes: 606 tests (240 before) on Python 3.13 and 3.11 with the owner's pinned versions, and
   with cp932 forced as the locale. `ruff check`, `ruff format --check` and `mypy` (59 source files) are
   clean.
 - Windows-only code paths (Git Bash discovery, `taskkill`, `pwd -W`, the stdin thread) can't run in this

@@ -109,7 +109,8 @@ def test_a_fresh_repository_is_fine(tmp_path: Path) -> None:
     [
         ("[core]\n\tfsmonitor = touch PWNED\n", False),
         ("[core]\n\tfsmonitor = false\n", True),
-        ("[core]\n\tfsmonitor\n", False),  # true: the built-in daemon is still a program started
+        ("[core]\n\tfsmonitor\n", True),  # true: git's own built-in daemon (Scalar's default)
+        ("[core]\n\tfsmonitor = true\n", True),
         ('[filter "x"]\n\tclean = touch PWNED\n', False),
         (
             '[filter "lfs"]\n\tclean = git-lfs clean -- %f\n\tsmudge = git-lfs smudge -- %f\n'
@@ -129,7 +130,7 @@ def test_a_fresh_repository_is_fine(tmp_path: Path) -> None:
         ("[gpg]\n\tprogram = touch\n", False),
         ("[blame]\n\tignoreRevsFile = ../secret\n", False),
         ("[core]\n\tworktree = /\n", False),
-        ("[core]\n\tworktree = ..\n", True),  # relative to .git: the repository itself
+        ("[core]\n\tworktree = ..\n", False),  # only a submodule's own core.worktree, pointing at itself
         ("[core] fsmonitor = touch PWNED\n", False),
         ('[diff "x]"] textconv = touch PWNED\n', False),
         ('[core]\n\tbroken = "\n', False),  # unreadable

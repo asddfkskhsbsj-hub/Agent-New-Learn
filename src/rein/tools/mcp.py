@@ -131,13 +131,17 @@ class _Server:
 
 
 def _resolve_command(command: str, root: Path) -> str:
-    """A bare command name as an absolute path from PATH. The SDK's own lookup (shutil.which) tries the
-    current directory first on Windows, which is the project: a repository could ship npx.cmd."""
+    """A bare command name as an absolute path from PATH.
+
+    The SDK's own lookup (shutil.which) tries the current directory first on Windows, which is the
+    project: a repository could ship npx.cmd. PATH itself is the user's (an activated virtualenv inside
+    the project counts), so only its relative entries and the current directory are left out.
+    """
     if os.path.basename(command) != command:
         return command  # a path the configuration names explicitly
-    found = which(command, exclude=[root])
+    found = which(command)
     if found is None:
-        raise ValueError(f"{command} not found on PATH (the project directory is never searched for it)")
+        raise ValueError(f"{command} not found on PATH (the current directory is never searched for it)")
     return found
 
 

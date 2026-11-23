@@ -241,8 +241,10 @@ simple command is read-only only if:
   for git that means no `-C`/`-c`, no `--no-index`/`--output`/`--contents`/`--untracked`/
   `--ignore-revs-file` (abbreviations included), no `git config`, and only listing forms of
   `branch`/`tag`/`remote`/`stash`. Every word of a `git diff` is vetted like a file read: outside a
-  repository, or with a path outside the work tree, git compares plain files. `ps` takes listed option
-  forms only, never BSD `e` (environments).
+  repository, or with a path outside the work tree, git compares plain files (directories recursively,
+  so two paths with a directory among them ask). `ps` takes only forms procps parses the same way as
+  SysV and as BSD options (it re-parses everything as BSD when a SysV value fails): flag clusters, pid
+  lists and formats, never BSD `e` (environments).
 
 Every file the command reads (operands of content readers, `-f FILE` values, `< file` redirects) is vetted
 like a `read_file` path; once a pattern comes from `-e`/`-f`, every operand is a file. A glob is expanded
@@ -260,10 +262,13 @@ verdicts too. The bash tool also sets `safe.bareRepository=explicit` for git, so
 in a project can't make `git status` run its configured programs. A non-bare `.git` that came with the
 project (an archive rather than a clone) can carry config and hooks too, so a git command is read-only only
 after `tools/gitcheck.repository_ok` has read the configuration git would use: the repository's and that
-of every checked-out submodule, found through the index's gitlinks. Anything that runs a program (fsmonitor,
-filters other than Git LFS's, textconv/external diff, `post-index-change` hooks), includes, or a work tree
-outside the project makes git ask. The config parser follows git's grammar, and values are checked in both
+of every checked-out submodule, found through the index's gitlinks (parsed with the repository's object
+id length) and git's own discovery rules. It is an allowlist: every key must be one known to be inert
+(output settings, remote URLs, branch tracking, Git LFS's standard filter ...); anything else asks, and so
+does a `post-index-change` hook. The config parser follows git's grammar, and values are checked in both
 readings git versions use (git 2.43 turns whitespace inside a value into spaces; newer versions keep it).
+Words of a git command that name a secret (`git show HEAD:.env`) ask like `cat .env`. rein itself never
+runs git unasked: the system prompt's branch is read from `HEAD`.
 
 **Shell execution.** Each call runs bash (always bash: `$SHELL` only when it is bash, never zsh, whose `**/`
 and `=cmd` read the same text differently) with an `EXIT` trap that records the final working directory (it
@@ -274,8 +279,7 @@ the grace period kills it at once, and the kill is never abandoned. On Windows t
 next to `git.exe` or in the usual install locations, never the WSL launcher), started in a new process group
 and ended with `taskkill /T`, so its children die with it. Output is decoded as UTF-8, else in the system or
 OEM code page, with one codec for the head and tail of long output (a character may be split at a cut). The
-system prompt's git line runs git once per runtime, off the event loop, and only where
-`gitcheck.repository_ok` passes.
+system prompt's git line runs no git at all: the branch is read from `HEAD`.
 
 **Protected paths.** Writes into `.git/` (git config can run programs on `git status`), `.rein/` (config,
 hooks, permission grants) and `.mcp.json` (servers start at launch) carry a warning, which keeps

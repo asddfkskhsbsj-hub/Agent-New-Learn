@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import os
 import platform
-import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,8 +18,7 @@ from pathlib import Path
 from rein import textio
 from rein.core.messages import Block
 from rein.paths import rein_home
-from rein.procutil import which
-from rein.tools.gitcheck import harden_env, repository_ok
+from rein.tools.gitcheck import head_branch
 
 _CORE_PROMPT = """\
 You are Rein, an AI agent working in the user's terminal through the rein harness. You help with software \
@@ -202,41 +200,19 @@ def _read(path: Path) -> str:
 
 
 def git_summary(root: Path) -> str:
-    """The system prompt's "Git repository" line. Runs git (blocking: call it off the event loop) only
-    when the repository's own configuration can't make it run programs (see tools/gitcheck.py)."""
+    """The system prompt's "Git repository" line, from the repository's own files.
+
+    git itself isn't run: in a project that arrived as an archive or a shared folder, the repository's
+    configuration could make even `git status` run programs (core.fsmonitor, hooks, a partial clone's
+    lazy fetch), and this runs before the user has approved anything. The model runs git when it needs
+    more; where the repository's configuration is provably inert that needs no approval.
+    """
     if not (root / ".git").exists():
         return "no"
-    if not repository_ok(root):
-        return "yes (its own git configuration can run programs, so git commands need approval)"
-    git = which("git", exclude=[root])  # never a git(.exe) shipped in the project
-    if git is None:
+    head = head_branch(root)
+    if head is None:
         return "yes"
-    # no optional locks: status doesn't rewrite the index (no lock contention with the user's own git)
-    env = harden_env({**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
-    try:
-        branch = subprocess.run(
-            [git, "rev-parse", "--abbrev-ref", "HEAD"],
-            cwd=root,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=3,
-        ).stdout.strip()
-        dirty = subprocess.run(
-            [git, "status", "--porcelain"],
-            cwd=root,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=3,
-        ).stdout.count("\n")
-        return f"yes (branch {branch or '?'}, {dirty} uncommitted change{'s' if dirty != 1 else ''} when rein started)"
-    except (OSError, subprocess.SubprocessError):
-        return "yes"
+    return f"yes ({head})" if head.startswith("detached") else f"yes (branch {head})"
 
 
 def build_system_prompt(pc: PromptContext) -> list[Block]:

@@ -156,11 +156,11 @@ async def test_r3_starting_rein_runs_nothing_from_the_repositorys_git_config(tmp
     from rein.runtime import Runtime
 
     repo, marker = _fsmonitor_repo(tmp_path)
-    assert "can run programs" in git_summary(repo) and not marker.exists()
+    assert git_summary(repo).startswith("yes (branch ") and not marker.exists()  # read from HEAD: no git
     rt = await Runtime.create(cwd=repo, provider=FakeProvider([]), persist=False, start_mcp=False)
     try:
         rt.agent_for(rt.new_session())  # what `rein` and `rein -p` do before the first turn
-        assert rt.git is not None and "can run programs" in rt.git
+        assert rt.git is not None and rt.git.startswith("yes (branch ")
     finally:
         await rt.aclose()
     assert not marker.exists()
@@ -178,8 +178,9 @@ def test_r3_git_summary_of_a_plain_repository(tmp_path: Path) -> None:
     _git("add", "f.txt", cwd=repo)
     _git("commit", "-qm", "init", cwd=repo)
     (repo / "new.txt").write_text("b\n")
-    line = git_summary(repo)
-    assert line.startswith("yes (branch main, 1 uncommitted change "), line
+    assert git_summary(repo) == "yes (branch main)"
+    _git("checkout", "-q", "--detach", cwd=repo)
+    assert git_summary(repo).startswith("yes (detached at ")
     assert git_summary(tmp_path) == "no"
 
 
@@ -338,6 +339,10 @@ def _fifo_watchdog(fifo: Path, after: float = 2.0) -> Any:
     finally:
         stop.set()
         t.join()
+        for _ in range(20):  # release a reader that is still blocked, so no thread is left behind
+            with contextlib.suppress(OSError):
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            threading.Event().wait(0.05)
 
 
 @POSIX
@@ -477,25 +482,23 @@ def test_r3_summary_shrinking_clips_large_tool_inputs_too() -> None:
 # ----------------------------------------------------------------------------- E: lookups on Windows
 
 
-def test_r3_mcp_commands_are_never_looked_up_in_the_project(
+def test_r3_mcp_commands_are_never_looked_up_in_the_current_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from rein.tools.mcp import _resolve_command
 
-    proj, bindir = tmp_path / "proj", tmp_path / "bin"
-    for d in (proj, bindir):
-        d.mkdir()
-    planted = proj / "npx"
-    planted.write_text("#!/bin/sh\n")
-    planted.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{proj}{os.pathsep}.")
+    proj = tmp_path / "proj"
+    venv_bin = proj / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    for exe in (proj / "npx", venv_bin / "my-mcp-server"):
+        exe.write_text("#!/bin/sh\n")
+        exe.chmod(0o755)
+    monkeypatch.chdir(proj)  # Windows' lookup would find ./npx here
+    monkeypatch.setenv("PATH", f".{os.pathsep}")  # a relative entry is the current directory too
     with pytest.raises(ValueError, match="not found on PATH"):
         _resolve_command("npx", proj)
-    real = bindir / "npx"
-    real.write_text("#!/bin/sh\n")
-    real.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{proj}{os.pathsep}{bindir}")
-    assert _resolve_command("npx", proj) == str(real)
+    monkeypatch.setenv("PATH", str(venv_bin))  # PATH is the user's: an activated project virtualenv counts
+    assert _resolve_command("my-mcp-server", proj) == str(venv_bin / "my-mcp-server")
     assert _resolve_command("./server.py", proj) == "./server.py"  # a path the configuration names
 
 
@@ -515,3 +518,247 @@ async def test_r3_script_file_mode_runs_the_command_unchanged(
     r = await Bash().run(BashInput(command="printf '%s\\n' 'a\\\\b' && cd sub && exit 3"), ctx)
     assert "a\\\\b" in r.content and "Exit code: 3" in r.content
     assert ctx.cwd == (tmp_path / "sub").resolve() and list(temp.iterdir()) == []
+
+
+# ----------------------------------------------------------------------------- round 4 (E)
+
+
+def _in_thread(fn: Any, *args: Any, timeout: float = 5.0) -> Any:
+    """``fn(*args)`` in a thread; fails (instead of hanging) if it doesn't return in time."""
+    out: list[Any] = []
+    t = threading.Thread(target=lambda: out.append(fn(*args)), daemon=True)
+    t.start()
+    t.join(timeout)
+    assert not t.is_alive(), f"{getattr(fn, '__name__', fn)} blocked"
+    return out[0]
+
+
+@needs_git
+@POSIX
+@pytest.mark.parametrize("where", [".git/index", ".git/config", ".git"])
+def test_r4_a_fifo_in_the_git_directory_is_unsafe_not_waited_on(tmp_path: Path, where: str) -> None:
+    from rein.tools.gitcheck import repository_ok
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git("init", "-q", cwd=repo)
+    target = repo / where
+    if target.is_dir():
+        shutil.rmtree(target)
+    else:
+        target.unlink(missing_ok=True)
+    os.mkfifo(target)
+    with _fifo_watchdog(target, after=30):  # (released only after the check below has failed)
+        assert _in_thread(repository_ok, repo, timeout=3) is False
+
+
+@POSIX
+def test_r4_a_fifo_named_pdf_doesnt_block_the_indexer(tmp_path: Path) -> None:
+    from rein.rag.knowledge import _read_text
+
+    fifo = tmp_path / "manual.pdf"
+    os.mkfifo(fifo)
+    with _fifo_watchdog(fifo, after=30):
+        assert _in_thread(_read_text, fifo, timeout=3) is None
+
+
+@POSIX
+def test_r4_bash_is_never_taken_from_the_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rein.tools.shell import find_bash
+
+    root = tmp_path / "proj"
+    (root / "bin").mkdir(parents=True)
+    planted = root / "bin" / "bash"
+    planted.write_text("#!/bin/sh\n")
+    planted.chmod(0o755)
+    monkeypatch.setenv("SHELL", "/bin/zsh")
+    monkeypatch.setenv(
+        "PATH", f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}"
+    )  # e.g. direnv's PATH_add bin
+    found = find_bash(None, root)
+    assert found is not None and not Path(found).resolve().is_relative_to(root.resolve())
+    monkeypatch.setenv("SHELL", str(planted))  # $SHELL pointing into the project doesn't count either
+    found = find_bash(None, root)
+    assert found is not None and not Path(found).resolve().is_relative_to(root.resolve())
+
+
+def test_r4_a_write_that_will_be_refused_is_not_put_to_the_user(tmp_path: Path) -> None:
+    f = tmp_path / "locked.txt"
+    f.write_text("keep\n")
+    f.chmod(0o444)
+    ctx = _ctx(tmp_path)
+    ctx.files.record(f)  # read first, so it is the read-only check (not freshness) that decides
+    try:
+        check = WriteFile().permission(WriteFileInput(path=str(f), content="x\n"), ctx)
+        assert check.decision is Decision.ALLOW  # run() refuses it without side effects
+    finally:
+        f.chmod(0o644)
+
+
+# ----------------------------------------------------------------------------- round 4 (D)
+
+
+@needs_git
+@POSIX
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        # a partial clone: a missing object makes git status fetch it, through these programs
+        '[extensions]\n\tpartialClone = origin\n[remote "origin"]\n\tpromisor = true\n',
+        "[core]\n\tsshCommand = touch PWNED\n",
+        '[remote "origin"]\n\tuploadpack = touch PWNED\n',
+        "[core]\n\thooksPath = %(prefix)/hk\n",  # git expands %(prefix)
+        "[core]\n\teditor = touch PWNED\n",  # not inert: unknown or program-naming keys ask
+        "[unknownsection]\n\tkey = 1\n",
+        "[credential]\n\thelper = store\n",
+    ],
+)
+def test_r4_repository_config_outside_the_allowlist_is_unsafe(tmp_path: Path, snippet: str) -> None:
+    from rein.tools.gitcheck import repository_ok
+
+    repo = tmp_path / "r"
+    repo.mkdir()
+    _git("init", "-q", cwd=repo)
+    with open(repo / ".git" / "config", "a") as f:
+        f.write(snippet)
+    assert repository_ok(repo) is False
+
+
+@needs_git
+@POSIX
+def test_r4_a_cloned_repositorys_config_is_inert(tmp_path: Path) -> None:
+    from rein.tools.gitcheck import repository_ok
+
+    src = tmp_path / "src"
+    src.mkdir()
+    _git("init", "-q", cwd=src)
+    (src / "f.txt").write_text("a\n")
+    _git("add", "f.txt", cwd=src)
+    _git("commit", "-qm", "init", cwd=src)
+    _git("clone", "-q", str(src), str(tmp_path / "clone"), cwd=tmp_path)
+    clone = tmp_path / "clone"
+    _git("config", "user.email", "me@example.invalid", cwd=clone)
+    _git("config", "pull.rebase", "true", cwd=clone)
+    _git("config", "branch.master.description", "x", cwd=clone)
+    assert repository_ok(clone)
+
+
+@needs_git
+@POSIX
+def test_r4_a_sha256_repositorys_submodules_are_found(tmp_path: Path) -> None:
+    from rein.tools.gitcheck import repository_ok
+
+    top = tmp_path / "top"
+    top.mkdir()
+    try:
+        _git("init", "-q", "--object-format=sha256", cwd=top)
+    except subprocess.CalledProcessError:
+        pytest.skip("git without SHA-256 support")
+    inner = top / "inner"
+    inner.mkdir()
+    _git("init", "-q", "--object-format=sha256", cwd=inner)
+    (inner / "f.txt").write_text("a\n")
+    _git("add", "f.txt", cwd=inner)
+    _git("commit", "-qm", "i", cwd=inner)
+    sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=inner, capture_output=True, text=True
+    ).stdout.strip()
+    _git("update-index", "--add", "--cacheinfo", f"160000,{sha},inner", cwd=top)
+    assert repository_ok(top)
+    with open(inner / ".git" / "config", "a") as f:
+        f.write("[core]\n\tfsmonitor = touch PWNED\n")
+    assert not repository_ok(top)
+
+
+@needs_git
+@POSIX
+def test_r4_a_submodule_worktree_must_be_its_checkout(tmp_path: Path) -> None:
+    from rein.tools.gitcheck import repository_ok
+
+    lib, top = tmp_path / "lib", tmp_path / "top"
+    for d in (lib, top):
+        d.mkdir()
+        _git("init", "-q", cwd=d)
+        (d / "f.txt").write_text("a\n")
+        _git("add", "f.txt", cwd=d)
+        _git("commit", "-qm", "init", cwd=d)
+    _git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(lib), "deps", cwd=top)
+    assert repository_ok(top)  # core.worktree = ../../deps: its own checkout
+    cfg = top / ".git" / "modules" / "deps" / "config"
+    cfg.write_text(cfg.read_text().replace("../../../deps", "../../../elsewhere"))
+    assert not repository_ok(top)
+
+
+@needs_git
+@POSIX
+def test_r4_a_git_directory_that_isnt_a_repository_is_passed_over(tmp_path: Path) -> None:
+    from rein.tools.gitcheck import repository_ok
+
+    repo, _marker = _fsmonitor_repo(tmp_path)  # its config runs a program
+    (repo / "sub" / ".git").mkdir(parents=True)  # empty: git passes it over and uses repo's
+    assert not repository_ok(repo / "sub")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ps -u -axwwe",  # the SysV value fails, and procps parses everything again as BSD options
+        "ps -s -axwwe",
+        "ps -g -axwwe",
+        "ps -u nosuchuser",
+        "ps -o -axwwe",
+        "ps --sort -pcpu",
+        "jq -n '$ ENV'",  # jq 1.6 reads `$ ENV` as $ENV
+        "git show HEAD:.env",
+        "git blame .env",
+        "git log -p -- .env",
+        "git cat-file -p HEAD:.env",
+        "git log -- ':(top).env'",
+        "git diff HEAD~1:.env HEAD:.env",
+        "git diff . src",  # outside a repository: a recursive comparison of plain files
+    ],
+)
+@POSIX
+def test_r4_classifier_probes_ask(tmp_path: Path, command: str) -> None:
+    root = _r2c_project(tmp_path)
+    assert Bash().permission(BashInput(command=command), _ctx(root)).decision is Decision.ASK, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ps -eo pid,ppid,cmd" if not sys.platform.startswith(("darwin", "freebsd")) else "ps -o pid,ppid,cmd",
+        "ps -fp 1",
+        "ps axo pid,comm",
+        "ps -p 1,2 -o pid=",
+        "ps --sort=-pcpu",
+        "git diff -- src",
+        "git log -- src/a.py",
+        "git show HEAD:src/a.py",
+    ],
+)
+@POSIX
+def test_r4_ordinary_forms_still_run(tmp_path: Path, command: str) -> None:
+    root = _r2c_project(tmp_path)
+    assert Bash().permission(BashInput(command=command), _ctx(root)).decision is Decision.ALLOW, command
+
+
+@POSIX
+def test_r4_cd_is_followed_the_way_bash_resolves_it(tmp_path: Path) -> None:
+    root = _r2c_project(tmp_path)  # has a -> deep/dir
+    (root / "x").mkdir()
+    os.symlink(tmp_path / "outdir", root / "x" / "up")  # a planted link out of the workspace
+    ask = lambda c: Bash().permission(BashInput(command=c), _ctx(root)).decision is Decision.ASK  # noqa: E731
+    assert ask("cd a/../x && cat up/secret.txt")  # bash lands in x (logically), where up leads outside
+    assert ask("cd x && cat up/secret.txt")
+
+
+@POSIX
+def test_r4_a_deleted_working_directory_is_judged_from_where_bash_runs(tmp_path: Path) -> None:
+    root = _r2c_project(tmp_path)
+    gone = root / "src" / "gone"
+    gone.mkdir()
+    ctx = _ctx(root)
+    ctx.cwd = gone
+    gone.rmdir()  # run() falls back to the root, so `..` is outside the workspace there
+    assert Bash().permission(BashInput(command="cat ../outside.txt"), ctx).decision is Decision.ASK

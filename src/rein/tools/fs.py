@@ -244,7 +244,7 @@ class ReadFile(Tool):
             )
         if suffix == ".pdf":
             return await asyncio.to_thread(self._pdf, p)
-        with open(p, "rb") as f:
+        with textio.open_regular(p) as f:
             if _is_binary(f.read(8192)):
                 return error(f"{p.name} looks like a binary file; not reading it as text.")
         start = max(1, args.offset or 1)
@@ -386,8 +386,8 @@ class WriteFile(Tool):
 
     def permission(self, args: WriteFileInput, ctx: ToolContext) -> PermissionCheck:
         p = ctx.resolve(args.path)
-        if p.is_file() and ctx.files.check_fresh(p):
-            return PermissionCheck(Decision.ALLOW)  # will fail the freshness check without side effects
+        if (p.is_file() and ctx.files.check_fresh(p)) or (p.exists() and _write_problem(p)):
+            return PermissionCheck(Decision.ALLOW)  # run() refuses it without side effects
         old = read_exact(p) if p.is_file() else ""
         diff, a, r = _diff(old, args.content, display_path(p, ctx.root))
         verb = "Overwrite" if p.exists() else "Create"
@@ -810,7 +810,7 @@ class Grep(Tool):
                 st = f.stat()
                 if not stat.S_ISREG(st.st_mode) or (f != base and st.st_size > GREP_PY_MAX_FILE_BYTES):
                     continue  # (a FIFO would block the search until someone writes to it)
-                with open(f, "rb") as fh:
+                with textio.open_regular(f) as fh:
                     if _is_binary(fh.read(4096)):
                         continue
                 text = textio.printable(textio.read_text(f).text).splitlines()

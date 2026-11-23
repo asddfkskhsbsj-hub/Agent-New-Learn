@@ -518,7 +518,7 @@ _FIND_FLAG = {
 # "harmless" variable: unquoted, bash splits and globs its value (see the lexer notes).
 _BENIGN_VARS = {"?"}
 _EXPANSION = re.compile(r"\$(\{|\(|\[|'|\"|[A-Za-z_][A-Za-z0-9_]*|[0-9!@*#?$-])")
-_JQ_UNSAFE = re.compile(r"(?<![\w.])env\b|\$ENV\b|\binput_filename\b|\bimport\b|\binclude\b|\$__prog")
+_JQ_UNSAFE = re.compile(r"(?<![\w.])(?:env|ENV)\b|\binput_filename\b|\bimport\b|\binclude\b|\$__prog")
 _BRACE_EXPANSION = re.compile(r"\{[^{}]*(?:,|\.\.)[^{}]*\}")
 _MAX_GLOB_MATCHES = 1000
 
@@ -767,6 +767,30 @@ def _git_read_only(args: list[str]) -> bool:
     return True
 
 
+def _git_words_ok(args: list[str], cwds: Sequence[Path]) -> bool:
+    """Words of any read-only git command: none may name a secret file, in a pathspec or the path half of
+    ``REV:path`` (``git show HEAD:.env``, ``git blame .env``). A committed secret is in every clone of
+    the repository, but reading it still needs the same approval as ``cat .env``.
+
+    For ``git diff``: two paths with a directory among them are compared recursively, file by file, when
+    git falls back to plain files (outside a repository, or one git won't use): ``git diff . src`` prints
+    every file that exists on one side only.
+    """
+    words = [a for a in args if not a.startswith("-")]
+    for w in words:
+        names = [w, w.split(":", 1)[1] if ":" in w else ""]
+        names.append(re.sub(r"^:(?:\([^)]*\)|[/!^]+)?", "", w))  # pathspec magic: :(top).env, :/.env
+        if any(n and looks_secret(n) for n in names):
+            return False
+    if words and words[0] == "diff":
+        found = [
+            p for w in words[1:] if (p := expand_user(w)) is not None and any((c / p).exists() for c in cwds)
+        ]
+        if len(found) >= 2 and any((c / f).is_dir() for f in found for c in cwds):
+            return False
+    return True
+
+
 def _git_diff_paths(args: list[str]) -> list[str]:
     """Words of a ``git diff`` that git may open as plain files.
 
@@ -779,32 +803,72 @@ def _git_diff_paths(args: list[str]) -> list[str]:
     return words[1:] if words and words[0] == "diff" else []
 
 
-_PS_FLAGS = set("AadfFHjlLMNTwy")  # UNIX options without a value (no u: `-aux` falls back to BSD aux)
+# ps: procps parses dash options the SysV way, and when that fails (a user list naming no user, for one)
+# it parses every argument again as BSD options, where `e` prints each process's environment. So only
+# forms that parse the same way in both modes are accepted: flag clusters, pid lists and output
+# formats, never a user, group or session list, and never BSD `e`.
+_PS_FLAGS = set("AadfFHjlLMNTwy")  # SysV flags without a value (no u or x: `-aux` falls back to BSD)
 if not sys.platform.startswith(("darwin", "freebsd", "openbsd", "netbsd")):
     _PS_FLAGS.add("e")  # procps and MSYS: every process. On macOS and the BSDs -e prints environments.
-_PS_VALUE = {
-    "-p", "-q", "-u", "-U", "-g", "-G", "-o", "-O", "-C", "-t", "-s", "-k",
-    "--pid", "--ppid", "--quick-pid", "--user", "--User", "--group", "--Group", "--sid", "--tty",
-    "--format", "--sort", "--cols", "--columns", "--width", "--lines", "--rows",
-}  # fmt: skip
-_PS_LONG = {"--forest", "--no-headers", "--no-heading", "--headers", "--cumulative", "--deselect", "--help"}
-_PS_BSD = re.compile(r"[aAxuwrfjlvsXSTch]+")  # BSD options, without e (it prints every environment)
+_PS_BSD_FLAGS = set("aAxuwrfjlvsXSTch")  # BSD flags, without e
+_PS_PIDS = re.compile(r"[0-9]+(?:,[0-9]+)*")
+_PS_FORMAT = re.compile(r"[A-Za-z][A-Za-z0-9_:=%+.,]*(?:[ ,][A-Za-z][A-Za-z0-9_:=%+.,]*)*")
+_PS_SORT = re.compile(r"[-+]?[A-Za-z_]+(?:,[-+]?[A-Za-z_]+)*")
+_PS_VALUE = {"o": _PS_FORMAT, "O": _PS_FORMAT, "p": _PS_PIDS, "q": _PS_PIDS}  # SysV: -o FMT, -p PIDS ...
+_PS_BSD_VALUE = {"o": _PS_FORMAT, "O": _PS_FORMAT, "p": _PS_PIDS}  # BSD: o FMT, p PIDS (as last letter)
+_PS_LONG_VALUE = {"--pid": _PS_PIDS, "--ppid": _PS_PIDS, "--quick-pid": _PS_PIDS, "--format": _PS_FORMAT}
+_PS_LONG = {"--forest", "--no-headers", "--no-heading", "--headers", "--cumulative", "--deselect"}
 
 
 def _ps_read_only(args: list[str]) -> bool:
     i = 0
     while i < len(args):
         a = args[i]
-        name, eq, _ = a.partition("=")
-        if name in _PS_VALUE:  # a value of its own: never parsed as options
-            i += 1 if eq else 2
-            if i > len(args):
+        if a.startswith("--"):
+            name, eq, value = a.partition("=")
+            if a in _PS_LONG:
+                i += 1
+                continue
+            if name == "--sort":  # (only attached: a separate value may start with -)
+                if not (eq and _PS_SORT.fullmatch(value)):
+                    return False
+                i += 1
+                continue
+            rx = _PS_LONG_VALUE.get(name)
+            if rx is None:
                 return False
-            continue
-        if a in _PS_LONG or (len(a) > 1 and a[0] == "-" and set(a[1:]) <= _PS_FLAGS) or _PS_BSD.fullmatch(a):
+            if not eq:
+                i += 1
+                if i >= len(args):
+                    return False
+                value = args[i]
+            if not rx.fullmatch(value):
+                return False
             i += 1
             continue
-        return False
+        dash = a.startswith("-") and len(a) > 1
+        letters = a[1:] if dash else a
+        flags, values = (_PS_FLAGS, _PS_VALUE) if dash else (_PS_BSD_FLAGS, _PS_BSD_VALUE)
+        if not letters:
+            return False
+        k = 0
+        while k < len(letters) and letters[k] in flags:
+            k += 1
+        if k < len(letters):  # a value option: the rest of the word (SysV only), else the next word
+            rx = values.get(letters[k])
+            if rx is None:
+                return False
+            value = letters[k + 1 :]
+            if value and not dash:
+                return False
+            if not value:
+                i += 1
+                if i >= len(args):
+                    return False
+                value = args[i]
+            if not rx.fullmatch(value):  # (never a word that starts with -)
+                return False
+        i += 1
     return True
 
 
@@ -894,6 +958,7 @@ def is_read_only(
             not any(w.glob for w in sc.words)
             and _git_read_only(args)
             and all(repository_ok(c) for c in cwds)
+            and _git_words_ok(args, cwds)
             and all(
                 vet_operand(a, cwds, path_ok, glob=False, to_native=to_native) for a in _git_diff_paths(args)
             )
@@ -997,7 +1062,8 @@ def unsafe_parts(
             if dest is None or not all(inside(d) for d in [*new, *logical]):
                 unsafe.append(texts)  # `cd`, `cd -`, `cd $HOME`, `cd ~-`, `cd */`, or outside the workspace
                 continue
-            cwds = list(dict.fromkeys([*cwds, *(d.resolve() for d in new)]))
+            # bash's cd lands on the logical path (`a/../x` is x, whatever a links to): judge from there
+            cwds = list(dict.fromkeys([*cwds, *(d.resolve() for d in new), *(d.resolve() for d in logical)]))
             continue
         if not is_read_only(sc, path_ok, cwds, program_ok=program_ok, to_native=to_native):
             unsafe.append(texts)
