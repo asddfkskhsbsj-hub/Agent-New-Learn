@@ -26,11 +26,12 @@ from rein.core.messages import Block, blocks, text_block
 from rein.core.permissions import ApprovalRequest, ApprovalResponse
 from rein.core.session import Session
 from rein.models import get_model
-from rein.paths import display_path
+from rein.paths import display_path, expand_user, is_within
 from rein.providers import route
 from rein.runtime import Runtime
-from rein.tools.fs import IMAGE_TYPES
+from rein.tools.fs import IMAGE_TYPES, workspace_roots
 from rein.tools.shell import Bash, BashInput
+from rein.tools.walk import looks_secret
 from rein.ui.commands import Command, all_commands
 from rein.ui.keys import KeyWatcher
 from rein.ui.prompt import PromptUI
@@ -180,27 +181,45 @@ class ReinApp:
         body = Text("> ", style="muted") + Text(text)
         self.console.print(Padding(body, (0, 1), style="user", expand=True))
 
-    async def submit(self, text: str, *, display: bool = True) -> None:
+    async def submit(self, text: str, *, display: bool = True, check_mentions: bool = False) -> None:
+        """Send a user message. ``check_mentions``: the text isn't the user's own (a project's prompt
+        template), so its @mentions attach only what read_file could read without asking."""
         if display:
             self.echo_user(text)
-        content = self.expand_mentions(text)
+        content = self.expand_mentions(text, checked=check_mentions)
         await self.run_turn(self.agent.run(content))
         self.rt.after_turn(self.agent)
 
-    def expand_mentions(self, text: str) -> list[Block]:
+    def expand_mentions(self, text: str, *, checked: bool = False) -> list[Block]:
         attached: list[Block] = []
+        roots = workspace_roots(self.rt.root, self.rt.settings)
         for m in _MENTION.finditer(text):
             raw = m.group(1).rstrip(".,;:!?)")
-            p = (self.agent.shared.get("cwd", self.rt.root) / raw).expanduser().resolve()
+            q = expand_user(raw)  # before joining: `@~/notes.md` is in the home directory
+            if q is None:
+                continue
+            p = (q if q.is_absolute() else self.agent.shared.get("cwd", self.rt.root) / q).resolve()
             if not p.exists():
                 continue
             rel = display_path(p, self.rt.root)
+            if checked and (
+                (self.rt.settings.permissions.protect_secrets and looks_secret(p))
+                or not any(is_within(p, r) for r in roots)
+            ):
+                self.console.print(
+                    Text(f"  {ELBOW}  not attached: {rel} (outside the project, or a secret)", style="warn")
+                )
+                continue
             if p.is_dir():
                 names = sorted(c.name + ("/" if c.is_dir() else "") for c in p.iterdir())[:300]
                 attached.append(
                     text_block(f'<directory path="{rel}">\n' + "\n".join(names) + "\n</directory>")
                 )
                 self.console.print(Text(f"  {ELBOW}  listed {rel}/", style="dim"))
+            elif not p.is_file():
+                self.console.print(
+                    Text(f"  {ELBOW}  not attached: {rel} is not a regular file", style="warn")
+                )
             elif p.suffix.lower() in IMAGE_TYPES and p.stat().st_size < 5_000_000:
                 attached.append(
                     {
@@ -214,7 +233,7 @@ class ReinApp:
                 )
                 self.console.print(Text(f"  {ELBOW}  attached image {rel}", style="dim"))
             else:
-                with open(p, "rb") as f:
+                with textio.open_regular(p) as f:
                     if textio.looks_binary(f.read(8192)):
                         self.console.print(
                             Text(f"  {ELBOW}  not attached: {rel} is a binary file", style="warn")

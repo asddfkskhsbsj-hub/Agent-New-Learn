@@ -26,6 +26,7 @@ import itertools
 import os
 import re
 import shlex
+import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -106,9 +107,13 @@ def fragments(command: str) -> list[str]:
 #
 # Accepted: words of plain characters, '...' (literal), "..." without $, ` or backslash, the operators
 # && || | ; and the redirections >/dev/null 2>/dev/null &>/dev/null 2>&1 >&2 <file. Unquoted * ? are
-# globs and a leading ~ is a tilde expansion (both resolved and vetted later); unquoted $NAME is kept
-# (and $?, the last exit status) for the classifier to judge. Rejected: control characters (newline, CR...),
-# unquoted # ( ) { } [ ] ` \ !, $ in any other form, a lone &, |&, ;;, heredocs and every other redirection.
+# globs and a leading ~ is a tilde expansion (both resolved and vetted later); $? (the last exit status:
+# digits) is the only expansion. Rejected: control characters (newline, CR...), unquoted # ( ) { } [ ] ` \ !,
+# $ in any other form, a lone &, |&, ;;, heredocs and every other redirection.
+#
+# No $NAME, not even $HOME or $PWD: bash splits an unquoted expansion into words and globs them, so its
+# value decides how many arguments, and which options, the program gets (in a directory named
+# `w -Osh`, `git grep -e $PWD` runs `git grep -e /…/w -Osh`, and -O runs a program).
 
 
 @dataclass(slots=True)
@@ -131,7 +136,7 @@ class Simple:
 
 
 _PLAIN_REJECT = set("#(){}[]`\\!")
-_VAR = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\?)")
+_VAR = re.compile(r"\$\?")
 
 
 def lex(command: str) -> list[Simple] | None:
@@ -196,7 +201,7 @@ def lex(command: str) -> list[Simple] | None:
         elif c == "$":
             m = _VAR.match(command, i)
             if m is None:
-                return None  # ${...}, $(...), $'...', $"...", $1, $$ ...
+                return None  # $NAME, ${...}, $(...), $'...', $"...", $1, $$ ...
             buf = [*(buf or []), m.group(0)]
             var = True
             i = m.end()
@@ -509,24 +514,11 @@ _FIND_FLAG = {
     "-noignore_readdir_race", "-nowarn", "-warn", "-L", "-P", "-H",
 }  # fmt: skip
 
-# $name expansions that only print harmless values (everything else may leak a secret or, through
-# ${x@P}, ${!x} or array subscripts, run code).
-_BENIGN_VARS = {
-    "?",  # the last exit status: digits
-    "HOME",
-    "PWD",
-    "OLDPWD",
-    "USER",
-    "LOGNAME",
-    "SHELL",
-    "LANG",
-    "TERM",
-    "TMPDIR",
-    "PATH",
-    "HOSTNAME",
-}
+# Expansions whose value is harmless wherever it lands: $? is digits. Any $NAME is not, even a
+# "harmless" variable: unquoted, bash splits and globs its value (see the lexer notes).
+_BENIGN_VARS = {"?"}
 _EXPANSION = re.compile(r"\$(\{|\(|\[|'|\"|[A-Za-z_][A-Za-z0-9_]*|[0-9!@*#?$-])")
-_JQ_UNSAFE = re.compile(r"(?<![\w.])env\b|\binput_filename\b|\bimport\b|\binclude\b|\$__prog")
+_JQ_UNSAFE = re.compile(r"(?<![\w.])env\b|\$ENV\b|\binput_filename\b|\bimport\b|\binclude\b|\$__prog")
 _BRACE_EXPANSION = re.compile(r"\{[^{}]*(?:,|\.\.)[^{}]*\}")
 _MAX_GLOB_MATCHES = 1000
 
@@ -775,6 +767,47 @@ def _git_read_only(args: list[str]) -> bool:
     return True
 
 
+def _git_diff_paths(args: list[str]) -> list[str]:
+    """Words of a ``git diff`` that git may open as plain files.
+
+    Outside a repository (or one git refuses as unsafe, such as a checkout owned by another user), and
+    whenever a path lies outside the work tree, ``git diff A B`` compares the files themselves, as if
+    --no-index were given: ``git diff /dev/null .env`` prints .env. So every word that isn't an option
+    is vetted like a file ``cat`` would read; a revision such as ``HEAD~1`` or ``main`` passes that too.
+    """
+    words = [a for a in args if not a.startswith("-")]
+    return words[1:] if words and words[0] == "diff" else []
+
+
+_PS_FLAGS = set("AadfFHjlLMNTwy")  # UNIX options without a value (no u: `-aux` falls back to BSD aux)
+if not sys.platform.startswith(("darwin", "freebsd", "openbsd", "netbsd")):
+    _PS_FLAGS.add("e")  # procps and MSYS: every process. On macOS and the BSDs -e prints environments.
+_PS_VALUE = {
+    "-p", "-q", "-u", "-U", "-g", "-G", "-o", "-O", "-C", "-t", "-s", "-k",
+    "--pid", "--ppid", "--quick-pid", "--user", "--User", "--group", "--Group", "--sid", "--tty",
+    "--format", "--sort", "--cols", "--columns", "--width", "--lines", "--rows",
+}  # fmt: skip
+_PS_LONG = {"--forest", "--no-headers", "--no-heading", "--headers", "--cumulative", "--deselect", "--help"}
+_PS_BSD = re.compile(r"[aAxuwrfjlvsXSTch]+")  # BSD options, without e (it prints every environment)
+
+
+def _ps_read_only(args: list[str]) -> bool:
+    i = 0
+    while i < len(args):
+        a = args[i]
+        name, eq, _ = a.partition("=")
+        if name in _PS_VALUE:  # a value of its own: never parsed as options
+            i += 1 if eq else 2
+            if i > len(args):
+                return False
+            continue
+        if a in _PS_LONG or (len(a) > 1 and a[0] == "-" and set(a[1:]) <= _PS_FLAGS) or _PS_BSD.fullmatch(a):
+            i += 1
+            continue
+        return False
+    return True
+
+
 def _find_read_only(args: list[str]) -> bool:
     i = 0
     while i < len(args):
@@ -831,6 +864,7 @@ def is_read_only(
     working directory, or every directory it may be after an earlier ``cd``; ``program_ok`` vets
     where the program resolves (default: found on PATH, outside the working directory).
     """
+    lexed = isinstance(tokens, Simple)
     sc = tokens if isinstance(tokens, Simple) else _simple_from_tokens(tokens)
     cwds = [Path.cwd()] if cwd is None else ([cwd] if isinstance(cwd, Path) else list(cwd))
     if not sc.words or sc.writes or sc.redirect_first:
@@ -839,12 +873,16 @@ def is_read_only(
     prog, args = texts[0], texts[1:]
     if any(c in prog for c in "=/\\$") or sc.words[0].glob:
         return False  # VAR=value prefixes; a path such as tools/cat can be a program shipped by the repo
-    if any(has_expansion(t) for t in texts):
+    if lexed:  # the lexer leaves only $? unexpanded; '$x' in quotes is the literal text the program gets
+        if any(w.var and has_expansion(w.text) for w in sc.words):
+            return False
+    elif any(has_expansion(t) for t in texts):
         return False  # ${x@P}, ${!x}, $_ ... can run code or print secrets
     if not all(vet_operand(t, cwds, path_ok, glob=False, to_native=to_native) for t in sc.inputs):
         return False  # cat < .env
     if prog == "cd":  # the directory change itself is harmless; unsafe_parts follows where it leads
-        return len([a for a in args if not a.startswith("-")]) <= 1
+        # (only a cd without redirections: `cd / <file` changes directory just the same, unfollowed)
+        return not sc.inputs and len([a for a in args if not a.startswith("-")]) <= 1
     if prog not in BUILTINS:
         ok = program_ok or (
             lambda n: (p := resolve_program(n, cwds[0])) is not None and not is_within(p, cwds[0])
@@ -853,7 +891,12 @@ def is_read_only(
             return False
     if prog == "git":  # (a repository's own config can make even `git status` run programs)
         return (
-            not any(w.glob for w in sc.words) and _git_read_only(args) and all(repository_ok(c) for c in cwds)
+            not any(w.glob for w in sc.words)
+            and _git_read_only(args)
+            and all(repository_ok(c) for c in cwds)
+            and all(
+                vet_operand(a, cwds, path_ok, glob=False, to_native=to_native) for a in _git_diff_paths(args)
+            )
         )
     if prog == "find":
         return _find_read_only(args)  # its operands are start points and patterns: names only
@@ -862,7 +905,7 @@ def is_read_only(
     if prog in ("test", "["):
         return "-v" not in args and "-R" not in args  # -v evaluates array subscripts
     if prog == "ps":
-        return not any(not a.startswith("-") and "e" in a for a in args)  # BSD `ps e` prints environments
+        return _ps_read_only(args)
     spec = SPECS.get(prog)
     if spec is None:
         return False

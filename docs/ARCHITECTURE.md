@@ -233,13 +233,16 @@ simple command is read-only only if:
 
 - its program is a bare name that resolves through `PATH` (in order, as bash would) to an executable
   outside the workspace, or is a builtin;
-- no token holds an expansion it can't evaluate (`${…}`, `$name` other than a few harmless variables,
-  `$'…'`), since `${x@P}`, `${!x}` and array subscripts can run code;
+- it holds no expansion but `$?`: the lexer refuses `$NAME` altogether, because bash splits and globs an
+  unquoted expansion (`$PWD` is a directory name the repository chooses, and its words can become
+  options), and `${x@P}`, `${!x}` or array subscripts can run code. A quoted `'$x'` is literal;
 - every option is listed for that command in `SPECS`. An unknown option, or an abbreviation of a known one
   (getopt accepts `--in` for `--in-place`), means "ask". `git`, `find` and `date` have their own parsers:
   for git that means no `-C`/`-c`, no `--no-index`/`--output`/`--contents`/`--untracked`/
   `--ignore-revs-file` (abbreviations included), no `git config`, and only listing forms of
-  `branch`/`tag`/`remote`/`stash`.
+  `branch`/`tag`/`remote`/`stash`. Every word of a `git diff` is vetted like a file read: outside a
+  repository, or with a path outside the work tree, git compares plain files. `ps` takes listed option
+  forms only, never BSD `e` (environments).
 
 Every file the command reads (operands of content readers, `-f FILE` values, `< file` redirects) is vetted
 like a `read_file` path; once a pattern comes from `-e`/`-f`, every operand is a file. A glob is expanded
@@ -262,12 +265,17 @@ filters other than Git LFS's, textconv/external diff, `post-index-change` hooks)
 outside the project makes git ask. The config parser follows git's grammar, and values are checked in both
 readings git versions use (git 2.43 turns whitespace inside a value into spaces; newer versions keep it).
 
-**Shell execution.** Each call runs `bash -c` with an `EXIT` trap that records the final working directory
-(it fires after `exit N` too, and keeps the exit status). On POSIX the child gets its own session and the
-process group is terminated on timeout or interrupt; on Windows the shell is Git Bash (found next to
-`git.exe` or in the usual install locations, never the WSL launcher), started in a new process group and
-ended with `taskkill /T`, so its children die with it. Output is decoded as UTF-8, else in the system or OEM
-code page.
+**Shell execution.** Each call runs bash (always bash: `$SHELL` only when it is bash, never zsh, whose `**/`
+and `=cmd` read the same text differently) with an `EXIT` trap that records the final working directory (it
+fires after `exit N` too, and keeps the exit status). The script goes in through `-c` on POSIX and through a
+file on Windows, where Git Bash's Cygwin command-line parsing would turn `\\` into `\`. On POSIX the child
+gets its own session and the process group is terminated on timeout or interrupt; a second interrupt during
+the grace period kills it at once, and the kill is never abandoned. On Windows the shell is Git Bash (found
+next to `git.exe` or in the usual install locations, never the WSL launcher), started in a new process group
+and ended with `taskkill /T`, so its children die with it. Output is decoded as UTF-8, else in the system or
+OEM code page, with one codec for the head and tail of long output (a character may be split at a cut). The
+system prompt's git line runs git once per runtime, off the event loop, and only where
+`gitcheck.repository_ok` passes.
 
 **Protected paths.** Writes into `.git/` (git config can run programs on `git status`), `.rein/` (config,
 hooks, permission grants) and `.mcp.json` (servers start at launch) carry a warning, which keeps

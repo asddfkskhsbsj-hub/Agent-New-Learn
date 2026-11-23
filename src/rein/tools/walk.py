@@ -37,15 +37,24 @@ SECRET_ALLOW = {".env.example", ".env.sample", ".env.template"}
 SECRET_DIRS = {".ssh", ".aws", ".gnupg", ".kube", ".docker"}
 
 
+def windows_names(part: str) -> set[str]:
+    """``part`` (lowercased) and the name Windows opens for it: trailing dots and spaces are dropped,
+    and ``name:stream`` is an NTFS stream of ``name`` (``.env::$DATA`` is .env itself)."""
+    low = part.lower()
+    return {low, low.split(":", 1)[0].rstrip(" .") or low}
+
+
+def _secret_name(name: str) -> bool:
+    return name not in SECRET_ALLOW and any(fnmatch.fnmatchcase(name, pat) for pat in SECRET_PATTERNS)
+
+
 def looks_secret(p: PurePath | str) -> bool:
-    """Whether a path names a credentials file. Case-insensitive: ``.ENV`` is ``.env`` on Windows/macOS."""
+    """Whether a path names a credentials file. Case-insensitive (``.ENV`` is ``.env`` on Windows and
+    macOS), and every spelling Windows resolves to the same file counts (``.env.``, ``.env ``)."""
     path = PurePath(p)
-    name = path.name.lower()
-    if name in SECRET_ALLOW:
-        return False
-    if any(fnmatch.fnmatchcase(name, pat) for pat in SECRET_PATTERNS):
+    if any(_secret_name(n) for n in windows_names(path.name)):
         return True
-    return bool(SECRET_DIRS & {part.lower() for part in path.parts})
+    return bool(SECRET_DIRS & {n for part in path.parts for n in windows_names(part)})
 
 
 ALWAYS_SKIP_DIRS = {

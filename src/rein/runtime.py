@@ -18,7 +18,13 @@ from rein.core.agent import Agent, Approver
 from rein.core.hooks import HookManager
 from rein.core.messages import user_message
 from rein.core.permissions import PermissionEngine
-from rein.core.prompts import CONTEXTUAL_CHUNK_PROMPT, SUBAGENT_PROMPT, PromptContext, build_system_prompt
+from rein.core.prompts import (
+    CONTEXTUAL_CHUNK_PROMPT,
+    SUBAGENT_PROMPT,
+    PromptContext,
+    build_system_prompt,
+    git_summary,
+)
 from rein.core.session import Session, SessionNotFound, SessionStore
 from rein.credentials import Credentials
 from rein.llm.anthropic_provider import server_tool_definitions
@@ -62,6 +68,7 @@ class Runtime:
     registry: ToolRegistry = field(default_factory=ToolRegistry)
     background: set[asyncio.Task[Any]] = field(default_factory=set)
     ignored_config: list[Path] = field(default_factory=list)  # the project's files, until it is trusted
+    git: str | None = None  # the system prompt's git line, computed once (it runs git)
 
     @classmethod
     async def create(
@@ -95,6 +102,7 @@ class Runtime:
             credentials=creds,
         )
         rt.ignored_config = [] if trusted else trust.project_files(root)
+        rt.git = await asyncio.to_thread(git_summary, root)  # (git can be slow: not on the event loop)
         embedder = rt.embedder = make_embedder(settings.rag, creds.get)
         if settings.sql.connections:
             rt.services.sql = SqlManager(settings.sql.connections, root, lookup=creds.get)
@@ -180,6 +188,7 @@ class Runtime:
                 core_memories=core,
                 resources=self.resources(),
                 web=bool(server_tool_definitions(self.settings, get_model(model))),
+                git=self.git,
             )
         )
 
@@ -264,7 +273,9 @@ class Runtime:
         perms.mode = "plan"  # read-only: anything with side effects is refused, never prompted
         server_tools = server_tool_definitions(cfg, get_model(model))
         system = build_system_prompt(
-            PromptContext(self.root, self.cwd, model, resources=self.resources(), web=bool(server_tools))
+            PromptContext(
+                self.root, self.cwd, model, resources=self.resources(), web=bool(server_tools), git=self.git
+            )
         )
         system[0] = {"type": "text", "text": SUBAGENT_PROMPT, "cache_control": {"type": "ephemeral"}}
         return Agent(

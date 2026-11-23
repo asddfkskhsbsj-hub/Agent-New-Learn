@@ -26,7 +26,8 @@ rein is a terminal agent harness for Claude and OpenAI-compatible APIs (OpenAI, 
   which arguments are files to vet. Commands are judged on `shell_policy.lex`, never on shlex: widen its
   subset only for syntax whose meaning bash and the classifier agree on. git commands also need
   `tools/gitcheck.repository_ok` (a repository's own config can run programs). Tests:
-  `tests/test_review2.py` (`test_r2_classifier_*`, `test_r2c_*`) and `tests/test_gitcheck.py`.
+  `tests/test_review2.py` (`test_r2_classifier_*`, `test_r2c_*`), `tests/test_review3.py` and
+  `tests/test_gitcheck.py`.
 - A project's own config files (`.rein/config.toml`, `.mcp.json`, `.env`, ...) take effect only when the
   project is trusted (`rein/trust.py`); keep anything that can run code or redirect requests behind it.
 

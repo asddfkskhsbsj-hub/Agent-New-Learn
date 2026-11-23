@@ -255,11 +255,14 @@ def _quote(value: str) -> str:
 
 
 def _rewrite(path: Path, name: str, value: str | None) -> bool:
-    """Set (value) or remove (None) ``name`` in a dotenv file, keeping every other line."""
+    """Set (value) or remove (None) ``name`` in a dotenv file, keeping every other line, the file's
+    encoding (a BOM, UTF-16 from PowerShell's ``>``, a legacy code page) and its line endings."""
     try:
-        old = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+        dec: textio.Decoded | None = textio.read_text(path) if path.is_file() else None
     except OSError:
-        old = []
+        dec = None
+    old = dec.text.splitlines() if dec is not None else []
+    newline = "\r\n" if dec is not None and "\r\n" in dec.text else "\n"
     pat = re.compile(rf"^\s*(?:export\s+)?{re.escape(name)}\s*=")
     out, found = [], False
     for line in old:
@@ -278,8 +281,13 @@ def _rewrite(path: Path, name: str, value: str | None) -> bool:
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".env.", suffix=".tmp")
     try:
         os.chmod(tmp, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write("\n".join(out) + ("\n" if out else ""))
+        text = newline.join(out) + (newline if out else "")
+        try:
+            data = textio.encode(text, dec) if dec is not None else text.encode("utf-8")
+        except UnicodeEncodeError:  # a value the file's code page can't hold: UTF-8 can
+            data = text.encode("utf-8")
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)

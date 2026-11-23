@@ -8,11 +8,12 @@ import contextlib
 import difflib
 import os
 import re
+import stat
 import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, Field
 
@@ -21,7 +22,10 @@ from rein.core.permissions import Decision, PermissionCheck
 from rein.paths import display_path, expand_user, is_within
 from rein.procutil import which
 from rein.tools.base import Tool, ToolContext, ToolResult, error
-from rein.tools.walk import SECRET_DIRS, SECRET_PATTERNS, glob_match, looks_secret, walk_files
+from rein.tools.walk import SECRET_DIRS, SECRET_PATTERNS, glob_match, looks_secret, walk_files, windows_names
+
+if TYPE_CHECKING:
+    from rein.config import Settings
 
 MAX_LINES = 2000
 MAX_LINE_CHARS = 2000
@@ -45,12 +49,26 @@ PROTECTED_DIRS = {".git", ".rein"}
 PROTECTED_FILES = {".mcp.json"}
 
 
-def allowed_roots(ctx: ToolContext) -> list[Path]:
-    roots = [ctx.root]
-    for d in ctx.settings.permissions.additional_dirs:
+def find_rg(root: Path) -> str | None:
+    """ripgrep, never one shipped in the project. On Windows only a real executable: Python runs a
+    .cmd/.bat shim through cmd.exe, which would parse the (model-written) search pattern."""
+    rg = which("rg", exclude=[root])
+    if rg and os.name == "nt" and rg.lower().endswith((".bat", ".cmd")):
+        return None
+    return rg
+
+
+def workspace_roots(root: Path, settings: Settings) -> list[Path]:
+    """The project and ``permissions.additional_dirs``: where file tools may read without asking."""
+    roots = [root]
+    for d in settings.permissions.additional_dirs:
         if (p := expand_user(d)) is not None:
             roots.append(p.resolve())
     return roots
+
+
+def allowed_roots(ctx: ToolContext) -> list[Path]:
+    return workspace_roots(ctx.root, ctx.settings)
 
 
 _allowed_roots = allowed_roots
@@ -115,6 +133,21 @@ def _read_umask() -> int:
 _UMASK = _read_umask()
 
 
+def _write_problem(p: Path) -> str | None:
+    """Why ``p`` can't be replaced (None: it can, or it doesn't exist yet)."""
+    try:
+        st = p.stat()
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return f"Can't access {p}: {e}"
+    if not stat.S_ISREG(st.st_mode):
+        return f"{p} is not a regular file (a FIFO, device or socket); not writing it."
+    if not st.st_mode & stat.S_IWUSR:
+        return f"{p} is read-only. If it should change, make it writable first (chmod u+w / attrib -r)."
+    return None
+
+
 def _atomic_write(p: Path, data: str | bytes) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
     # Existing files keep their mode; new ones get the usual 0666 & ~umask (mkstemp would make them 0600).
@@ -127,7 +160,9 @@ def _atomic_write(p: Path, data: str | bytes) -> None:
             os.chmod(tmp, mode)
         os.replace(tmp, p)
     except BaseException:
-        Path(tmp).unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(tmp, stat.S_IREAD | stat.S_IWRITE)  # Windows can't delete a read-only file
+            Path(tmp).unlink(missing_ok=True)
         raise
 
 
@@ -185,6 +220,8 @@ class ReadFile(Tool):
             return ToolResult(
                 f"{p} is a directory:\n{listing}{more}", summary=f"Listed {len(entries)} entries"
             )
+        if not p.is_file():
+            return error(f"{p} is not a regular file (a FIFO, device or socket); not reading it.")
         suffix = p.suffix.lower()
         if suffix in IMAGE_TYPES:
             size = p.stat().st_size
@@ -289,10 +326,11 @@ def is_protected(p: Path, ctx: ToolContext) -> bool:
     """Inside git internals or rein's own configuration (see PROTECTED_DIRS)."""
     for r in allowed_roots(ctx):
         try:
-            parts = [x.lower() for x in p.resolve().relative_to(r.resolve()).parts]
+            # every spelling Windows opens as the same file: `.mcp.json.`, `.rein ` and `.git::$DATA` too
+            parts = [windows_names(x) for x in p.resolve().relative_to(r.resolve()).parts]
         except ValueError:
             continue
-        if any(x in PROTECTED_DIRS for x in parts) or (parts and parts[-1] in PROTECTED_FILES):
+        if any(names & PROTECTED_DIRS for names in parts) or (parts and parts[-1] & PROTECTED_FILES):
             return True
     return False
 
@@ -364,6 +402,8 @@ class WriteFile(Tool):
         p = ctx.resolve(args.path)
         if p.is_dir():
             return error(f"{p} is a directory.")
+        if problem := _write_problem(p):
+            return error(problem, summary="write failed")
         old, data = "", args.content.encode("utf-8")
         if p.exists():
             if msg := ctx.files.check_fresh(p):
@@ -415,6 +455,8 @@ class EditFile(Tool):
             if args.old_string != "":
                 return f"File not found: {p}"
             return "", args.new_string, 0, args.new_string.encode("utf-8")
+        if problem := _write_problem(p):
+            return problem
         raw = p.read_bytes()
         dec = textio.decode(raw)
         text = dec.text
@@ -649,10 +691,10 @@ class Grep(Tool):
             re.compile(args.pattern)
         except re.error as e:
             # ripgrep syntax is close to Python's; reject clearly broken patterns early.
-            if which("rg", exclude=[ctx.root]) is None:
+            if find_rg(ctx.root) is None:
                 return error(f"Invalid regular expression: {e}")
         cap = max(1, args.max_results)
-        if rg := which("rg", exclude=[ctx.root]):  # never an rg(.exe) shipped in the project
+        if rg := find_rg(ctx.root):
             res = await self._rg(args, base, ctx, keep=cap * 4, rg=rg)
         else:
             stop = threading.Event()  # the thread can't be cancelled; tell it to stop instead
@@ -765,8 +807,9 @@ class Grep(Tool):
             ):
                 continue
             try:
-                if f != base and f.stat().st_size > GREP_PY_MAX_FILE_BYTES:
-                    continue
+                st = f.stat()
+                if not stat.S_ISREG(st.st_mode) or (f != base and st.st_size > GREP_PY_MAX_FILE_BYTES):
+                    continue  # (a FIFO would block the search until someone writes to it)
                 with open(f, "rb") as fh:
                     if _is_binary(fh.read(4096)):
                         continue

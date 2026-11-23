@@ -98,7 +98,6 @@ async def test_shell_bypasses_now_need_approval(make_runtime: Any, command: str)
         "find . -name '*.py'",
         "wc -l README.md | sort -n",
         "cd src && ls",
-        "echo $HOME",
     ],
 )
 async def test_read_only_commands_still_run_without_asking(make_runtime: Any, command: str):

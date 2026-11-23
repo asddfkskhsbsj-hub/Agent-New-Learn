@@ -74,10 +74,11 @@ def _shrink_block(b: Block, limit: int) -> Block:
 def shrink_for_summary(messages: list[Message], limit: int = SHRUNK_TEXT_CHARS) -> list[Message]:
     """A smaller copy of the window for a summarization request that didn't fit.
 
-    Only user-side content is clipped (tool results, pasted text, images): it is the bulk of a long
-    window. Assistant turns stay byte-identical, but thinking signatures bind to the whole prefix, so
-    on preserved-thinking models the API drops their thinking for this one request (the default
-    ``drop_block`` behaviour); the summary text doesn't depend on it.
+    User-side content is clipped (tool results, pasted text, images), and so are long string inputs
+    of the assistant's tool calls (write_file contents, large edits): together they are the bulk of a
+    long window. Assistant text and thinking stay as they are; thinking signatures bind to the whole
+    prefix, so on preserved-thinking models the API drops their thinking for this one request (the
+    default ``drop_block`` behaviour), and the summary text doesn't depend on it.
     """
     out: list[Message] = []
     for m in messages:
@@ -86,8 +87,19 @@ def shrink_for_summary(messages: list[Message], limit: int = SHRUNK_TEXT_CHARS) 
             m = {**m, "content": [_shrink_block(b, limit) if isinstance(b, dict) else b for b in c]}
         elif m.get("role") == "user" and isinstance(c, str):
             m = {**m, "content": _clip(c, limit)}
+        elif m.get("role") == "assistant" and isinstance(c, list):
+            m = {**m, "content": [_shrink_call(b, limit) if isinstance(b, dict) else b for b in c]}
         out.append(m)
     return out
+
+
+def _shrink_call(b: Block, limit: int) -> Block:
+    inp = b.get("input")
+    if b.get("type") != "tool_use" or not isinstance(inp, dict):
+        return b
+    if not any(isinstance(v, str) and len(v) > limit for v in inp.values()):
+        return b
+    return {**b, "input": {k: _clip(v, limit) if isinstance(v, str) else v for k, v in inp.items()}}
 
 
 @dataclasses.dataclass(slots=True)

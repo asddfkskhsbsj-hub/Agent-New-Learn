@@ -482,6 +482,7 @@ class Agent:
                 final_stop = resp.stop_reason or "end_turn"
                 break
             self._append({"role": "assistant", "content": content})
+            self._partial = []  # stored complete: an interrupt from here on has nothing partial to quote
             self.context.record(resp)
             yield self._account(resp)
 

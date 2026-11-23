@@ -113,6 +113,8 @@ class HookManager:
         }
         if os.name == "nt":  # Python hooks print UTF-8 to the pipe instead of the ANSI code page
             env.setdefault("PYTHONIOENCODING", "utf-8")
+            # cmd.exe looks for the hook's program in the current directory (the project) before PATH
+            env["NoDefaultCurrentDirectoryInExePath"] = "1"
         proc = await asyncio.create_subprocess_shell(
             h.command,
             cwd=self.root,

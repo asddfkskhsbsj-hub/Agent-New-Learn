@@ -20,6 +20,7 @@ from rein import textio
 from rein.core.messages import Block
 from rein.paths import rein_home
 from rein.procutil import which
+from rein.tools.gitcheck import harden_env, repository_ok
 
 _CORE_PROMPT = """\
 You are Rein, an AI agent working in the user's terminal through the rein harness. You help with software \
@@ -168,6 +169,7 @@ class PromptContext:
     resources: list[str] = field(default_factory=list)
     extra: list[str] = field(default_factory=list)
     web: bool = True  # server-side web_search / web_fetch are available
+    git: str | None = None  # git_summary(root), when the caller already has it
 
 
 def load_instructions(root: Path) -> list[tuple[str, str]]:
@@ -199,16 +201,24 @@ def _read(path: Path) -> str:
         return ""
 
 
-def _git_summary(root: Path) -> str:
+def git_summary(root: Path) -> str:
+    """The system prompt's "Git repository" line. Runs git (blocking: call it off the event loop) only
+    when the repository's own configuration can't make it run programs (see tools/gitcheck.py)."""
     if not (root / ".git").exists():
         return "no"
+    if not repository_ok(root):
+        return "yes (its own git configuration can run programs, so git commands need approval)"
     git = which("git", exclude=[root])  # never a git(.exe) shipped in the project
     if git is None:
         return "yes"
+    # no optional locks: status doesn't rewrite the index (no lock contention with the user's own git)
+    env = harden_env({**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
     try:
         branch = subprocess.run(
             [git, "rev-parse", "--abbrev-ref", "HEAD"],
             cwd=root,
+            env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             encoding="utf-8",
             errors="replace",
@@ -217,12 +227,14 @@ def _git_summary(root: Path) -> str:
         dirty = subprocess.run(
             [git, "status", "--porcelain"],
             cwd=root,
+            env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             encoding="utf-8",
             errors="replace",
             timeout=3,
         ).stdout.count("\n")
-        return f"yes (branch {branch or '?'}, {dirty} uncommitted change{'s' if dirty != 1 else ''} at session start)"
+        return f"yes (branch {branch or '?'}, {dirty} uncommitted change{'s' if dirty != 1 else ''} when rein started)"
     except (OSError, subprocess.SubprocessError):
         return "yes"
 
@@ -232,7 +244,7 @@ def build_system_prompt(pc: PromptContext) -> list[Block]:
         "<environment>",
         f"Working directory: {pc.cwd}",
         f"Project root: {pc.root}",
-        f"Git repository: {_git_summary(pc.root)}",
+        f"Git repository: {pc.git if pc.git is not None else git_summary(pc.root)}",
         f"Platform: {platform.system().lower()} {platform.release()}",
         *(
             [

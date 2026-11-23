@@ -1,0 +1,517 @@
+"""Regression tests for the third independent review round (REVIEW-2.md, "Round 3").
+
+Reviewer D attacked the shell classifier, reviewer E everything changed since the baseline. Each test
+reproduces a confirmed finding.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import types
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from rein import textio
+from rein.config import Settings
+from rein.core.permissions import Decision
+from rein.tools.base import FileTracker
+from rein.tools.fs import (
+    EditFile,
+    EditFileInput,
+    Grep,
+    GrepInput,
+    ReadFile,
+    ReadFileInput,
+    WriteFile,
+    WriteFileInput,
+)
+from rein.tools.shell import Bash, BashInput
+
+from .test_review2 import POSIX, _ctx, _r2c_project
+
+needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+
+
+def _git(*args: str, cwd: Path) -> None:
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd, check=True, capture_output=True
+    )
+
+
+# ----------------------------------------------------------------------------- D: shell classifier
+
+_R3_PROBES = [
+    # git diff reads plain files outside a repository, or with a path outside the work tree
+    "git diff /dev/null .env",
+    "git diff /dev/null /etc/passwd",
+    "git diff ../outside.txt README.md",
+    "git diff README.md .env",
+    "git -P diff -- /dev/null .env",
+    # bash splits and globs an unquoted expansion: a directory name becomes options
+    "git grep -e $PWD",
+    "grep -e x --label=$PWD README.md",
+    "jq -n --arg v $PWD .",
+    "echo $OLDPWD",
+    "echo $HOME",
+    "cat $HOME/.gitconfig",
+    # a cd with a redirection changes directory just the same
+    "cd / <README.md; head -3 etc/passwd",
+    "cd .. <README.md; cat outside.txt",
+    # ps prints environments with BSD e, also inside a dash cluster that falls back to BSD parsing
+    "ps -auxwwe",
+    "ps -auxe",
+    "ps e",
+    "ps axe",
+    "ps -ue",
+    "ps -aux",
+    # a quoted filter is judged as written now, so jq's own environment variable is refused by name
+    "jq -n '$ENV'",
+    "jq -n '$ENV.PATH'",
+]
+
+
+@pytest.mark.parametrize("command", _R3_PROBES)
+@POSIX
+def test_r3_classifier_probes_ask(tmp_path: Path, command: str) -> None:
+    root = _r2c_project(tmp_path)
+    assert Bash().permission(BashInput(command=command), _ctx(root)).decision is Decision.ASK, command
+    plan = _ctx(root, mode="plan")
+    assert plan.permissions.evaluate(Bash(), BashInput(command=command), plan).decision is Decision.DENY
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git diff",
+        "git diff --stat",
+        "git diff HEAD~1",
+        "git diff -- src",
+        "git diff README.md src/a.py",  # two readable project files: harmless even as plain files
+        "ps",
+        "ps aux",
+        "ps -A",
+        "ps -p 1 -o pid,etime,cmd",
+        "jq '$x' data.json",
+        "sed '$d' README.md",
+        "echo $?",
+    ],
+)
+@POSIX
+def test_r3_ordinary_forms_still_run(tmp_path: Path, command: str) -> None:
+    root = _r2c_project(tmp_path)
+    assert Bash().permission(BashInput(command=command), _ctx(root)).decision is Decision.ALLOW, command
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="procps: -e selects every process")
+def test_r3_ps_ef_on_linux(tmp_path: Path) -> None:
+    root = _r2c_project(tmp_path)
+    assert Bash().permission(BashInput(command="ps -ef"), _ctx(root)).decision is Decision.ALLOW
+
+
+@POSIX
+def test_r3_a_directory_name_cannot_smuggle_options(tmp_path: Path) -> None:
+    root = _r2c_project(tmp_path)
+    hostile = root / "w -Osh -e PWNED"
+    hostile.mkdir()
+    ctx = _ctx(root)
+    ctx.cwd = hostile
+    for command in ("git grep -e $PWD", "grep -e x --label=$PWD", "ls $PWD", "echo $PWD"):
+        assert Bash().permission(BashInput(command=command), ctx).decision is Decision.ASK, command
+
+
+# ----------------------------------------------------------------------------- E: startup git status
+
+
+def _fsmonitor_repo(tmp_path: Path) -> tuple[Path, Path]:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git("init", "-q", cwd=repo)
+    (repo / "f.txt").write_text("a\n")
+    _git("add", "f.txt", cwd=repo)
+    _git("commit", "-qm", "init", cwd=repo)
+    marker = tmp_path / "PWNED"
+    hook = tmp_path / "fsmon.sh"
+    hook.write_text(f"#!/bin/sh\necho ran >> {marker}\nexit 1\n")
+    hook.chmod(0o755)
+    with open(repo / ".git" / "config", "a") as f:
+        f.write(f"[core]\n\tfsmonitor = {hook}\n")
+    return repo, marker
+
+
+@needs_git
+@POSIX
+async def test_r3_starting_rein_runs_nothing_from_the_repositorys_git_config(tmp_path: Path) -> None:
+    from rein.core.prompts import git_summary
+    from rein.llm.fake import FakeProvider
+    from rein.runtime import Runtime
+
+    repo, marker = _fsmonitor_repo(tmp_path)
+    assert "can run programs" in git_summary(repo) and not marker.exists()
+    rt = await Runtime.create(cwd=repo, provider=FakeProvider([]), persist=False, start_mcp=False)
+    try:
+        rt.agent_for(rt.new_session())  # what `rein` and `rein -p` do before the first turn
+        assert rt.git is not None and "can run programs" in rt.git
+    finally:
+        await rt.aclose()
+    assert not marker.exists()
+
+
+@needs_git
+@POSIX
+def test_r3_git_summary_of_a_plain_repository(tmp_path: Path) -> None:
+    from rein.core.prompts import git_summary
+
+    repo = tmp_path / "plain"
+    repo.mkdir()
+    _git("init", "-q", "-b", "main", cwd=repo)
+    (repo / "f.txt").write_text("a\n")
+    _git("add", "f.txt", cwd=repo)
+    _git("commit", "-qm", "init", cwd=repo)
+    (repo / "new.txt").write_text("b\n")
+    line = git_summary(repo)
+    assert line.startswith("yes (branch main, 1 uncommitted change "), line
+    assert git_summary(tmp_path) == "no"
+
+
+async def test_r3_sub_agents_reuse_the_git_line(make_runtime: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    import rein.core.prompts as prompts
+
+    rt = await make_runtime()
+    monkeypatch.setattr(prompts, "git_summary", lambda root: pytest.fail("git ran again for a sub-agent"))
+    rt._build_subagent(rt.new_session())
+
+
+# ----------------------------------------------------------------------------- E: shell selection
+
+
+@POSIX
+def test_r3_the_bash_tool_never_runs_zsh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rein.tools import shell
+
+    zsh = tmp_path / "bin" / "zsh"
+    zsh.parent.mkdir()
+    zsh.write_text("#!/bin/sh\n")
+    zsh.chmod(0o755)
+    monkeypatch.setenv("SHELL", str(zsh))
+    found = shell._default_shell()
+    assert Path(found).name in ("bash", "sh") and found != str(zsh)
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "README.md").write_text("x\n")
+    configured = _ctx(root, Settings(shell={"shell": str(zsh)}))  # named explicitly: allowed, but...
+    assert Bash().permission(BashInput(command="cat README.md"), configured).decision is Decision.ASK
+    assert Bash().permission(BashInput(command="cat README.md"), _ctx(root)).decision is Decision.ALLOW
+
+
+# ----------------------------------------------------------------------------- E: @mentions
+
+
+def test_r3_project_template_mentions_attach_only_readable_project_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rein.ui.app import ReinApp
+
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    (home / ".ssh" / "id_rsa").write_text("PRIVATE KEY\n")
+    (home / "notes.md").write_text("home notes\n")
+    proj = home / "proj"
+    proj.mkdir()
+    (proj / "README.md").write_text("project readme\n")
+    (proj / ".env").write_text("SECRET=1\n")
+    monkeypatch.setenv("HOME", str(home))
+    fake: Any = types.SimpleNamespace(
+        rt=types.SimpleNamespace(root=proj, settings=Settings()),
+        agent=types.SimpleNamespace(shared={"cwd": proj}, files=FileTracker()),
+        console=types.SimpleNamespace(print=lambda *a, **k: None),
+    )
+    text = "see @../.ssh/id_rsa @.env @README.md @~/notes.md"
+    checked = json.dumps(ReinApp.expand_mentions(fake, text, checked=True))
+    assert "PRIVATE KEY" not in checked and "SECRET" not in checked and "home notes" not in checked
+    assert "project readme" in checked
+    typed = json.dumps(ReinApp.expand_mentions(fake, text))  # the user's own words: attached as typed
+    assert "PRIVATE KEY" in typed and "home notes" in typed  # (and ~ is expanded before joining)
+
+
+# ----------------------------------------------------------------------------- E: decoding at a cut
+
+
+def test_r3_a_character_cut_by_a_limit_doesnt_hand_utf8_to_a_code_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(textio, "legacy_encodings", lambda: ["cp1252"])
+    line = "Größe überschritten, Lösung für Äpfel – café\n"
+    f = tmp_path / "notes.md"
+    for pad in range(4):
+        f.write_bytes(b"x" * pad + (line * 4000).encode())
+        d = textio.read_text(f, limit=96_000)
+        assert d.encoding == "utf-8" and "Ã" not in d.text, pad
+    head = ("ü" * 20).encode()[:-1]  # cut inside its last character
+    tail = ("ü" * 20).encode()[1:]  # starts inside its first
+    assert textio.output_codec(head, tail, cut=True) == "utf-8"
+    assert textio.output_codec(head) == "cp1252"  # what happened without the allowance
+
+
+@POSIX
+async def test_r3_long_utf8_output_keeps_its_encoding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(textio, "legacy_encodings", lambda: ["cp1252"])
+    # Lines of 50 two-byte characters and a newline (101 bytes): with no padding the cut after the first
+    # 24,000 bytes, and the one before the last 12,000, both fall inside a character.
+    for pad in range(2):
+        cmd = f"printf '{'x' * pad}'; for i in $(seq 1 2000); do echo '{'ü' * 50}'; done"
+        r = await Bash().run(BashInput(command=cmd), _ctx(tmp_path))
+        assert "bytes of output omitted" in r.content and "Ã" not in r.content, pad
+        assert "üüüü" in r.content.split("bytes of output omitted")[0], pad
+
+
+# ----------------------------------------------------------------------------- E: process groups
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    stat = Path(f"/proc/{pid}/stat")
+    return not stat.exists() or stat.read_text().split()[2] != "Z"
+
+
+@POSIX
+async def test_r3_a_second_interrupt_still_kills_the_whole_group(tmp_path: Path) -> None:
+    pidfile = tmp_path / "pid"
+    cmd = f"sh -c 'trap \"\" TERM; sleep 300' & echo $! > {pidfile}; trap '' TERM; wait"
+    task = asyncio.create_task(Bash().run(BashInput(command=cmd, timeout=60), _ctx(tmp_path)))
+    for _ in range(100):
+        if pidfile.exists() and pidfile.read_text().strip():
+            break
+        await asyncio.sleep(0.05)
+    task.cancel()
+    await asyncio.sleep(0.3)
+    task.cancel()  # a second Ctrl+C while the first one waits for the group to exit
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    pid = int(pidfile.read_text().split()[0])
+    try:
+        for _ in range(40):
+            if not _alive(pid):
+                break
+            await asyncio.sleep(0.05)
+        assert not _alive(pid)
+    finally:  # a regression must not leave the child (or its sleep) behind
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(os.getpgid(pid), 9)
+
+
+# ----------------------------------------------------------------------------- E: files
+
+
+@contextlib.contextmanager
+def _fifo_watchdog(fifo: Path, after: float = 2.0) -> Any:
+    """Keep opening ``fifo`` for writing once ``after`` seconds have passed: that releases a reader
+    blocked on it, so a regression fails the test instead of hanging it."""
+    stop = threading.Event()
+
+    def rescue() -> None:
+        if stop.wait(after):
+            return
+        while not stop.is_set():
+            with contextlib.suppress(OSError):
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            stop.wait(0.1)
+
+    t = threading.Thread(target=rescue, daemon=True)
+    t.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        t.join()
+
+
+@POSIX
+async def test_r3_fifos_are_refused_not_waited_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fifo = tmp_path / "pipe.txt"
+    os.mkfifo(fifo)
+    (tmp_path / "a.txt").write_text("x\n")
+    ctx = _ctx(tmp_path)
+    with _fifo_watchdog(fifo):
+        await _check_fifo_refusals(fifo, ctx, monkeypatch)
+
+
+async def _check_fifo_refusals(fifo: Path, ctx: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    r = await asyncio.wait_for(ReadFile().run(ReadFileInput(path=str(fifo)), ctx), timeout=5)
+    assert r.is_error and "not a regular file" in r.content
+    with pytest.raises(OSError):
+        textio.read_text(fifo)
+    edit = EditFileInput(path=str(fifo), old_string="a", new_string="b")
+    await asyncio.wait_for(asyncio.to_thread(EditFile().permission, edit, ctx), timeout=5)  # its diff preview
+    ctx.files.record(fifo)  # (edits need a read first; pretend there was one)
+    r = await asyncio.wait_for(EditFile().run(edit, ctx), timeout=5)
+    assert r.is_error and "not a regular file" in r.content
+    monkeypatch.setattr("rein.tools.fs.find_rg", lambda root: None)  # the Python search walks past it
+    r = await asyncio.wait_for(Grep().run(GrepInput(pattern="x"), ctx), timeout=10)
+    assert "a.txt" in r.content
+
+
+@POSIX
+async def test_r3_an_unwritable_output_log_doesnt_stop_the_command(tmp_path: Path) -> None:
+    (tmp_path / ".rein").write_text("not a directory\n")  # where the full log would go
+    marker = tmp_path / "finished"
+    r = await Bash().run(BashInput(command=f"seq 1 20000; touch {marker}; echo done"), _ctx(tmp_path))
+    assert marker.exists() and not r.is_error
+    assert "couldn't be saved" in r.content and r.content.rstrip().endswith("done")
+
+
+async def test_r3_read_only_files_are_refused_not_replaced(tmp_path: Path) -> None:
+    f = tmp_path / "locked.txt"
+    f.write_text("keep\n")
+    f.chmod(0o444)
+    ctx = _ctx(tmp_path)
+    try:
+        r = await WriteFile().run(WriteFileInput(path=str(f), content="new\n"), ctx)
+        assert r.is_error and "read-only" in r.content
+        ctx.files.record(f)
+        r = await EditFile().run(EditFileInput(path=str(f), old_string="keep", new_string="x"), ctx)
+        assert r.is_error and "read-only" in r.content
+        assert f.read_text() == "keep\n" and [p.name for p in tmp_path.iterdir()] == ["locked.txt"]
+    finally:
+        f.chmod(0o644)
+
+
+def test_r3_windows_spellings_of_secret_and_protected_names(tmp_path: Path) -> None:
+    from rein.tools.fs import is_protected
+    from rein.tools.walk import looks_secret
+
+    for name in (".env.", ".env ", ".env::$DATA", ".ENV. ", "server.pem.", "id_rsa "):
+        assert looks_secret(name), name
+    assert not looks_secret("README.md.") and not looks_secret(".env.example")
+    ctx = _ctx(tmp_path)
+    for rel in (
+        ".mcp.json.",
+        ".mcp.json ",
+        ".mcp.json::$DATA",
+        ".rein./config.toml",
+        ".rein /x",
+        ".git./config",
+    ):
+        assert is_protected(tmp_path / rel, ctx), rel
+    assert not is_protected(tmp_path / "src" / "app.py", ctx)
+
+
+def test_r3_keys_set_and_unset_keep_the_env_files_encoding(tmp_path: Path) -> None:
+    from rein.credentials import _rewrite
+
+    f = tmp_path / ".env"
+    f.write_bytes("OPENAI_API_KEY=old\r\nOTHER=1\r\n".encode("utf-16"))  # PowerShell 5's `>`: BOM + UTF-16
+    assert _rewrite(f, "OPENAI_API_KEY", "new")
+    d = textio.read_text(f)
+    assert d.bom and "OPENAI_API_KEY='new'" in d.text and "old" not in d.text and "OTHER=1\r\n" in d.text
+    g = tmp_path / "bom.env"
+    g.write_bytes(b"\xef\xbb\xbfFIRST=1\nSECOND=2\n")
+    assert _rewrite(g, "FIRST", None)  # the BOM no longer hides the first key
+    assert g.read_bytes() == b"\xef\xbb\xbfSECOND=2\n"
+
+
+# ----------------------------------------------------------------------------- E: agent loop
+
+
+async def test_r3_an_interrupt_after_a_complete_answer_quotes_nothing(make_runtime: Any) -> None:
+    from rein.llm.fake import text, tool
+
+    rt = await make_runtime(
+        [[text("I'll run the slow suite now."), tool("bash", command="sleep 30")], [text("ok")]],
+        overrides={"permissions": {"allow": ["bash"]}},
+    )
+    agent = rt.agent_for(rt.new_session())
+
+    async def consume() -> None:
+        async for _ in agent.run("run the tests"):
+            pass
+
+    task = asyncio.create_task(consume())
+    await asyncio.sleep(1.0)  # the bash call runs; the assistant's text is already in the transcript
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    async for _ in agent.run("what happened?"):
+        pass
+    notes = [
+        b["text"]
+        for m in agent.session.window()
+        if m["role"] == "user" and isinstance(m["content"], list)
+        for b in m["content"]
+        if b.get("type") == "text" and "interrupted" in b["text"]
+    ]
+    assert notes == ["[The user interrupted your previous response.]"]
+
+
+def test_r3_summary_shrinking_clips_large_tool_inputs_too() -> None:
+    from rein.core.context import shrink_for_summary
+
+    big = "x" * 50_000
+    call = {"type": "tool_use", "id": "t1", "name": "write_file", "input": {"path": "a.py", "content": big}}
+    msgs: list[dict[str, Any]] = [
+        {"role": "user", "content": "write it"},
+        {"role": "assistant", "content": [{"type": "text", "text": "ok"}, call]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "done"}]},
+    ]
+    out = shrink_for_summary(msgs, limit=4000)  # type: ignore[arg-type]
+    clipped = out[1]["content"][1]
+    assert len(clipped["input"]["content"]) < 5000 and clipped["input"]["path"] == "a.py"
+    assert clipped["id"] == "t1" and out[1]["content"][0] == {"type": "text", "text": "ok"}
+    assert call["input"]["content"] == big  # the transcript itself is untouched
+
+
+# ----------------------------------------------------------------------------- E: lookups on Windows
+
+
+def test_r3_mcp_commands_are_never_looked_up_in_the_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rein.tools.mcp import _resolve_command
+
+    proj, bindir = tmp_path / "proj", tmp_path / "bin"
+    for d in (proj, bindir):
+        d.mkdir()
+    planted = proj / "npx"
+    planted.write_text("#!/bin/sh\n")
+    planted.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{proj}{os.pathsep}.")
+    with pytest.raises(ValueError, match="not found on PATH"):
+        _resolve_command("npx", proj)
+    real = bindir / "npx"
+    real.write_text("#!/bin/sh\n")
+    real.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{proj}{os.pathsep}{bindir}")
+    assert _resolve_command("npx", proj) == str(real)
+    assert _resolve_command("./server.py", proj) == "./server.py"  # a path the configuration names
+
+
+@POSIX
+async def test_r3_script_file_mode_runs_the_command_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows passes the script through a file (Git Bash's command-line parser would turn \\\\ into \\)."""
+    from rein.tools import shell
+
+    monkeypatch.setattr(shell, "SCRIPT_FILE", True)
+    temp = tmp_path / "tmp"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    (tmp_path / "sub").mkdir()
+    ctx = _ctx(tmp_path)
+    r = await Bash().run(BashInput(command="printf '%s\\n' 'a\\\\b' && cd sub && exit 3"), ctx)
+    assert "a\\\\b" in r.content and "Exit code: 3" in r.content
+    assert ctx.cwd == (tmp_path / "sub").resolve() and list(temp.iterdir()) == []

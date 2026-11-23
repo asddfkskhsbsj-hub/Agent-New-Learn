@@ -65,7 +65,33 @@ async def kill_tree(proc: asyncio.subprocess.Process, *, grace: float = 2.0) -> 
     ``sleep 300 &`` (a dev server, a watcher) lives on in the group and must not be left behind.
     On Windows ``taskkill /T`` walks the tree from the shell, so it only reaches children while the
     shell is still running.
+
+    A cancellation that arrives meanwhile (a second Ctrl+C or Esc) can't leave the tree running: it
+    ends the grace period at once, and propagates once the processes are gone.
     """
+    kill = asyncio.ensure_future(_stop(proc, grace))
+    interrupted: asyncio.CancelledError | None = None
+    while not kill.done():
+        try:
+            await asyncio.shield(kill)
+        except asyncio.CancelledError as e:
+            interrupted = e
+            _force(proc)
+    if interrupted is not None:
+        raise interrupted
+
+
+def _force(proc: asyncio.subprocess.Process) -> None:
+    """Kill without grace (the tree is being stopped already)."""
+    if os.name == "nt":  # pragma: no cover - Windows only: taskkill /F is already running
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            proc.kill()
+    else:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+
+
+async def _stop(proc: asyncio.subprocess.Process, grace: float) -> None:
     if os.name == "nt":  # pragma: no cover - exercised on Windows only
         if proc.returncode is None:
             await _taskkill(proc.pid)

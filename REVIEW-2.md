@@ -104,10 +104,15 @@ read-only commands still running without a prompt.
 
 ## Independent review rounds
 
-Independent reviewers then read the result: in round 1, one took the agent loop, providers, runtime and
-CLI, the other the shell, file tools and permissions; in round 2, a third attacked the shell classifier and
-the trust gate. Every claim was re-run on the current code before anything was changed; all reproduced
-except where noted.
+Independent reviewers then read the result:
+
+- in round 1, one took the agent loop, providers, runtime and CLI, the other the shell, file tools and
+  permissions;
+- in round 2, a third attacked the shell classifier and the trust gate;
+- in round 3, one attacked the classifier again, and one reviewed everything changed since the baseline.
+
+Every claim was re-run on the current code before anything was changed; all reproduced except where
+noted.
 
 **Round 1, agent loop, providers and runtime**
 
@@ -258,6 +263,68 @@ whitespace inside a value into spaces, newer versions keep it, and that changes 
 points.
 It agreed with `git config --list` on 18,000 random configs and on 600 configs written by git itself.
 
+**Round 3, shell classifier (D).** Each of these was auto-approved in plan mode and confirmed by running it:
+
+- **Critical**: `git diff /dev/null .env` printed `.env`. Outside a repository, or with a path outside the
+  work tree, `git diff A B` compares the plain files (an implicit `--no-index`), so any file could be
+  printed. Every word of a `git diff` is now vetted like a file `cat` would read.
+- **Critical**: `$PWD` and `$OLDPWD` counted as harmless, but bash splits an unquoted expansion into words.
+  In a directory named `w -Osh -e X`, `git grep -e $PWD` passed `-Osh` and ran a program, past deny rules.
+  The same trick let `grep … --label=$PWD` search the parent directory and `jq --arg v $PWD .` print the
+  environment. The lexer now accepts no `$NAME` at all; only `$?` (digits) remains. A quoted `'$x'` is
+  literal and judged as written, so `jq '$x'` and `sed '$d'` no longer ask, and jq's `$ENV` is refused by
+  name.
+- **High**: `cd / <README.md; head etc/passwd` was read-only, but a `cd` with a redirection wasn't followed.
+  Such a `cd` now asks.
+- **Medium**: `ps -auxe` printed every process's environment; procps reads `-aux…` as BSD options when no
+  user `x…` exists. `ps` now accepts only listed option forms, never BSD `e`, and on macOS and the BSDs not
+  `-e` either (it prints environments there).
+- **Defence in depth**: a repository's `core.pager` and `pager.<cmd>` (other than true/false) make git
+  commands ask.
+
+**Round 3, everything since the baseline (E):**
+
+- **High**: building the system prompt ran `git status` in every project, so a repository's
+  `core.fsmonitor` ran at startup, before any prompt, in plan mode and for every sub-agent. The git line
+  is now computed once, off the event loop, only where `gitcheck.repository_ok` passes, and without
+  optional index writes.
+- **High on macOS**: the "bash" tool ran `$SHELL` when it was zsh. zsh's `**/` recurses and `=cmd`
+  expands, so `cat **/*` read files the classifier never vetted. The tool now always runs bash. A
+  configured non-bash shell is still used, but then every command asks.
+- **Medium**: a project's `.rein/commands/x.md` could attach `@../../.ssh/id_rsa` to the prompt. A
+  project template's @mentions now attach only what `read_file` could read without asking. Separately,
+  `@~/x` didn't expand.
+- **Medium-low**: when a byte cut split a UTF-8 character, a legacy code page "fit" the whole piece. This
+  garbled the head of long command output, `read_text(limit)` and so `read_file` over 16 MB. UTF-8 is now
+  tried at every cut first, and the head and tail of output share one codec.
+- **Low-medium**: a second Ctrl+C during the 2 s kill grace period left the process group running. The
+  kill sequence is now shielded, and a second interrupt sends SIGKILL at once.
+- **Low**:
+  - a FIFO in the project froze the event loop; `read_file`, edits, `@file`, grep and the indexer now refuse
+    non-regular files;
+  - a `.rein` that can't be written killed long-output commands mid-run; the full log is now optional;
+  - `rein keys set/unset` broke on UTF-16 or BOM `.env` files and now keep the file's encoding;
+  - an interrupt quoted text that was already stored complete;
+  - summary shrinking now also clips large tool inputs, such as `write_file` contents.
+- **Windows, by reading** (confirmed in the SDK and CPython sources; not run):
+  - The MCP SDK and cmd.exe look for programs in the current directory, the project, before PATH. MCP
+    commands are now resolved through absolute PATH entries, and hooks get
+    `NoDefaultCurrentDirectoryInExePath`.
+  - Win32 opens `.mcp.json.` and `.env ` as `.mcp.json` and `.env`. Secret and protected names now cover
+    trailing dots, spaces and `::$DATA` streams.
+  - Git Bash parses its command line by Cygwin's rules, which turn `\\` into `\`, so the script now reaches
+    it through a file.
+  - Read-only files are refused rather than half-replaced.
+  - ripgrep resolving to a `.cmd`/`.bat` shim isn't used, because cmd.exe would parse the search pattern.
+- `rein doctor` now reports the shell and the project's trust state.
+- `test_h1_decode_helpers` no longer depends on the machine's locale. The suite passes with cp932 forced
+  for every test.
+
+Both reviewers' scripts re-run every finding: all now ask in default mode and are refused in plan mode, or
+no longer happen. 39 of the 56 new tests fail on the code before this round. The other 17 guard forms that
+must keep working, or keep asking. One reviewer hypothesis didn't hold up: `printf -v` could reassign PATH
+or CDPATH, but printf takes no options at all.
+
 Not changed, by design or as a known limitation:
 
 - The Python grep fallback checks its stop flag between files. A catastrophically backtracking regex on
@@ -272,11 +339,23 @@ Not changed, by design or as a known limitation:
 - Searching a directory from the shell (`rg PAT dir`, `grep -r`) asks, because it would read every file below
   it, `.env` included. The `grep` tool does the same search with secret exclusions, and the bash tool's
   description and the plan-mode refusal point to it.
+- `echo $HOME` and other unquoted variables ask (see round 3); only `$?` is accepted.
+- Read-only git commands show tracked content. A `.env` that was committed shows in `git show HEAD:.env`
+  or `git log -p`, as for anyone who clones the repository.
+- On Windows, commands get `PYTHONIOENCODING=utf-8` unless it is set. Python programs then print UTF-8
+  that rein decodes consistently, instead of failing on characters outside the ANSI code page. A Python
+  script that redirects its own output to a file writes UTF-8 too. Set the variable yourself to change
+  this.
+- `rein -p` waits up to 3 s for piped input whenever stdin isn't a terminal, which includes Git Bash's
+  mintty terminal. `< /dev/null` skips the wait; the message says so.
+- Process output falls back to the locale's code page before the OEM one, so on Western Windows cp1252
+  usually wins over cp437/cp850 for console programs.
 
 ## Verification
 
-- `pytest` passes: 506 tests (240 before) on Python 3.13 and 3.11 with the owner's pinned versions, plus
-  `ruff check`, `ruff format --check` and `mypy` (59 source files, clean).
+- `pytest` passes: 564 tests (240 before) on Python 3.13 and 3.11 with the owner's pinned versions, and
+  with cp932 forced as the locale. `ruff check`, `ruff format --check` and `mypy` (59 source files) are
+  clean.
 - Windows-only code paths (Git Bash discovery, `taskkill`, `pwd -W`, the stdin thread) can't run in this
   Linux build environment. Where possible their logic is covered by tests that simulate Windows (Git Bash
   discovery with a fake install, the stdin reader on a pipe, the cp932 locale). Run `rein doctor` and one

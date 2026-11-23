@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import platform
-import shutil
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -490,12 +489,27 @@ async def doctor_report(rt: Any, console: Any, model: str) -> None:
     creds = getattr(rt, "credentials", None)
     for path in creds.insecure_files() if creds is not None else []:
         _kv(t, "key file", f"{bad} {path} is readable by other users (chmod 600)", "warn")
+    from rein import trust
+    from rein.tools.fs import find_rg
+    from rein.tools.shell import find_bash, is_bash
+
+    rg = find_rg(rt.root)
+    _kv(t, "ripgrep", f"{ok} {rg}" if rg else f"{bad} not found (grep falls back to Python)")
+    bash = find_bash(rt.settings.shell.shell)
+    if bash is None:
+        _kv(t, "bash", f"{bad} not found: the bash tool can't run (Windows: install Git for Windows)", "err")
+    elif not is_bash(bash):
+        _kv(t, "bash", f"{bad} {bash} isn't bash: every shell command asks for approval", "warn")
+    else:
+        _kv(t, "bash", f"{ok} {bash}")
+    ignored = trust.untrusted_files(rt.root)
     _kv(
         t,
-        "ripgrep",
-        f"{ok} {shutil.which('rg')}"
-        if shutil.which("rg")
-        else f"{bad} not found (grep falls back to Python)",
+        "project",
+        f"{bad} not trusted: ignoring {', '.join(str(f.relative_to(rt.root)) for f in ignored)} (rein trust)"
+        if ignored
+        else f"{ok} {'trusted' if trust.is_trusted(rt.root) else 'no project configuration of its own'}",
+        "warn" if ignored else "",
     )
     _kv(t, "state db", f"{state_db_path()} ({state_db_path().stat().st_size // 1024} KB)")
     _kv(
@@ -630,13 +644,16 @@ def custom_commands(root: Path) -> dict[str, Command]:
                 if first.startswith("#"):
                     desc = first.lstrip("# ").strip()
 
-            async def run(app: ReinApp, arg: str, body: str = body) -> None:
+            async def run(
+                app: ReinApp, arg: str, body: str = body, checked: bool = origin == "project"
+            ) -> None:
                 prompt = (
                     body.replace("$ARGUMENTS", arg)
                     if "$ARGUMENTS" in body
                     else (body + (f"\n\n{arg}" if arg else ""))
                 )
-                await app.submit(prompt.strip(), display=False)
+                # a project's template may @mention only files read_file could read without asking
+                await app.submit(prompt.strip(), display=False, check_mentions=checked)
 
             out[f.stem] = Command(f.stem, desc, run, complete=lambda a, s: [])
     return out

@@ -15,10 +15,14 @@ fits *strictly* and, when a file is edited, encoded back with that same codec:
 from __future__ import annotations
 
 import codecs
+import errno
 import locale
+import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 _SURROGATES = re.compile(r"[\ud800-\udfff]")
 
@@ -48,7 +52,8 @@ def legacy_encodings() -> list[str]:
     return [] if name in ("utf-8", "ascii") else [name]
 
 
-def decode(data: bytes) -> Decoded:
+def decode(data: bytes, *, legacy: bool = True) -> Decoded:
+    """Decode ``data`` (see the module docstring); ``legacy=False`` stops after BOMs and UTF-8."""
     if data.startswith(codecs.BOM_UTF8):
         try:
             return Decoded(data.decode("utf-8-sig"), "utf-8-sig")
@@ -65,7 +70,7 @@ def decode(data: bytes) -> Decoded:
         return Decoded(data.decode("utf-8"), "utf-8")
     except UnicodeDecodeError:
         pass
-    for enc in legacy_encodings():
+    for enc in legacy_encodings() if legacy else []:
         try:
             text = data.decode(enc)
         except UnicodeDecodeError:
@@ -91,16 +96,36 @@ def stream_codec(like: Decoded) -> str:
     return "utf-16" if like.bom else like.encoding
 
 
+def open_regular(path: Path | str) -> BinaryIO:
+    """``path`` opened for binary reading, or OSError if it isn't a regular file.
+
+    Opening a FIFO for reading blocks until something writes to it (a repository or an archive can
+    contain one): POSIX opens without blocking and checks the type before anything is read.
+    """
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def read_text(path: Path, limit: int | None = None) -> Decoded:
-    """Decode a file (or its first ``limit`` bytes; a character cut at the limit becomes U+FFFD)."""
-    with open(path, "rb") as f:
+    """Decode a regular file (or its first ``limit`` bytes; a character cut at the limit is dropped)."""
+    with open_regular(path) as f:
         data = f.read() if limit is None else f.read(limit)
     if limit is not None and len(data) == limit:
-        # A multi-byte character may be cut at the limit: decode what is complete.
-        for cut in range(4):
-            d = decode(data[: len(data) - cut] if cut else data)
-            if d.exact:
-                return d
+        # A multi-byte character may be cut at the limit. UTF-8 is tried at every cut before any legacy
+        # code page: a cut UTF-8 character makes strict UTF-8 fail, and cp1252 (which takes almost any
+        # bytes) or cp932 would then "fit" the whole prefix.
+        cuts = [data[: len(data) - k] if k else data for k in range(4)]
+        for legacy in (False, True):
+            for piece in cuts:
+                d = decode(piece, legacy=legacy)
+                if d.exact:
+                    return d
     return decode(data)
 
 
@@ -118,16 +143,38 @@ def looks_binary(sample: bytes) -> bool:
     return b"\x00" in sample
 
 
-def decode_output(data: bytes) -> str:
-    """Process output for display: UTF-8, else the locale's (or Windows OEM) code page, else replace."""
+def output_codec(*pieces: bytes, cut: bool = False) -> str:
+    """The codec for process output: UTF-8, else the locale's (or Windows OEM) code page, whichever
+    decodes every piece; UTF-8 when none does.
+
+    With ``cut``, the pieces are the head and the tail of a longer output, so a character may be split
+    at the edges where they were cut (the end of the first, the start of the last): up to three bytes
+    there may belong to it. Without that allowance a split UTF-8 character would hand the whole output
+    to a legacy code page.
+    """
     candidates = ["utf-8", *legacy_encodings()]
     try:
         candidates.append(codecs.lookup("oem").name)  # Windows console programs write the OEM code page
     except LookupError:
         pass
+    last = len(pieces) - 1
     for enc in dict.fromkeys(candidates):
-        try:
-            return data.decode(enc)
-        except UnicodeDecodeError:
-            continue
-    return data.decode("utf-8", "replace")
+        if all(_fits(p, enc, start=cut and i > 0, end=cut and i < last) for i, p in enumerate(pieces)):
+            return enc
+    return "utf-8"
+
+
+def _fits(data: bytes, enc: str, *, start: bool, end: bool) -> bool:
+    for s in range(4 if start else 1):
+        for e in range(4 if end else 1):
+            try:
+                data[s : len(data) - e].decode(enc)
+                return True
+            except UnicodeDecodeError:
+                continue
+    return False
+
+
+def decode_output(data: bytes) -> str:
+    """Process output for display (see :func:`output_codec`); undecodable bytes become U+FFFD."""
+    return data.decode(output_codec(data), "replace")

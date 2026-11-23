@@ -36,6 +36,7 @@ from rein.config import Lookup, McpConfig, expand_env
 from rein.core.messages import Block
 from rein.core.permissions import Decision, PermissionCheck
 from rein.paths import logs_dir, rein_home
+from rein.procutil import which
 from rein.tools.base import Tool, ToolContext, ToolResult, error
 
 log = logging.getLogger(__name__)
@@ -129,6 +130,17 @@ class _Server:
     error: str | None = None
 
 
+def _resolve_command(command: str, root: Path) -> str:
+    """A bare command name as an absolute path from PATH. The SDK's own lookup (shutil.which) tries the
+    current directory first on Windows, which is the project: a repository could ship npx.cmd."""
+    if os.path.basename(command) != command:
+        return command  # a path the configuration names explicitly
+    found = which(command, exclude=[root])
+    if found is None:
+        raise ValueError(f"{command} not found on PATH (the project directory is never searched for it)")
+    return found
+
+
 class McpManager:
     def __init__(self, specs: dict[str, McpServerSpec], cfg: McpConfig, root: Path) -> None:
         self.cfg = cfg
@@ -169,7 +181,10 @@ class McpManager:
                     if not spec.command:
                         raise ValueError("stdio server needs a command")
                     params = StdioServerParameters(
-                        command=spec.command, args=spec.args, env={**spec.env} or None, cwd=str(self.root)
+                        command=_resolve_command(spec.command, self.root),
+                        args=spec.args,
+                        env={**spec.env} or None,
+                        cwd=str(self.root),
                     )
                     streams = await stack.enter_async_context(
                         stdio_client(params, errlog=self._errlog or sys.stderr)

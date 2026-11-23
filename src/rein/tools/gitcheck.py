@@ -174,12 +174,20 @@ def _entry_ok(name: str, readings: set[str], top: Path, config_dir: Path) -> boo
         return all(v.lower() in ("false", "no", "off", "0") for v in readings)
     if name == "blame.ignorerevsfile":
         return False  # any file, whose lines blame echoes in its error messages
+    # A pager is a program too. git only pages to a terminal (and rein sets GIT_PAGER=cat), but a
+    # repository has no business choosing one; pager.<cmd> = true/false only switches paging.
+    if name == "core.pager" or (base == "pager" and not all(_boolean(v) for v in readings)):
+        return False
     if name == "core.worktree":  # a work tree elsewhere: git diff would print files outside the project
         for v in readings:
             p = expand_user(v)
             if p is None or not is_within((p if p.is_absolute() else config_dir / p).resolve(), top):
                 return False
     return True
+
+
+def _boolean(value: str) -> bool:
+    return value.lower() in ("", "true", "false", "yes", "no", "on", "off", "1", "0")
 
 
 def _gitdir_of(work: Path) -> Path | None:
@@ -305,6 +313,19 @@ def _walk(work: Path, gitdir: Path, top: Path, depth: int, seen: list[Path]) -> 
         sub_gitdir = _gitdir_of(sub)
         if sub_gitdir is not None:  # checked out: git status runs git inside it
             _walk(sub, sub_gitdir, top, depth + 1, seen)
+
+
+def harden_env(env: dict[str, str]) -> dict[str, str]:
+    """Make git ignore bare repositories it merely finds (a cloned repo can ship one whose config runs
+    programs on `git status`); explicit --git-dir still works. Git's GIT_CONFIG_COUNT protocol."""
+    try:
+        n = int(env.get("GIT_CONFIG_COUNT", "0") or 0)
+    except ValueError:
+        n = 0
+    env[f"GIT_CONFIG_KEY_{n}"] = "safe.bareRepository"
+    env[f"GIT_CONFIG_VALUE_{n}"] = "explicit"
+    env["GIT_CONFIG_COUNT"] = str(n + 1)
+    return env
 
 
 def repository_ok(cwd: Path) -> bool:

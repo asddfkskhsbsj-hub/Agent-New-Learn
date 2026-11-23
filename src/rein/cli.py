@@ -253,7 +253,8 @@ async def _headless(a: argparse.Namespace) -> int:
     piped = _read_piped_stdin()
     if piped is None:
         print(
-            f"rein: stdin is a pipe, but nothing arrived within {STDIN_GRACE_S:.0f}s; ignoring it.",
+            f"rein: stdin is a pipe, but nothing arrived within {STDIN_GRACE_S:.0f}s; ignoring it. "
+            "Add `< /dev/null` to skip the wait (Git Bash's mintty terminal looks like a pipe too).",
             file=sys.stderr,
         )
     elif piped.strip():
@@ -479,8 +480,13 @@ def _keys(rest: list[str]) -> int:
                 print(f"✔ {p.name:<11} {found[0]} = {mask(found[1])}   from {creds.source(found[0])}")
             else:
                 print(f"✖ {p.name:<11} {' or '.join(p.key_envs)} not set")
+        from rein import trust
+
+        project_env = f"{root / '.env'}" + (
+            "" if trust.is_trusted(root) else " (ignored: project not trusted)"
+        )
         print(
-            f"\nLookup order: environment, {root / '.env'}, {user_env_file()}. "
+            f"\nLookup order: environment, {project_env}, {user_env_file()}. "
             "Values from .env files are not exported to commands the agent runs."
         )
         for path in creds.insecure_files():

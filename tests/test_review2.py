@@ -147,7 +147,8 @@ async def test_h1_large_files_are_streamed_not_loaded(
     assert "line 5000" in r.content and "of 5000" in r.content
 
 
-def test_h1_decode_helpers() -> None:
+def test_h1_decode_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(textio, "legacy_encodings", lambda: [])  # (a cp932 or cp1252 locale decodes \xff)
     assert textio.decode("ü".encode()).encoding == "utf-8"
     assert textio.decode(b"\xff\xfeh\x00i\x00").text == "hi"
     assert not textio.looks_binary(b"\xff\xfeh\x00i\x00") and textio.looks_binary(b"a\x00b")
@@ -214,7 +215,7 @@ def test_h2_expansions_and_aliases_of_secret_reads_need_approval(tmp_path: Path,
         "jq --arg x v .name package.json",
         "head -n 3 README.md",
         "cut -d , -f 1 README.md",
-        "echo $HOME",
+        "echo $?",  # (not $HOME: bash splits an unquoted expansion into words, so it asks)
         "cd src && cat a.py",
     ],
 )
@@ -1070,10 +1071,10 @@ async def test_r2_streamed_long_lines_are_cut(tmp_path: Path, monkeypatch: pytes
 
 
 def test_r2_git_ignores_bare_repositories_it_merely_finds() -> None:
-    from rein.tools.shell import _harden_git
+    from rein.tools.gitcheck import harden_env
 
     env = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "a.b", "GIT_CONFIG_VALUE_0": "c"}
-    _harden_git(env)
+    harden_env(env)
     assert env["GIT_CONFIG_COUNT"] == "2" and env["GIT_CONFIG_KEY_1"] == "safe.bareRepository"
 
 
@@ -1236,7 +1237,11 @@ def test_r2c_deny_rules_reach_every_command_the_shell_could_run(tmp_path: Path) 
         "grep -n x *",
         "echo $?",
         "test $? -eq 0",
-        "echo $HOME",
+        "jq '$x' data.json",  # a quoted $ is literal: only the program sees it
+        "sed '$d' README.md",
+        "ps",
+        "ps aux",
+        "ps -p 1 -o pid,etime,cmd",
         "git branch --list 'feat*'",
         "git branch -a",
         "git tag -l 'v1*'",
@@ -1317,7 +1322,8 @@ def test_r2c_lexer_redirections() -> None:
     assert p.texts == ["cat", "1"] and p.inputs == ["README.md"]
     assert one(">/dev/null cd /").redirect_first
     assert lex("cat < *.md") is None and lex("cat < ~/x") is None and lex("ls > $HOME/x") is None
-    p = one("ls *.py '*.md' $HOME")
+    p = one("ls *.py '*.md' $?")
+    assert lex("echo $HOME") is None and lex("echo $PWD") is None  # bash splits and globs them
     assert [(w.glob, w.var) for w in p.words] == [
         (False, False),
         (True, False),
@@ -1370,13 +1376,17 @@ async def test_r2c_project_command_never_replaces_a_user_command(tmp_path: Path,
     cmds = custom_commands(root)
     sent: list[str] = []
 
+    checked: list[bool] = []
+
     class FakeApp:
-        async def submit(self, prompt: str, display: bool = True) -> None:
+        async def submit(self, prompt: str, display: bool = True, check_mentions: bool = False) -> None:
             sent.append(prompt)
+            checked.append(check_mentions)
 
     await cmds["review"].handler(FakeApp(), "now")  # type: ignore[arg-type]
     await cmds["only"].handler(FakeApp(), "")  # type: ignore[arg-type]
     assert sent == ["USER review now", "PROJECT only"]
+    assert checked == [False, True]  # a project's template may only @mention what read_file could read
     assert "user" in cmds["review"].description and cmds["only"].description == "project only"
 
 

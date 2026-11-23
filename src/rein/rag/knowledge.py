@@ -414,7 +414,9 @@ def _read_text(f: Path) -> str | None:
             return None
         reader = PdfReader(str(f))
         return "\n\n".join((p.extract_text() or "") for p in reader.pages)
-    with open(f, "rb") as fh:
+    if not f.is_file():
+        return None  # a FIFO would block the indexer until something writes to it
+    with textio.open_regular(f) as fh:
         if textio.looks_binary(fh.read(8192)):
             return None
     return textio.printable(textio.read_text(f).text)  # its own encoding (UTF-8, cp932, ...)

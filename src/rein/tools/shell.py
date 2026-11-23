@@ -45,6 +45,7 @@ from rein.paths import expand_user, outputs_dir
 from rein.procutil import group_kwargs, kill_tree, which
 from rein.providers import all_key_envs
 from rein.tools.base import Tool, ToolContext, ToolResult, error
+from rein.tools.gitcheck import harden_env
 from rein.tools.shell_policy import (
     Simple,
     danger,
@@ -55,6 +56,10 @@ from rein.tools.shell_policy import (
     suggest_rule,
     unsafe_parts,
 )
+
+# Git Bash parses its command line with Cygwin's rules, which turn \\ into \ inside quotes (Python quotes
+# for the MSVC rules): the command would differ from the one approved. A script file passes it unchanged.
+SCRIPT_FILE = os.name == "nt"
 
 # The classifier lives in shell_policy; these names stay importable from here.
 __all__ = [
@@ -145,18 +150,25 @@ class Bash(Tool):
                 env.pop(name, None)
         if os.name == "nt":  # Python children print UTF-8 to the pipe instead of the ANSI code page
             env.setdefault("PYTHONIOENCODING", "utf-8")
-        _harden_git(env)
+        harden_env(env)
         shell = find_bash(cfg.shell)
         if shell is None:
             return error(NO_BASH_HELP, summary="bash not found")
         fd, marker = tempfile.mkstemp(prefix="rein-cwd-")
         os.close(fd)
+        script = wrap_command(args.command, marker)
+        script_file: str | None = None
         t0 = time.monotonic()
         try:
+            if SCRIPT_FILE:
+                sfd, script_file = tempfile.mkstemp(prefix="rein-cmd-", suffix=".sh")
+                with os.fdopen(sfd, "wb") as f:
+                    f.write(script.encode("utf-8"))
+                argv = [shell, script_file.replace("\\", "/")]
+            else:
+                argv = [shell, "-c", script]
             proc = await asyncio.create_subprocess_exec(
-                shell,
-                "-c",
-                wrap_command(args.command, marker),
+                *argv,
                 cwd=cwd,
                 env=env,
                 stdin=asyncio.subprocess.DEVNULL,
@@ -164,8 +176,9 @@ class Bash(Tool):
                 stderr=asyncio.subprocess.STDOUT,
                 **group_kwargs(),
             )
-        except OSError as e:
+        except (OSError, ValueError) as e:  # ValueError: a NUL byte or an unencodable character
             _read_marker(marker)  # removes it
+            _remove(script_file)
             return error(f"Could not start {shell}: {e}. {NO_BASH_HELP}", summary="shell failed to start")
         capture = _Capture(ctx, args)
         timed_out = False
@@ -181,6 +194,8 @@ class Bash(Tool):
             await _kill_tree(proc)
             raise
         finally:
+            capture.close()
+            _remove(script_file)
             new_cwd = _read_marker(marker)
         if new_cwd and new_cwd.is_dir():
             ctx.cwd = new_cwd
@@ -217,6 +232,7 @@ class _Capture:
         self.tail_len = 0
         self.total = 0
         self.log_path: Path | None = None
+        self.log_error: str | None = None  # the full log couldn't be written (read-only checkout, disk full)
         self._log: BinaryIO | None = None
         self._last_emit = 0.0
 
@@ -233,10 +249,10 @@ class _Capture:
                 self.tail.append(rest)
                 self.tail_len += len(rest)
             # Open the full log *before* trimming the tail, so no chunk is ever lost.
-            if self._log is None and self.total > self.HEAD + self.TAIL:
+            if self._log is None and self.log_error is None and self.total > self.HEAD + self.TAIL:
                 self._open_log()
             elif self._log is not None and rest:
-                self._log.write(rest)
+                self._write(rest)
             while self.tail and self.tail_len - len(self.tail[0]) > self.TAIL:
                 self.tail_len -= len(self.tail.popleft())
             now = time.monotonic()
@@ -246,32 +262,52 @@ class _Capture:
                 last = [ln for ln in recent.splitlines() if ln.strip()]
                 if last:
                     self.ctx.emit(ToolProgress(self.ctx.tool_use_id, last[-1][:200]))
-        if self._log:
-            self._log.close()
+        self.close()
+
+    def close(self) -> None:
+        if self._log is not None:
+            with contextlib.suppress(OSError):
+                self._log.close()
+            self._log = None
 
     def _open_log(self) -> None:
-        self.log_path = (
-            outputs_dir(self.ctx.root) / f"bash-{self.ctx.tool_use_id[-10:] or int(time.time())}.log"
-        )
-        log = self._log = open(self.log_path, "wb")
-        log.write(bytes(self.head))
+        try:
+            path = outputs_dir(self.ctx.root) / f"bash-{self.ctx.tool_use_id[-10:] or int(time.time())}.log"
+            self._log = open(path, "wb")
+        except OSError as e:  # the head and tail are still kept: the command runs on
+            self.log_error = str(e)
+            return
+        self.log_path = path
+        self._write(bytes(self.head))
         for c in self.tail:
-            log.write(c)
+            self._write(c)
+
+    def _write(self, data: bytes) -> None:
+        assert self._log is not None
+        try:
+            self._log.write(data)
+        except OSError as e:
+            self.log_error = f"{self.log_path}: {e}"
+            self.log_path = None
+            self.close()
 
     def render(self) -> str:
         tail = b"".join(self.tail)
         if self.total <= self.HEAD + self.TAIL:
             return textio.decode_output(bytes(self.head) + tail)
-        head = textio.decode_output(bytes(self.head))
+        head = bytes(self.head)
         tail = tail[-self.TAIL :]  # the deque may hold up to one extra read chunk
-        omitted = self.total - len(self.head) - len(tail)
-        where = (
-            f" Full log: {self.log_path} (page it with read_file offset/limit or grep)."
-            if self.log_path
-            else ""
-        )
+        enc = textio.output_codec(head, tail, cut=True)  # one codec for both: a character may be split
+        omitted = self.total - len(head) - len(tail)
+        if self.log_path:
+            where = f" Full log: {self.log_path} (page it with read_file offset/limit or grep)."
+        elif self.log_error:
+            where = f" (The full log couldn't be saved: {self.log_error}.)"
+        else:
+            where = ""
         return (
-            f"{head}\n\n[... {omitted:,} bytes of output omitted.{where} ...]\n\n{textio.decode_output(tail)}"
+            f"{head.decode(enc, 'replace')}\n\n[... {omitted:,} bytes of output omitted.{where} ...]\n\n"
+            f"{tail.decode(enc, 'replace')}"
         )
 
 
@@ -279,8 +315,11 @@ def _unsafe_parts(parts: list[Simple], ctx: ToolContext) -> list[list[str]]:
     """Simple commands that need approval (see :func:`rein.tools.shell_policy.unsafe_parts`)."""
     from rein.tools.fs import allowed_roots
 
+    bash = find_bash(ctx.settings.shell.shell)
+    if bash is None or not is_bash(bash):
+        return [p.texts for p in parts]  # the classifier models bash: in another shell nothing is read-only
     extra: list[Path] = []
-    if os.name == "nt" and (bash := find_bash(ctx.settings.shell.shell)) is not None:
+    if os.name == "nt":
         root = Path(bash).parent.parent  # Git Bash puts its own tools first on PATH
         extra = [root / "usr" / "bin", root / "mingw64" / "bin"]
     return unsafe_parts(
@@ -303,33 +342,33 @@ def _msys_to_native(raw: str) -> str:
     return raw
 
 
-def _harden_git(env: dict[str, str]) -> None:
-    """Make git ignore bare repositories it merely finds (a cloned repo can ship one whose config runs
-    programs on `git status`); explicit --git-dir still works. Git's GIT_CONFIG_COUNT protocol."""
-    try:
-        n = int(env.get("GIT_CONFIG_COUNT", "0") or 0)
-    except ValueError:
-        n = 0
-    env[f"GIT_CONFIG_KEY_{n}"] = "safe.bareRepository"
-    env[f"GIT_CONFIG_VALUE_{n}"] = "explicit"
-    env["GIT_CONFIG_COUNT"] = str(n + 1)
-
-
 NO_BASH_HELP = (
     "The bash tool needs a bash shell. On Windows, install Git for Windows (it provides Git Bash) or set "
     'shell.shell = "C:/path/to/bash.exe" in .rein/config.toml; WSL users can run rein inside WSL.'
 )
 
 
+def is_bash(shell: str) -> bool:
+    return Path(shell).name.lower() in ("bash", "bash.exe")
+
+
 def _default_shell() -> str:
+    """bash: $SHELL when it is bash, else bash on PATH or /bin/bash, and /bin/sh only as a last resort.
+
+    Never zsh, although it is macOS's login shell: the read-only classifier models bash, and zsh reads
+    the same text differently (``**/`` recurses into every directory, ``=cmd`` expands to a path).
+    """
     sh = os.environ.get("SHELL", "")
-    if sh.endswith(("bash", "zsh")) and Path(sh).exists():
+    if is_bash(sh) and Path(sh).is_file():
         return sh
+    if found := which("bash"):
+        return found
     return "/bin/bash" if Path("/bin/bash").exists() else "/bin/sh"
 
 
 def find_bash(configured: str | None = None) -> str | None:
-    """The shell for the bash tool: ``shell.shell``, else $SHELL or /bin/bash, else Git Bash on Windows."""
+    """The shell for the bash tool: ``shell.shell``, else bash (see :func:`_default_shell`), else Git
+    Bash on Windows. With a configured shell that isn't bash, no command counts as read-only."""
     if configured:
         p = expand_user(configured)
         if p is not None and p.is_file():
@@ -386,5 +425,7 @@ def _read_marker(marker: str) -> Path | None:
             os.unlink(marker)
 
 
-def bash_error(msg: str) -> ToolResult:  # small helper for callers that pre-validate commands
-    return error(msg)
+def _remove(path: str | None) -> None:
+    if path:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
