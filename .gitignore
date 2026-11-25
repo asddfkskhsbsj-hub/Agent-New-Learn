@@ -22,3 +22,6 @@ htmlcov/
 .rein/config.local.toml
 .rein/permissions.local.json
 rein-session-*.md
+
+# CI test report
+junit.xml
