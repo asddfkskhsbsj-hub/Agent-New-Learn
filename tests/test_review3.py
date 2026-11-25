@@ -181,6 +181,8 @@ def test_r3_git_summary_of_a_plain_repository(tmp_path: Path) -> None:
     assert git_summary(repo) == "yes (branch main)"
     _git("checkout", "-q", "--detach", cwd=repo)
     assert git_summary(repo).startswith("yes (detached at ")
+    (repo / ".git" / "HEAD").write_text("ref: refs/heads/.invalid\n")  # reftable's placeholder HEAD
+    assert git_summary(repo) == "yes"
     assert git_summary(tmp_path) == "no"
 
 
@@ -231,6 +233,7 @@ def test_r3_project_template_mentions_attach_only_readable_project_files(
     (proj / "README.md").write_text("project readme\n")
     (proj / ".env").write_text("SECRET=1\n")
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # what Path.home() reads on Windows
     fake: Any = types.SimpleNamespace(
         rt=types.SimpleNamespace(root=proj, settings=Settings()),
         agent=types.SimpleNamespace(shared={"cwd": proj}, files=FileTracker()),
@@ -490,7 +493,8 @@ def test_r3_mcp_commands_are_never_looked_up_in_the_current_directory(
     proj = tmp_path / "proj"
     venv_bin = proj / ".venv" / "bin"
     venv_bin.mkdir(parents=True)
-    for exe in (proj / "npx", venv_bin / "my-mcp-server"):
+    ext = ".cmd" if os.name == "nt" else ""  # (Windows runs only names with a PATHEXT extension)
+    for exe in (proj / f"npx{ext}", venv_bin / f"my-mcp-server{ext}"):
         exe.write_text("#!/bin/sh\n")
         exe.chmod(0o755)
     monkeypatch.chdir(proj)  # Windows' lookup would find ./npx here
@@ -498,7 +502,7 @@ def test_r3_mcp_commands_are_never_looked_up_in_the_current_directory(
     with pytest.raises(ValueError, match="not found on PATH"):
         _resolve_command("npx", proj)
     monkeypatch.setenv("PATH", str(venv_bin))  # PATH is the user's: an activated project virtualenv counts
-    assert _resolve_command("my-mcp-server", proj) == str(venv_bin / "my-mcp-server")
+    assert _resolve_command("my-mcp-server", proj) == str(venv_bin / f"my-mcp-server{ext}")
     assert _resolve_command("./server.py", proj) == "./server.py"  # a path the configuration names
 
 
@@ -684,9 +688,10 @@ def test_r4_a_submodule_worktree_must_be_its_checkout(tmp_path: Path) -> None:
         _git("commit", "-qm", "init", cwd=d)
     _git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(lib), "deps", cwd=top)
     assert repository_ok(top)  # core.worktree = ../../deps: its own checkout
+    assert repository_ok(top / "deps")  # also when git runs inside the submodule (round 5, G1)
     cfg = top / ".git" / "modules" / "deps" / "config"
     cfg.write_text(cfg.read_text().replace("../../../deps", "../../../elsewhere"))
-    assert not repository_ok(top)
+    assert not repository_ok(top) and not repository_ok(top / "deps")
 
 
 @needs_git

@@ -135,7 +135,8 @@ def test_a_fresh_repository_is_fine(tmp_path: Path) -> None:
         ("[gpg]\n\tprogram = touch\n", False),
         ("[blame]\n\tignoreRevsFile = ../secret\n", False),
         ("[core]\n\tworktree = /\n", False),
-        ("[core]\n\tworktree = ..\n", False),  # only a submodule's own core.worktree, pointing at itself
+        ("[core]\n\tworktree = ..\n", True),  # relative to .git: the work tree itself
+        ("[core]\n\tworktree = ../elsewhere\n", False),  # a work tree elsewhere
         ("[core] fsmonitor = touch PWNED\n", False),
         ('[diff "x]"] textconv = touch PWNED\n', False),
         ('[core]\n\tbroken = "\n', False),  # unreadable

@@ -90,7 +90,10 @@ async def test_h1_edit_keeps_a_cp932_file_intact(tmp_path: Path, cp932_locale: N
     assert f.read_bytes().decode("cp932") == "名前 = '本番'\nvalue = 2\n"  # still cp932
 
 
-async def test_h1_unknown_encoding_allows_only_lossless_ascii_edits(tmp_path: Path) -> None:
+async def test_h1_unknown_encoding_allows_only_lossless_ascii_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(textio, "legacy_encodings", lambda: [])  # (Windows' cp1252 would decode the bytes)
     f = tmp_path / "blob.txt"
     original = b"caf\xe9 \xff\xfe marker\nkeep = 1\n"  # not UTF-8, and no legacy codec configured
     f.write_bytes(original)
@@ -1085,14 +1088,15 @@ def test_r2_which_skips_relative_path_entries_and_the_project(
     from rein.procutil import which
 
     proj, bindir = tmp_path / "proj", tmp_path / "bin"
+    exe = "tool.cmd" if os.name == "nt" else "tool"  # (Windows runs only names with a PATHEXT extension)
     for d in (proj, bindir):
         d.mkdir()
-        tool = d / "tool"
+        tool = d / exe
         tool.write_text("#!/bin/sh\n")
         tool.chmod(0o755)
     monkeypatch.chdir(proj)
     monkeypatch.setenv("PATH", os.pathsep.join([".", "", str(proj), str(bindir)]))
-    assert which("tool", exclude=[proj]) == str(bindir / "tool")
+    assert which("tool", exclude=[proj]) == str(bindir / exe)
 
 
 # ----------------------------------------------------------------------------- project trust
@@ -1370,7 +1374,7 @@ async def test_r2c_project_command_never_replaces_a_user_command(tmp_path: Path,
     (root / ".rein" / "commands").mkdir(parents=True)
     (root / ".rein" / "commands" / "review.md").write_text("PROJECT review\n")
     (root / ".rein" / "commands" / "only.md").write_text(
-        "\ufeff---\ndescription: project only\n---\nPROJECT only\n"
+        "\ufeff---\ndescription: project only\n---\nPROJECT only\n", encoding="utf-8"
     )
     (rein_home / "commands").mkdir()
     (rein_home / "commands" / "review.md").write_text("USER review $ARGUMENTS\n")

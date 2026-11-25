@@ -229,7 +229,7 @@ _LFS_INERT = {
 }
 
 
-def _entry_ok(name: str, readings: set[str], config_dir: Path, submodule_work: Path | None) -> bool:
+def _entry_ok(name: str, readings: set[str], config_dir: Path, work: Path) -> bool:
     """Whether a config entry is inert for read-only git commands (see the module docstring)."""
     section, _, key = name.rpartition(".")
     base, _, sub = section.partition(".")
@@ -244,10 +244,8 @@ def _entry_ok(name: str, readings: set[str], config_dir: Path, submodule_work: P
             return all(_boolean(v) for v in readings)
         if key == "hookspath":  # checked for the hook that read-only commands run, see _check_repo
             return all("%(" not in v and expand_user(v) is not None for v in readings)
-        if key == "worktree":  # only a submodule's own, pointing back at its checkout
-            return submodule_work is not None and all(
-                _resolved(v, config_dir) == submodule_work.resolve() for v in readings
-            )
+        if key == "worktree":  # only the work tree being checked (a submodule's own points back at it)
+            return all(_resolved(v, config_dir) == work.resolve() for v in readings)
         return key in _CORE_INERT
     if base == "extensions":
         if sub:
@@ -354,7 +352,8 @@ def head_branch(root: Path) -> str | None:
     if text.startswith("ref:"):
         text = text[4:].strip()
     if text.startswith("refs/heads/"):
-        return text.removeprefix("refs/heads/") or None
+        name = text.removeprefix("refs/heads/")
+        return None if name in ("", ".invalid") else name  # (reftable keeps the real HEAD elsewhere)
     if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", text):
         return f"detached at {text[:12]}"
     return None
@@ -368,7 +367,7 @@ def _common_dir(gitdir: Path) -> Path:
     return p if p.is_absolute() else gitdir / p
 
 
-def _check_repo(work: Path, gitdir: Path, submodule: bool) -> int:
+def _check_repo(work: Path, gitdir: Path) -> int:
     """Check one repository's configuration and hooks; returns its object id length (20 or 32)."""
     common = _common_dir(gitdir)
     id_len = 20
@@ -382,7 +381,7 @@ def _check_repo(work: Path, gitdir: Path, submodule: bool) -> int:
         if entries is None:
             raise Unsafe(f"{cfg}: can't be read with certainty")
         for name, readings in entries:
-            if not _entry_ok(name, readings, cfg.parent, work if submodule else None):
+            if not _entry_ok(name, readings, cfg.parent, work):
                 raise Unsafe(f"{cfg}: {name}")
             if name == "extensions.objectformat" and "sha256" in {v.lower() for v in readings}:
                 id_len = 32
@@ -462,7 +461,7 @@ def _walk(work: Path, gitdir: Path, depth: int, seen: list[Path]) -> None:
     seen.append(gitdir)
     if len(seen) > _MAX_REPOS or depth > _MAX_DEPTH:
         raise Unsafe("too many nested repositories")
-    id_len = _check_repo(work, gitdir, submodule=depth > 0)
+    id_len = _check_repo(work, gitdir)
     for rel in _gitlinks(gitdir, id_len):
         parts = rel.split("/")
         if os.path.isabs(rel) or any(p in ("", ".", "..") for p in parts):

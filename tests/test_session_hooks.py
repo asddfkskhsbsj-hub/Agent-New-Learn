@@ -57,11 +57,11 @@ async def test_shell_hooks_block_and_add_context(make_runtime, project):
 [[hooks]]
 event = "PreToolUse"
 matcher = "^bash$"
-command = "{sys.executable} {guard}"
+command = '"{sys.executable}" "{guard}"'
 
 [[hooks]]
 event = "UserPromptSubmit"
-command = "{sys.executable} {ctx_hook}"
+command = '"{sys.executable}" "{ctx_hook}"'
 """,
     )
     rt = await make_runtime([[tool("bash", command="rm -rf build")], [text("ok")]])
