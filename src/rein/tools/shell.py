@@ -151,6 +151,10 @@ class Bash(Tool):
         if os.name == "nt":  # Python children print UTF-8 to the pipe instead of the ANSI code page
             env.setdefault("PYTHONIOENCODING", "utf-8")
         harden_env(env)
+        if self.permission(args, ctx).read_only:
+            # A partial clone's lazy fetch is the only way a read-only git command reaches the network
+            # (its triggers are refused already); this switches it off for whatever the check missed.
+            env["GIT_NO_LAZY_FETCH"] = "1"
         shell = find_bash(cfg.shell, ctx.root)
         if shell is None:
             return error(NO_BASH_HELP, summary="bash not found")

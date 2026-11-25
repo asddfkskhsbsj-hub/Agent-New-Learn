@@ -457,6 +457,9 @@ model and an async `run`) and registering them on `runtime.registry` before crea
   timeout or interrupt, `taskkill /T` ends the shell's process tree; a background process whose shell has
   already exited is out of its reach (POSIX kills the whole process group). In Git Bash's mintty
   terminal, stdin looks like a pipe, so `rein -p` waits up to 3 s for piped input: add `< /dev/null`.
+- Read-only git commands run without approval only where the repository's own configuration is provably
+  inert (an allowlist of settings) and its git directory lies inside the workspace. A secret committed
+  and later deleted from the index can still appear in `git log -p` output.
 - The `bash` tool always runs bash, also on macOS where the login shell is zsh. `shell.shell` can name
   another shell, but the read-only classifier models bash, so with any other shell every command asks.
 - The Python grep fallback checks its deadline between files, so one pathological regex on a long line can

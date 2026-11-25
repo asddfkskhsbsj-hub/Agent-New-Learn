@@ -110,7 +110,8 @@ Independent reviewers then read the result:
   permissions;
 - in round 2, a third attacked the shell classifier and the trust gate;
 - in round 3, one attacked the classifier again, and one reviewed everything changed since the baseline;
-- in round 4, the same two checked the round-3 fixes and attacked the code they changed.
+- in round 4, the same two checked the round-3 fixes and attacked the code they changed;
+- in round 5 they did so again, and CI ran the suite on real Windows and macOS runners.
 
 Every claim was re-run on the current code before anything was changed; all reproduced except where
 noted.
@@ -377,6 +378,60 @@ Its smaller points:
 - a write that will be refused no longer asks for approval first;
 - the remaining plain `open()` calls go through `textio.open_regular`.
 
+**Round 5.** Both reviewers confirmed every round-4 fix, and the regression reviewer found no security
+issue in it.
+
+The classifier reviewer found five ways around it:
+
+- **High**:
+  - `ps -eHT`: procps refuses a thread view combined with a hierarchy view, and parses everything again
+    as BSD options, `e` included;
+  - a `.git` pointing outside the workspace (a `gitdir:` file, a symlink, a `commondir`) let
+    `git show` print another repository's files;
+- **Medium-high**: `.git/HEAD` text went verbatim into the system prompt, where it could close the
+  environment block;
+- **Medium**:
+  - `format.pretty = %G?` made `git log` verify signatures with gpg;
+  - a committed `.env` was printed by `git show HEAD`, `git grep` and `git log -p`, while `cat .env`
+    asks.
+
+Fixes:
+
+- `ps` drops the thread and hierarchy views. 17,000 combinations of what remains, mixed SysV and BSD
+  forms included, leak nothing on procps-ng 4.0.4.
+- A git or common directory outside the workspace asks. The exceptions are layouts that git's own
+  back-reference proves genuine: a linked worktree's `<gitdir>/gitdir`, and a submodule's
+  `core.worktree`.
+- HEAD yields only a well-formed ref name, and the prompt escapes control characters in the paths it
+  shows.
+- Signature formats (`%G`, `%(signature`) and `--show-signature` ask, and so does `format.pretty`
+  containing `%G`.
+- In a repository whose index tracks a secret-named file, the subcommands that print contents ask.
+- The `git diff` directory test now sees Git Bash's path spelling.
+
+The regression reviewer showed that the round-4 allowlist rejected ordinary repositories: a submodule
+checkout, a CI checkout, `scalar register`, gh's `remote.*.gh-resolved`, git-flow, git-town and git-svn
+settings, a per-repository `core.sshCommand`, and an in-repository `blame.ignoreRevsFile`. Network-only
+settings are inert while nothing fetches, and the auto-approved commands can't fetch, since every
+partial-clone trigger is refused. Such commands now also run with `GIT_NO_LAZY_FETCH=1`, which git ≥ 2.44
+honours. On that basis these settings, server-side settings, `commitGraph.*` and other tools' namespaces
+are accepted. So is `core.worktree` wherever it names the work tree being checked, and an
+ignore-revs file inside the work tree that isn't a secret. All 17 of the reviewer's ordinary
+repositories pass; a partial clone still asks.
+
+**CI on Windows and macOS.** The suite now runs on GitHub Actions on Linux (3.11, 3.13), Windows (3.11,
+3.13) and macOS (3.13). The first runs found:
+
+- tool output spelled paths with backslashes on Windows; every tool now writes forward slashes, which
+  Git Bash, Python and Windows all accept;
+- `http.<url>.extraheader`, which `actions/checkout` writes, made every git command ask;
+- tests that assumed POSIX: executables without a PATHEXT extension, `HOME` for `Path.home()`, TOML
+  strings with `C:\` paths, cp1252-unencodable test data, tab characters in file names, POSIX
+  permission bits;
+- tests that assumed ripgrep and a UTF-8 locale.
+
+macOS passed once the round-3 zsh and BSD `ps` fixes were in.
+
 Not changed, by design or as a known limitation:
 
 - The Python grep fallback checks its stop flag between files. A catastrophically backtracking regex on
@@ -392,9 +447,12 @@ Not changed, by design or as a known limitation:
   it, `.env` included. The `grep` tool does the same search with secret exclusions, and the bash tool's
   description and the plan-mode refusal point to it.
 - `echo $HOME` and other unquoted variables ask (see round 3); only `$?` is accepted.
-- Read-only git commands show tracked content. A git word that names a secret asks (`git show HEAD:.env`,
-  `git blame .env`), but a repository-wide command can still print a committed secret, as anyone who
-  clones the repository can read it: `git grep -e KEY`, or `git log -p` without a pathspec.
+- A secret that only history holds (committed, then deleted) can still be printed by `git log -p`:
+  only the index is checked for secret-named files. A secret that is still tracked makes every
+  content-printing git command ask.
+- On Windows with Python 3.11, the test run prints "Event loop is closed" at teardown. This is
+  CPython's own warning about subprocess pipes collected after a test's event loop closed; 3.12+ doesn't
+  print it.
 - On Windows, hook commands don't find programs in the project directory by a bare name
   (`NoDefaultCurrentDirectoryInExePath`); name them with a path (`.\guard.bat`).
 - The system prompt says which branch is checked out, but not how many files are modified; the model runs
@@ -410,7 +468,7 @@ Not changed, by design or as a known limitation:
 
 ## Verification
 
-- `pytest` passes: 606 tests (240 before) on Python 3.13 and 3.11 with the owner's pinned versions, and
+- `pytest` passes: 640 tests (240 before) on Python 3.13 and 3.11 with the owner's pinned versions, and
   with cp932 forced as the locale. `ruff check`, `ruff format --check` and `mypy` (59 source files) are
   clean.
 - Windows-only code paths (Git Bash discovery, `taskkill`, `pwd -W`, the stdin thread) can't run in this

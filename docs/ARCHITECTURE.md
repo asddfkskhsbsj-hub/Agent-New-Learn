@@ -243,8 +243,9 @@ simple command is read-only only if:
   `branch`/`tag`/`remote`/`stash`. Every word of a `git diff` is vetted like a file read: outside a
   repository, or with a path outside the work tree, git compares plain files (directories recursively,
   so two paths with a directory among them ask). `ps` takes only forms procps parses the same way as
-  SysV and as BSD options (it re-parses everything as BSD when a SysV value fails): flag clusters, pid
-  lists and formats, never BSD `e` (environments).
+  SysV and as BSD options (it re-parses everything as BSD when a SysV value or a flag combination fails):
+  flag clusters without the thread and hierarchy views, pid lists and formats, never BSD `e`
+  (environments).
 
 Every file the command reads (operands of content readers, `-f FILE` values, `< file` redirects) is vetted
 like a `read_file` path; once a pattern comes from `-e`/`-f`, every operand is a file. A glob is expanded
@@ -267,8 +268,13 @@ id length) and git's own discovery rules. It is an allowlist: every key must be 
 (output settings, remote URLs, branch tracking, Git LFS's standard filter ...); anything else asks, and so
 does a `post-index-change` hook. The config parser follows git's grammar, and values are checked in both
 readings git versions use (git 2.43 turns whitespace inside a value into spaces; newer versions keep it).
-Words of a git command that name a secret (`git show HEAD:.env`) ask like `cat .env`. rein itself never
-runs git unasked: the system prompt's branch is read from `HEAD`.
+Network-only settings (`http.*`, `credential.*`, `core.sshCommand` ...) count as inert because no
+auto-approved command can fetch: the partial-clone triggers are refused, and such commands also run with
+`GIT_NO_LAZY_FETCH=1`. The git directory must lie inside the workspace, unless git's own back-reference
+proves the layout genuine (a linked worktree, a submodule). Words of a git command that name a secret
+(`git show HEAD:.env`) ask like `cat .env`, and in a repository whose index tracks a secret-named file
+every content-printing subcommand asks. rein itself never runs git unasked: the system prompt's branch is
+read from `HEAD`, and only a well-formed ref name gets in.
 
 **Shell execution.** Each call runs bash (always bash: `$SHELL` only when it is bash, never zsh, whose `**/`
 and `=cmd` read the same text differently) with an `EXIT` trap that records the final working directory (it

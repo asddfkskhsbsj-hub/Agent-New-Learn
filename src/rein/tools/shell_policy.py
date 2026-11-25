@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from rein.paths import expand_user, is_within
-from rein.tools.gitcheck import repository_ok
+from rein.tools.gitcheck import repository_ok, tracks_secret
 from rein.tools.walk import looks_secret
 
 # ----------------------------------------------------------------------------- splitting
@@ -486,8 +486,12 @@ SAFE_GIT_GLOBAL = {"--no-pager", "-P", "--no-optional-locks", "--literal-pathspe
 # Options that write files, run programs or read files outside the repository (abbreviations count).
 _GIT_FORBIDDEN = (
     "--output", "--open-files-in-pager", "--no-index", "--contents", "--untracked", "--no-exclude-standard",
-    "--ignore-revs-file", "--file",
+    "--ignore-revs-file", "--file", "--show-signature",
 )  # fmt: skip
+# Format placeholders that verify signatures, which runs gpg on bytes the repository supplies
+_GIT_SIGNATURE_FORMAT = re.compile(r"%G|%\(signature", re.IGNORECASE)
+# Subcommands that print file contents: in a repository that tracks a secret file they ask (R5-2)
+_GIT_CONTENT = {"diff", "log", "show", "grep", "cat-file", "blame", "whatchanged", "stash"}
 _GIT_BRANCH_LIST = {
     "-a", "--all", "-r", "--remotes", "-l", "--list", "-v", "-vv", "--verbose", "--show-current", "--column",
     "--no-column", "--color", "--no-color", "-i", "--ignore-case", "--omit-empty",
@@ -733,6 +737,8 @@ def _git_read_only(args: list[str]) -> bool:
         name = a.split("=", 1)[0]
         if name.startswith("--") and len(name) >= 4 and any(f.startswith(name) for f in _GIT_FORBIDDEN):
             return False  # git accepts unambiguous abbreviations of long options too
+        if _GIT_SIGNATURE_FORMAT.search(a):
+            return False  # --pretty=%G?, --format=%(signature): verifying signatures runs gpg
         if a.startswith("-") and not a.startswith("--"):
             if sub == "grep" and any(ch in a for ch in "Of"):
                 return False  # -O<pager> runs a program; -f FILE reads patterns from any file
@@ -767,7 +773,7 @@ def _git_read_only(args: list[str]) -> bool:
     return True
 
 
-def _git_words_ok(args: list[str], cwds: Sequence[Path]) -> bool:
+def _git_words_ok(args: list[str], cwds: Sequence[Path], to_native: Callable[[str], str] = str) -> bool:
     """Words of any read-only git command: none may name a secret file, in a pathspec or the path half of
     ``REV:path`` (``git show HEAD:.env``, ``git blame .env``). A committed secret is in every clone of
     the repository, but reading it still needs the same approval as ``cat .env``.
@@ -784,11 +790,18 @@ def _git_words_ok(args: list[str], cwds: Sequence[Path]) -> bool:
             return False
     if words and words[0] == "diff":
         found = [
-            p for w in words[1:] if (p := expand_user(w)) is not None and any((c / p).exists() for c in cwds)
+            p
+            for w in words[1:]
+            if (p := expand_user(to_native(w))) is not None and any((c / p).exists() for c in cwds)
         ]
         if len(found) >= 2 and any((c / f).is_dir() for f in found for c in cwds):
             return False
     return True
+
+
+def _git_subcommand(args: list[str]) -> str | None:
+    words = [a for a in args if not a.startswith("-")]
+    return words[0] if words else None
 
 
 def _git_diff_paths(args: list[str]) -> list[str]:
@@ -807,7 +820,11 @@ def _git_diff_paths(args: list[str]) -> list[str]:
 # it parses every argument again as BSD options, where `e` prints each process's environment. So only
 # forms that parse the same way in both modes are accepted: flag clusters, pid lists and output
 # formats, never a user, group or session list, and never BSD `e`.
-_PS_FLAGS = set("AadfFHjlLMNTwy")  # SysV flags without a value (no u or x: `-aux` falls back to BSD)
+# SysV flags without a value. Not u or x (`-aux` falls back to BSD), and not the thread views (T, L) or
+# the hierarchy ones (H, M, --forest): procps refuses their combinations (`-eHT`) and parses everything
+# again as BSD options, `e` included. Nor y, which fails on its own. 15,000+ combinations of what is
+# left, with every value option and mixed with BSD words, leak nothing on procps-ng 4.0.4.
+_PS_FLAGS = set("AadfFjlNw")
 if not sys.platform.startswith(("darwin", "freebsd", "openbsd", "netbsd")):
     _PS_FLAGS.add("e")  # procps and MSYS: every process. On macOS and the BSDs -e prints environments.
 _PS_BSD_FLAGS = set("aAxuwrfjlvsXSTch")  # BSD flags, without e
@@ -817,7 +834,7 @@ _PS_SORT = re.compile(r"[-+]?[A-Za-z_]+(?:,[-+]?[A-Za-z_]+)*")
 _PS_VALUE = {"o": _PS_FORMAT, "O": _PS_FORMAT, "p": _PS_PIDS, "q": _PS_PIDS}  # SysV: -o FMT, -p PIDS ...
 _PS_BSD_VALUE = {"o": _PS_FORMAT, "O": _PS_FORMAT, "p": _PS_PIDS}  # BSD: o FMT, p PIDS (as last letter)
 _PS_LONG_VALUE = {"--pid": _PS_PIDS, "--ppid": _PS_PIDS, "--quick-pid": _PS_PIDS, "--format": _PS_FORMAT}
-_PS_LONG = {"--forest", "--no-headers", "--no-heading", "--headers", "--cumulative", "--deselect"}
+_PS_LONG = {"--no-headers", "--no-heading", "--headers", "--cumulative", "--deselect"}
 
 
 def _ps_read_only(args: list[str]) -> bool:
@@ -957,8 +974,9 @@ def is_read_only(
         return (
             not any(w.glob for w in sc.words)
             and _git_read_only(args)
-            and all(repository_ok(c) for c in cwds)
-            and _git_words_ok(args, cwds)
+            and all(repository_ok(c, None if path_ok is None else lambda d: path_ok(str(d))) for c in cwds)
+            and _git_words_ok(args, cwds, to_native)
+            and not (_git_subcommand(args) in _GIT_CONTENT and any(tracks_secret(c) for c in cwds))
             and all(
                 vet_operand(a, cwds, path_ok, glob=False, to_native=to_native) for a in _git_diff_paths(args)
             )

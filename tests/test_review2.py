@@ -1096,7 +1096,8 @@ def test_r2_which_skips_relative_path_entries_and_the_project(
         tool.chmod(0o755)
     monkeypatch.chdir(proj)
     monkeypatch.setenv("PATH", os.pathsep.join([".", "", str(proj), str(bindir)]))
-    assert which("tool", exclude=[proj]) == str(bindir / exe)
+    found = which("tool", exclude=[proj])  # (Windows file names are case-insensitive: tool.CMD is tool.cmd)
+    assert found is not None and os.path.normcase(found) == os.path.normcase(str(bindir / exe))
 
 
 # ----------------------------------------------------------------------------- project trust

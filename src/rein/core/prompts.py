@@ -215,12 +215,18 @@ def git_summary(root: Path) -> str:
     return f"yes ({head})" if head.startswith("detached") else f"yes (branch {head})"
 
 
+def _one_line(value: object) -> str:
+    """``value`` with control characters escaped: a directory name may contain a newline, and the
+    environment block must stay what it says it is."""
+    return "".join(ch if ch.isprintable() else ascii(ch)[1:-1] for ch in str(value))
+
+
 def build_system_prompt(pc: PromptContext) -> list[Block]:
     session_parts = [
         "<environment>",
-        f"Working directory: {pc.cwd}",
-        f"Project root: {pc.root}",
-        f"Git repository: {pc.git if pc.git is not None else git_summary(pc.root)}",
+        f"Working directory: {_one_line(pc.cwd)}",
+        f"Project root: {_one_line(pc.root)}",
+        f"Git repository: {_one_line(pc.git if pc.git is not None else git_summary(pc.root))}",
         f"Platform: {platform.system().lower()} {platform.release()}",
         *(
             [

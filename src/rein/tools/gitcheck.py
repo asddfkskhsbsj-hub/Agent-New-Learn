@@ -23,11 +23,12 @@ import os
 import re
 import stat
 import struct
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from rein import textio
-from rein.paths import expand_user
+from rein.paths import expand_user, is_within
+from rein.tools.walk import looks_secret
 
 _SECTION = re.compile(r"[A-Za-z0-9.-]+")
 _KEY = re.compile(r"[A-Za-z][A-Za-z0-9-]*")
@@ -173,10 +174,17 @@ _INERT_SECTIONS = {
     "advice", "alias", "am", "apply", "branch", "checkout", "clean", "color", "column", "commit",
     "feature", "fetch", "format", "fsmonitor", "gc", "gui", "help", "index", "init", "maintenance",
     "notes", "pack", "pull", "push", "rebase", "repack", "rerere", "stash", "status", "tag", "user",
-    "worktree",
-    # network transport only (proxies, TLS, auth headers such as actions/checkout's extraheader, URL
-    # rewrites): auto-approved commands never reach the network, as no lazy fetch is allowed
-    "http", "url",
+    "worktree", "commitgraph",
+    # Network transport only (proxies, TLS, auth headers such as actions/checkout's extraheader, URL
+    # rewrites, credential helpers): an auto-approved command never reaches the network. Its only way
+    # there is a partial clone's lazy fetch, whose triggers are refused (and which GIT_NO_LAZY_FETCH
+    # turns off for such commands, see tools/shell.py).
+    "http", "url", "credential", "protocol",
+    # Serving other repositories' fetches and pushes (uploadpack.packObjectsHook counts only in the
+    # user's own config): never involved in local commands.
+    "receive", "uploadpack", "transfer",
+    # Other tools' settings, which git itself never reads.
+    "gitflow", "git-town", "svn-remote", "svn",
 }  # fmt: skip
 # Sections whose top-level keys are inert, except these
 _INERT_EXCEPT = {
@@ -195,6 +203,7 @@ _CORE_INERT = {
     "commentchar", "commentstring", "filesreflocktimeout", "packedreflocktimeout", "sparsecheckout",
     "sparsecheckoutcone", "abbrev", "multipackindex", "warnambiguousrefs", "sharedrepository",
     "maxtreedepth", "hidedotfiles", "fsmonitorhookversion",
+    "sshcommand", "askpass", "gitproxy",  # network transport only (see "http" above)
 }  # fmt: skip
 _DIFF_INERT = {
     "renames", "algorithm", "mnemonicprefix", "noprefix", "colormoved", "colormovedws", "indentheuristic",
@@ -215,7 +224,14 @@ _REMOTE_INERT = {
     "skipdefaultupdate",
     "skipfetchall",
     "followremotehead",
-}  # fmt: skip  (not uploadpack/receivepack/vcs/promisor/partialclonefilter/proxy)
+    # network transport only (see "http" above), and gh's own bookkeeping
+    "uploadpack",
+    "receivepack",
+    "vcs",
+    "proxy",
+    "proxyauthmethod",
+    "gh-resolved",
+}  # fmt: skip  (never promisor or partialclonefilter: a partial clone fetches on read-only commands)
 _SUBMODULE_INERT = {"url", "active", "branch", "ignore", "fetchrecursesubmodules", "shallow"}
 _SUBMODULE_TOP = {"recurse", "fetchjobs", "active", "propagatebranches"}
 _LFS_INERT = {
@@ -233,8 +249,15 @@ def _entry_ok(name: str, readings: set[str], config_dir: Path, work: Path) -> bo
     """Whether a config entry is inert for read-only git commands (see the module docstring)."""
     section, _, key = name.rpartition(".")
     base, _, sub = section.partition(".")
+    if name == "format.pretty":  # %G...: git log verifies each signature, with gpg
+        return not any("%G" in v for v in readings)
     if base in _INERT_SECTIONS:
         return True
+    if name == "blame.ignorerevsfile":  # a file whose lines blame echoes: one of the repository's own
+        return all(
+            (r := _resolved(v, work)) is not None and is_within(r, work) and not looks_secret(r)
+            for v in readings
+        )
     if base in _INERT_EXCEPT:
         return not sub and key not in _INERT_EXCEPT[base]
     if base == "core":
@@ -266,7 +289,7 @@ def _entry_ok(name: str, readings: set[str], config_dir: Path, work: Path) -> bo
         return key in _LFS_INERT  # (lfs.extension.*, lfs.customtransfer.*: programs git-lfs runs)
     if base == "pager":  # pager.<cmd> = true/false only switches paging; anything else names a program
         return not sub and all(_boolean(v) for v in readings)
-    return False  # include, gpg, credential, http, url, protocol, core.pager/editor/sshCommand ...
+    return False  # include, gpg, core.pager/editor, remote.*.promisor, anything unknown ...
 
 
 def _resolved(value: str, base: Path) -> Path | None:
@@ -337,23 +360,36 @@ def _is_git_directory(d: Path) -> bool:
     )
 
 
+_REF_NAME = re.compile(r"[^\x00-\x20\x7f~^:?*\[\\]{1,200}")  # git's check-ref-format, conservatively
+
+
 def head_branch(root: Path) -> str | None:
     """What ``HEAD`` of the repository at ``root`` names, read from its files: a branch name,
     "detached at <commit>", or None when that can't be told. Running git for this would let the
-    repository's own configuration run programs (fsmonitor, hooks, a lazy fetch)."""
+    repository's own configuration run programs (fsmonitor, hooks, a lazy fetch).
+
+    The text goes into the system prompt, so only a well-formed ref name gets through: a shipped
+    HEAD could otherwise close the prompt's <environment> block and add lines of its own.
+    """
     try:
         gitdir = _gitdir_of(root)
         if gitdir is None:
             return None
+        _contained(root, gitdir, lambda p: is_within(p, root))  # (another repository's branch isn't ours)
         head = gitdir / "HEAD"
-        text = os.readlink(head) if head.is_symlink() else _read(head, 255).decode("utf-8", "replace").strip()
+        if head.is_symlink():
+            text = os.readlink(head)
+        else:
+            text = _read(head, 255).decode("utf-8", "replace").split("\n", 1)[0].strip()
     except (Unsafe, OSError, ValueError):
         return None
     if text.startswith("ref:"):
         text = text[4:].strip()
     if text.startswith("refs/heads/"):
         name = text.removeprefix("refs/heads/")
-        return None if name in ("", ".invalid") else name  # (reftable keeps the real HEAD elsewhere)
+        if name == ".invalid" or ".." in name or not _REF_NAME.fullmatch(name) or not name.isprintable():
+            return None  # (.invalid: reftable keeps the real HEAD elsewhere)
+        return name
     if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", text):
         return f"detached at {text[:12]}"
     return None
@@ -422,12 +458,21 @@ def _gitlinks(gitdir: Path, id_len: int) -> tuple[str, ...]:
 
 
 def _parse_index(data: bytes, index: Path, id_len: int = 20) -> Iterator[str]:
-    """Gitlink paths of an index; entries are 40 bytes of stat data, the object id (``id_len``: 20 for
-    SHA-1, 32 for SHA-256), 2 bytes of flags (2 more when extended), then the path."""
+    """Gitlink paths of an index."""
     if len(data) < 12 or data[:4] != b"DIRC":
         raise Unsafe(f"{index}: not an index")
     if data.find(_GITLINK, 12) == -1:
         return  # no entry can have a submodule's mode: the common case, decided without parsing
+    for path, mode in _index_entries(data, index, id_len):
+        if mode & 0o170000 == 0o160000:
+            yield path
+
+
+def _index_entries(data: bytes, index: Path, id_len: int) -> Iterator[tuple[str, int]]:
+    """(path, mode) of every index entry; entries are 40 bytes of stat data, the object id (``id_len``:
+    20 for SHA-1, 32 for SHA-256), 2 bytes of flags (2 more when extended), then the path."""
+    if len(data) < 12 or data[:4] != b"DIRC":
+        raise Unsafe(f"{index}: not an index")
     version, count = struct.unpack(">II", data[4:12])
     if version not in (2, 3, 4):
         raise Unsafe(f"{index}: index version {version}")
@@ -451,16 +496,49 @@ def _parse_index(data: bytes, index: Path, id_len: int = 20) -> Iterator[str]:
                 path = data[start:end]
                 pos += (end - pos + 8) & ~7  # NUL-padded to a multiple of eight
             prev = path
-            if mode & 0o170000 == 0o160000:
-                yield os.fsdecode(path)
+            yield os.fsdecode(path), mode
     except (struct.error, IndexError, ValueError) as e:
         raise Unsafe(f"{index}: malformed") from e
 
 
-def _walk(work: Path, gitdir: Path, depth: int, seen: list[Path]) -> None:
+Inside = Callable[[Path], bool]
+
+
+def _contained(work: Path, gitdir: Path, inside: Inside | None) -> None:
+    """The git directory, and the common one it may name, must be inside the workspace: a shipped
+    ``.git`` (a ``gitdir:`` file, a symlink, a ``commondir``) could lead to another repository, the
+    user's own, and ``git show`` would print its files with no approval (``cat`` would ask).
+
+    Two genuine layouts keep their git directory elsewhere, and git records the way back in a place a
+    shipped ``.git`` can't write: a linked worktree's ``<gitdir>/gitdir`` names this ``.git`` file, and a
+    submodule's ``core.worktree`` names this checkout.
+    """
+    if inside is None:
+        return
+    common = _common_dir(gitdir)
+    if inside(gitdir) and inside(common):
+        return
+    back = gitdir / "gitdir"
+    if _kind(back) == "file" and gitdir.parent.name == "worktrees":
+        target = _resolved(_read(back, 4096).decode("utf-8", "surrogateescape").strip(), gitdir)
+        if target == (work / ".git").resolve() and gitdir.parent.parent.resolve() == common.resolve():
+            return
+    cfg = gitdir / "config"
+    if common == gitdir and _kind(cfg) == "file":
+        entries = _entries(_read(cfg, _MAX_CONFIG).decode("utf-8", "surrogateescape")) or []
+        if any(
+            n == "core.worktree" and all(_resolved(v, gitdir) == work.resolve() for v in r)
+            for n, r in entries
+        ):
+            return
+    raise Unsafe(f"{gitdir}: a git directory outside the workspace")
+
+
+def _walk(work: Path, gitdir: Path, depth: int, seen: list[Path], inside: Inside | None = None) -> None:
     seen.append(gitdir)
     if len(seen) > _MAX_REPOS or depth > _MAX_DEPTH:
         raise Unsafe("too many nested repositories")
+    _contained(work, gitdir, inside)
     id_len = _check_repo(work, gitdir)
     for rel in _gitlinks(gitdir, id_len):
         parts = rel.split("/")
@@ -469,7 +547,7 @@ def _walk(work: Path, gitdir: Path, depth: int, seen: list[Path]) -> None:
         sub = work.joinpath(*parts)
         sub_gitdir = _gitdir_of(sub)
         if sub_gitdir is not None:  # checked out: git status runs git inside it
-            _walk(sub, sub_gitdir, depth + 1, seen)
+            _walk(sub, sub_gitdir, depth + 1, seen, inside)
 
 
 def harden_env(env: dict[str, str]) -> dict[str, str]:
@@ -489,19 +567,94 @@ def harden_env(env: dict[str, str]) -> dict[str, str]:
     return env
 
 
-def repository_ok(cwd: Path) -> bool:
+def _discover(cwd: Path) -> tuple[Path, Path, bool] | None:
+    """(work tree, git directory, chosen by the user) as git finds them from ``cwd``; None: no repository.
+    A ``GIT_DIR`` in rein's environment is the user's own choice, so it isn't held to the workspace."""
+    if env_dir := os.environ.get("GIT_DIR"):
+        work = Path(os.environ.get("GIT_WORK_TREE") or cwd)
+        return work, Path(env_dir) if os.path.isabs(env_dir) else cwd / env_dir, True
+    for work in (cwd, *cwd.parents):
+        found = _gitdir_of(work)
+        if found is not None:
+            return work, found, False
+    return None
+
+
+def repository_ok(cwd: Path, inside: Inside | None = None) -> bool:
     """Whether git commands run in ``cwd`` use only configuration that runs nothing and reads nothing
-    outside the work tree (True outside a repository, where git has none to use)."""
+    outside the work tree (True outside a repository, where git has none to use). With ``inside`` (a
+    test for "in the workspace"), the repositories git uses must be in the workspace too."""
     try:
-        if env_dir := os.environ.get("GIT_DIR"):  # set in rein's environment: git uses it, no discovery
-            work = Path(os.environ.get("GIT_WORK_TREE") or cwd)
-            _walk(work, Path(env_dir) if os.path.isabs(env_dir) else cwd / env_dir, 0, [])
-            return True
-        for work in (cwd, *cwd.parents):
-            found = _gitdir_of(work)
-            if found is not None:
-                _walk(work, found, 0, [])
-                return True
+        found = _discover(cwd)
+        if found is not None:
+            work, gitdir, chosen = found
+            _walk(work, gitdir, 0, [], None if chosen else inside)
         return True
     except (Unsafe, OSError, UnicodeError, ValueError):
         return False
+
+
+# ---------------------------------------------------------------- tracked secrets (round 5, R5-2)
+
+# Lowercased pieces of secret names (tools/walk.SECRET_PATTERNS, SECRET_DIRS): an index without any of
+# these bytes records no secret-named path, which is decided without parsing it.
+_SECRET_HINTS = (
+    b".env", b".pem", b".key", b".p12", b".pfx", b"id_rsa", b"id_ed25519", b"id_ecdsa", b".netrc",
+    b".pgpass", b".git-credentials", b"credentials", b".keystore", b".npmrc", b".pypirc", b".ssh",
+    b".aws", b".gnupg", b".kube", b".docker",
+)  # fmt: skip
+_SECRETS_CACHE: dict[tuple[str, int, int, int, int], bool] = {}
+
+
+def tracks_secret(cwd: Path) -> bool:
+    """Whether the repository git uses from ``cwd`` (or a checked-out submodule) records a secret-named
+    file, ``.env`` or a key, in its index. Then ``git show HEAD`` or ``git grep`` prints it, so commands
+    that print repository content need the same approval as ``cat .env``. (A secret that only history
+    holds can't be found this way; see the README's limitations.)"""
+    try:
+        found = _discover(cwd)
+        if found is None:
+            return False
+        stack = [(found[0], found[1], 0)]
+        while stack:
+            work, gitdir, depth = stack.pop()
+            if depth > _MAX_DEPTH:
+                return True
+            id_len = 32 if _object_format(gitdir) == "sha256" else 20
+            if _index_has_secret(gitdir, id_len):
+                return True
+            for rel in _gitlinks(gitdir, id_len):
+                sub = work.joinpath(*rel.split("/"))
+                sub_gitdir = _gitdir_of(sub)
+                if sub_gitdir is not None:
+                    stack.append((sub, sub_gitdir, depth + 1))
+        return False
+    except (Unsafe, OSError, UnicodeError, ValueError):
+        return True  # (unreadable: assume the worst, the command only asks)
+
+
+def _object_format(gitdir: Path) -> str:
+    cfg = _common_dir(gitdir) / "config"
+    if _kind(cfg) != "file":
+        return "sha1"
+    for name, readings in _entries(_read(cfg, _MAX_CONFIG).decode("utf-8", "surrogateescape")) or []:
+        if name == "extensions.objectformat":
+            return min(v.lower() for v in readings)
+    return "sha1"
+
+
+def _index_has_secret(gitdir: Path, id_len: int) -> bool:
+    index = gitdir / "index"
+    if _kind(index) is None:
+        return False
+    st = index.stat()
+    key = (str(index), st.st_mtime_ns, st.st_size, st.st_ino, id_len)
+    if key not in _SECRETS_CACHE:
+        if len(_SECRETS_CACHE) > 32:
+            _SECRETS_CACHE.clear()
+        data = _read(index, _MAX_INDEX)
+        low = data.lower()
+        _SECRETS_CACHE[key] = any(h in low for h in _SECRET_HINTS) and any(
+            looks_secret(path) for path, _mode in _index_entries(data, index, id_len)
+        )
+    return _SECRETS_CACHE[key]
