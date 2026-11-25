@@ -86,12 +86,13 @@ def is_within(path: Path, root: Path) -> bool:
 
 
 def display_path(path: Path, root: Path) -> str:
-    """Short, human-friendly path: relative to the project, else ~-abbreviated."""
+    """Short, human-friendly path: relative to the project, else ~-abbreviated. Always with forward
+    slashes: Python, Git Bash and the Windows API all accept them, so the model sees one spelling."""
     p = path.resolve()
     try:
-        return str(p.relative_to(root.resolve())) or "."
+        return p.relative_to(root.resolve()).as_posix()
     except ValueError:
         try:
-            return "~/" + str(p.relative_to(Path.home()))
+            return "~/" + p.relative_to(Path.home()).as_posix()
         except ValueError:
-            return str(p)
+            return p.as_posix()

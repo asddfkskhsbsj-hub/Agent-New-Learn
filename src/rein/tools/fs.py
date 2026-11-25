@@ -720,6 +720,8 @@ class Grep(Tool):
         self, args: GrepInput, base: Path, ctx: ToolContext, keep: int, rg: str = "rg"
     ) -> tuple[list[str], bool] | ToolResult:
         cmd = [rg, "--color=never", "--no-messages", "--no-config", "--hidden"]
+        if os.name == "nt":
+            cmd += ["--path-separator", "/"]  # the spelling display_path uses everywhere
         if args.glob:
             cmd += ["--glob", args.glob]
         # Exclusions come after the user's glob: in ripgrep the later glob wins, so `glob=".env"`
@@ -777,7 +779,7 @@ class Grep(Tool):
         await proc.wait()
         if proc.returncode == 2 and err and not lines:
             return error(f"ripgrep error: {err.decode(errors='replace').strip()[:500]}")
-        root = str(ctx.root) + os.sep
+        root = (ctx.root.as_posix() if os.name == "nt" else str(ctx.root)).rstrip("/") + "/"
         return [ln.replace(root, "", 1) for ln in lines], stopped
 
     def _py(

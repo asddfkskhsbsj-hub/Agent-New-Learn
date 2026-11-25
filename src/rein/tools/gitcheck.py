@@ -174,6 +174,9 @@ _INERT_SECTIONS = {
     "feature", "fetch", "format", "fsmonitor", "gc", "gui", "help", "index", "init", "maintenance",
     "notes", "pack", "pull", "push", "rebase", "repack", "rerere", "stash", "status", "tag", "user",
     "worktree",
+    # network transport only (proxies, TLS, auth headers such as actions/checkout's extraheader, URL
+    # rewrites): auto-approved commands never reach the network, as no lazy fetch is allowed
+    "http", "url",
 }  # fmt: skip
 # Sections whose top-level keys are inert, except these
 _INERT_EXCEPT = {

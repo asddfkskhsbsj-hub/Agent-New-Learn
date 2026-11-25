@@ -45,10 +45,10 @@ pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX shell semantics")
         ("python --version", False),  # version managers and `pytest -h` can run repository code: asks
     ],
 )
-def test_read_only_classification(cmd, read_only):
+def test_read_only_classification(cmd, read_only, tmp_path):
     parts = split_command(cmd)
-    assert parts is not None
-    assert all(is_read_only(p) for p in parts) is read_only
+    assert parts is not None  # (judged from an empty directory: the checkout's own .git is no fixture)
+    assert all(is_read_only(p, None, tmp_path) for p in parts) is read_only
 
 
 def test_complex_commands_are_not_split():

@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -102,6 +103,9 @@ async def test_shell_bypasses_now_need_approval(make_runtime: Any, command: str)
 )
 async def test_read_only_commands_still_run_without_asking(make_runtime: Any, command: str):
     rt, ctx = await _ctx(make_runtime)
+    tool = command.split()[0]
+    if tool in ("git", "rg") and shutil.which(tool) is None:  # (optional tools; builtins such as cd aren't)
+        pytest.skip(f"{tool} not installed")
     (rt.root / "src").mkdir(exist_ok=True)
     (rt.root / "README.md").write_text("TODO\n")
     assert Bash().permission(BashInput(command=command), ctx).decision is Decision.ALLOW, command

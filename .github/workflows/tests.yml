@@ -32,6 +32,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - name: Install ripgrep (the grep tool's fast path)
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) sudo apt-get install -y -q ripgrep ;;
+            macOS) brew install ripgrep ;;
+            Windows) choco install ripgrep -y --no-progress ;;
+          esac
       - name: Install
         run: python -m pip install -e ".[dev,pdf]"
       - name: Lint and type check

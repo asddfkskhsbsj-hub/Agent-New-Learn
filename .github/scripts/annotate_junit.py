@@ -20,6 +20,8 @@ def _escape_property(text: str) -> str:  # a property value also ends at `:` or 
 
 
 def main(path: str) -> int:
+    if hasattr(sys.stdout, "reconfigure"):  # Windows consoles default to a code page; the runner reads UTF-8
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     if not Path(path).is_file():
         print(f"::warning title=pytest::{path} was not written (the run stopped before the report)")
         return 0

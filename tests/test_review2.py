@@ -958,8 +958,8 @@ def test_r2_classifier_allowlist_refuses(tmp_path: Path, command: str) -> None:
 @POSIX
 def test_r2_classifier_allowlist_still_allows(tmp_path: Path, command: str) -> None:
     root = _r2_project(tmp_path)
-    if command.startswith("git") and shutil_which("git") is None:
-        pytest.skip("git not installed")
+    if command.split()[0] in ("git", "rg") and shutil_which(command.split()[0]) is None:
+        pytest.skip(f"{command.split()[0]} not installed")
     assert Bash().permission(BashInput(command=command), _ctx(root)).decision is Decision.ALLOW, command
 
 

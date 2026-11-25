@@ -125,6 +125,11 @@ def test_a_fresh_repository_is_fine(tmp_path: Path) -> None:
         ("[core]\n\tpager = touch PWNED\n", False),
         ("[pager]\n\tlog = touch PWNED\n", False),
         ("[pager]\n\tbranch = false\n", True),
+        (
+            '[http "https://github.com/"]\n\textraheader = AUTHORIZATION: basic eA==\n',
+            True,
+        ),  # actions/checkout
+        ('[url "git@github.com:"]\n\tinsteadOf = https://github.com/\n', True),
         ("[include]\n\tpath = other.cfg\n", False),
         ('[includeIf "gitdir:/"]\n\tpath = other.cfg\n', False),
         ("[gpg]\n\tprogram = touch\n", False),
@@ -174,6 +179,8 @@ def test_hooks_that_read_only_commands_trigger(tmp_path: Path) -> None:
 def test_every_hooks_directory_git_might_use_is_checked(
     tmp_path: Path, config: str, worktree_config: str, hook_dir: str
 ) -> None:
+    if os.name == "nt" and "\t" in hook_dir:
+        pytest.skip("Windows file names can't contain a tab")
     repo = _repo(tmp_path / "r")
     _config(repo, config)
     if worktree_config:

@@ -96,6 +96,7 @@ async def test_edit_crlf_and_create(tmp_path, ctx):
     assert not r.is_error and (tmp_path / "new/dir/n.txt").read_text() == "hello\n"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
 async def test_write_preserves_mode_and_requires_read_for_overwrite(tmp_path, ctx):
     f = tmp_path / "run.sh"
     f.write_text("echo 1\n")
