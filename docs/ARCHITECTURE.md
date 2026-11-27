@@ -262,18 +262,24 @@ with a pattern, and deny rules are matched against every place a command could s
 verdicts too. The bash tool also sets `safe.bareRepository=explicit` for git, so a bare repository shipped
 in a project can't make `git status` run its configured programs. A non-bare `.git` that came with the
 project (an archive rather than a clone) can carry config and hooks too, so a git command is read-only only
-after `tools/gitcheck.repository_ok` has read the configuration git would use: the repository's and that
-of every checked-out submodule, found through the index's gitlinks (parsed with the repository's object
-id length) and git's own discovery rules. It is an allowlist: every key must be one known to be inert
+after `tools/gitcheck.repository_ok` has read the configuration git would use: the repository's, that
+of every checked-out submodule (found through the index's gitlinks, a split index's shared part
+included, parsed with the repository's object id length) and that of every repository under
+`.git/modules`, checked out or not (`diff.submodule=diff` runs git in it), all found by git's own
+discovery rules. It is an allowlist: every key must be one known to be inert
 (output settings, remote URLs, branch tracking, Git LFS's standard filter ...); anything else asks, and so
 does a `post-index-change` hook. The config parser follows git's grammar, and values are checked in both
 readings git versions use (git 2.43 turns whitespace inside a value into spaces; newer versions keep it).
 Network-only settings (`http.*`, `credential.*`, `core.sshCommand` ...) count as inert because no
-auto-approved command can fetch: the partial-clone triggers are refused, and such commands also run with
-`GIT_NO_LAZY_FETCH=1`. The git directory must lie inside the workspace, unless git's own back-reference
-proves the layout genuine (a linked worktree, a submodule). Words of a git command that name a secret
-(`git show HEAD:.env`) ask like `cat .env`, and in a repository whose index tracks a secret-named file
-every content-printing subcommand asks. rein itself never runs git unasked: the system prompt's branch is
+auto-approved command can reach the network: the partial-clone triggers and `cat-file --filters` (a
+Git LFS smudge downloads) are refused, and such commands run offline besides (`gitcheck.offline_env`:
+no transport, no LFS download, no credential helper, no lazy fetch). The git directory must lie inside
+the workspace, unless git's own back-reference proves the layout genuine (a linked worktree, a
+submodule), and no symlink among HEAD, objects, packs, refs and the index may lead out of it. Words of a
+git command that name a secret (`git show HEAD:.env`) ask like `cat .env`. In a repository whose index
+tracks a secret-named file (or a sparse directory, which may hide one), the commands that can print
+files their words don't name ask: `grep`, `cat-file`, `show`/`diff` with a patch, `log -p`; not
+`git log --stat`, `git blame FILE` or `git log -p -- FILE`. rein itself never runs git unasked: the system prompt's branch is
 read from `HEAD`, and only a well-formed ref name gets in.
 
 **Shell execution.** Each call runs bash (always bash: `$SHELL` only when it is bash, never zsh, whose `**/`

@@ -7,9 +7,9 @@ can: ``core.fsmonitor`` runs a program on ``git status``, a filter or textconv d
 echoes the lines of any file. Git itself treats such repositories as unsafe to work in.
 
 The shell classifier auto-approves read-only git commands, so before it does, :func:`repository_ok`
-reads the configuration git would use: the repository's, and that of every checked-out submodule
-(``git status`` recurses into them). It is an allowlist: every key must be one known to be inert for the
-commands rein auto-approves (output settings, remotes' URLs, branch tracking ...). Anything else, such
+reads the configuration git would use: the repository's, and that of every submodule (``git status``
+recurses into checked-out ones, and ``diff.submodule=diff`` runs git in the others' repositories). It
+is an allowlist: every key must be one known to be inert for the commands rein auto-approves (output settings, remotes' URLs, branch tracking ...). Anything else, such
 as a partial clone's lazy fetch through ``core.sshCommand``, or anything it can't read with certainty,
 counts as unsafe; the command then simply asks. The repository is found the way git finds it.
 
@@ -36,7 +36,9 @@ _MAX_CONFIG = 1 << 20  # a config file larger than this isn't plausible
 _MAX_INDEX = 1 << 30
 _MAX_REPOS = 64  # repository plus submodules examined per check
 _MAX_DEPTH = 4  # submodules of submodules ...
+_MAX_SCAN = 20_000  # directory entries looked at per repository (refs, objects, modules)
 _GITLINK = b"\x00\x00\xe0\x00"  # an index entry's mode field for a submodule (0o160000)
+_SPARSE_DIR = b"\x00\x00\x40\x00"  # ... for a sparse index's directory entry (0o040000)
 
 # Git LFS writes these exact filter commands; anything else in [filter] runs an arbitrary program.
 _LFS = {
@@ -172,13 +174,13 @@ def _entries(text: str) -> list[tuple[str, set[str]]] | None:
 # blame, ls-files ...): they configure output, or commands that never run without approval.
 _INERT_SECTIONS = {
     "advice", "alias", "am", "apply", "branch", "checkout", "clean", "color", "column", "commit",
-    "feature", "fetch", "format", "fsmonitor", "gc", "gui", "help", "index", "init", "maintenance",
+    "feature", "fetch", "format", "gc", "gui", "help", "index", "init", "maintenance",
     "notes", "pack", "pull", "push", "rebase", "repack", "rerere", "stash", "status", "tag", "user",
     "worktree", "commitgraph",
     # Network transport only (proxies, TLS, auth headers such as actions/checkout's extraheader, URL
-    # rewrites, credential helpers): an auto-approved command never reaches the network. Its only way
-    # there is a partial clone's lazy fetch, whose triggers are refused (and which GIT_NO_LAZY_FETCH
-    # turns off for such commands, see tools/shell.py).
+    # rewrites, credential helpers): an auto-approved command never reaches the network. Its ways there
+    # are a partial clone's lazy fetch and Git LFS's smudge filter, whose triggers are refused (partial
+    # clones, `cat-file --filters`), and offline_env switches both off for such commands besides.
     "http", "url", "credential", "protocol",
     # Serving other repositories' fetches and pushes (uploadpack.packObjectsHook counts only in the
     # user's own config): never involved in local commands.
@@ -360,7 +362,7 @@ def _is_git_directory(d: Path) -> bool:
     )
 
 
-_REF_NAME = re.compile(r"[^\x00-\x20\x7f~^:?*\[\\]{1,200}")  # git's check-ref-format, conservatively
+_REF_NAME = re.compile(r"[^\x00-\x20\x7f~^:?*\[\\<>]{1,200}")  # check-ref-format, and no tags (<, >)
 
 
 def head_branch(root: Path) -> str | None:
@@ -436,69 +438,93 @@ def _check_repo(work: Path, gitdir: Path) -> int:
     return id_len
 
 
-_LINKS_CACHE: dict[tuple[str, int, int, int, int], tuple[str, ...]] = {}
+# Lowercased pieces of secret names (tools/walk.SECRET_PATTERNS, SECRET_DIRS): a path without any of them
+# names no secret (tests/test_review3.py checks the claim), so the rest are never looked at closely.
+_SECRET_HINT = re.compile(
+    rb"\.(?:env|pem|key|p12|pfx|netrc|pgpass|npmrc|pypirc|ssh|aws|gnupg|kube|docker)"
+    rb"|id_(?:rsa|ed25519|ecdsa)|credentials"
+)
+_INDEX_CACHE: dict[tuple[object, ...], tuple[tuple[str, ...], bool]] = {}
 
 
-def _gitlinks(gitdir: Path, id_len: int) -> tuple[str, ...]:
-    """Paths of the submodules (gitlink entries) recorded in a work tree's index."""
-    index = gitdir / "index"  # per work tree: a linked worktree has its own
+def _index_info(gitdir: Path, id_len: int) -> tuple[tuple[str, ...], bool]:
+    """(submodule paths, whether a secret may be tracked) of a work tree's index: its own entries, and
+    those of every shared index a split index keeps most of them in (git keeps a few old ones; counting
+    them too errs on the side of asking). A sparse index's directory entry counts as a secret: the
+    files it stands for aren't listed. Read once per change: an index can be tens of megabytes."""
+    files = [gitdir / "index"] if _kind(gitdir / "index") is not None else []
     for d in dict.fromkeys([gitdir, _common_dir(gitdir)]):
-        for shared in d.glob("sharedindex.*"):  # a split index keeps most entries here
-            if _read(shared, _MAX_INDEX).find(_GITLINK, 12) != -1:
-                raise Unsafe(f"{shared}: split index with submodules")
-    if _kind(index) is None:
-        return ()
-    st = index.stat()
-    key = (str(index), st.st_mtime_ns, st.st_size, st.st_ino, id_len)
-    if key not in _LINKS_CACHE:  # an index can be tens of megabytes: read it once per change
-        if len(_LINKS_CACHE) > 32:
-            _LINKS_CACHE.clear()
-        _LINKS_CACHE[key] = tuple(_parse_index(_read(index, _MAX_INDEX), index, id_len))
-    return _LINKS_CACHE[key]
+        files += sorted(d.glob("sharedindex.*"))
+    stats = [(f, f.stat()) for f in files]
+    key = (id_len, *((str(f), st.st_mtime_ns, st.st_size, st.st_ino) for f, st in stats))
+    if key not in _INDEX_CACHE:
+        if len(_INDEX_CACHE) > 32:
+            _INDEX_CACHE.clear()
+        links: list[str] = []
+        secret = False
+        for f, _st in stats:
+            more, found = _scan_index(_read(f, _MAX_INDEX), f, id_len)
+            links += more
+            secret = secret or found
+        _INDEX_CACHE[key] = (tuple(dict.fromkeys(links)), secret)
+    return _INDEX_CACHE[key]
 
 
-def _parse_index(data: bytes, index: Path, id_len: int = 20) -> Iterator[str]:
-    """Gitlink paths of an index."""
+def _scan_index(data: bytes, index: Path, id_len: int) -> tuple[list[str], bool]:
+    """One index file's gitlink paths, and whether it may record a secret. Entries are 40 bytes of stat
+    data, the object id (``id_len``: 20 for SHA-1, 32 for SHA-256), 2 bytes of flags (2 more when
+    extended), then the path: NUL-padded to a multiple of eight bytes in versions 2 and 3, and
+    prefix-compressed against the previous entry's in version 4. Only entries a secret hint, a gitlink
+    or a sparse directory's mode may be in are decoded: most indexes skip the walk altogether."""
     if len(data) < 12 or data[:4] != b"DIRC":
         raise Unsafe(f"{index}: not an index")
-    if data.find(_GITLINK, 12) == -1:
-        return  # no entry can have a submodule's mode: the common case, decided without parsing
-    for path, mode in _index_entries(data, index, id_len):
-        if mode & 0o170000 == 0o160000:
-            yield path
-
-
-def _index_entries(data: bytes, index: Path, id_len: int) -> Iterator[tuple[str, int]]:
-    """(path, mode) of every index entry; entries are 40 bytes of stat data, the object id (``id_len``:
-    20 for SHA-1, 32 for SHA-256), 2 bytes of flags (2 more when extended), then the path."""
-    if len(data) < 12 or data[:4] != b"DIRC":
-        raise Unsafe(f"{index}: not an index")
-    version, count = struct.unpack(">II", data[4:12])
+    version, count = struct.unpack_from(">II", data, 4)
     if version not in (2, 3, 4):
         raise Unsafe(f"{index}: index version {version}")
+    links_here = data.find(_GITLINK, 12) != -1
+    sparse_here = data.find(_SPARSE_DIR, 12) != -1
+    # (paths are stored verbatim before version 4, so a hint is found in the raw bytes, with its place)
+    hits = [] if version == 4 else [(m.start(), m.end()) for m in _SECRET_HINT.finditer(data.lower())]
+    if version != 4 and not (hits or links_here or sparse_here):
+        return [], False
+    links: list[str] = []
+    secret, h = False, 0
     pos, prev = 12, b""
+    unpack = struct.unpack_from
     try:
         for _ in range(count):
-            (mode,) = struct.unpack(">I", data[pos + 24 : pos + 28])
-            (flags,) = struct.unpack(">H", data[pos + 40 + id_len : pos + 42 + id_len])
+            (mode,) = unpack(">I", data, pos + 24)
+            (flags,) = unpack(">H", data, pos + 40 + id_len)
             start = pos + 42 + id_len + (2 if version >= 3 and flags & 0x4000 else 0)
-            if version == 4:  # the path is prefix-compressed against the previous entry's
+            if version == 4:
                 byte = data[start]
                 strip, k = byte & 0x7F, start + 1
                 while byte & 0x80:
                     byte = data[k]
                     strip, k = ((strip + 1) << 7) | (byte & 0x7F), k + 1
                 end = data.index(b"\0", k)
-                path = prev[: len(prev) - strip] + data[k:end]
+                prev = path = prev[: len(prev) - strip] + data[k:end]
                 pos = end + 1
+                hinted = not secret and _SECRET_HINT.search(path.lower()) is not None
             else:
                 end = data.index(b"\0", start)
-                path = data[start:end]
-                pos += (end - pos + 8) & ~7  # NUL-padded to a multiple of eight
-            prev = path
-            yield os.fsdecode(path), mode
+                pos += (end - pos + 8) & ~7
+                while h < len(hits) and hits[h][1] <= start:
+                    h += 1  # (a hint that overlaps the path: the path may hold one finditer skipped)
+                hinted = not secret and h < len(hits) and hits[h][0] < end
+                path = data[start:end] if hinted or mode & 0o170000 == 0o160000 else b""
+            kind = mode & 0o170000
+            if kind == 0o160000 and path:  # (a split index strips the name of an entry it replaces)
+                links.append(os.fsdecode(path))
+            elif kind == 0o040000:
+                secret = True
+            if hinted and looks_secret(os.fsdecode(path)):
+                secret = True
+            if secret and not links_here:
+                break
     except (struct.error, IndexError, ValueError) as e:
         raise Unsafe(f"{index}: malformed") from e
+    return links, secret
 
 
 Inside = Callable[[Path], bool]
@@ -516,13 +542,17 @@ def _contained(work: Path, gitdir: Path, inside: Inside | None) -> None:
     if inside is None:
         return
     common = _common_dir(gitdir)
-    if inside(gitdir) and inside(common):
-        return
+    if not ((inside(gitdir) and inside(common)) or _leads_back(work, gitdir, common)):
+        raise Unsafe(f"{gitdir}: a git directory outside the workspace")
+    _links_stay(gitdir, common, inside)
+
+
+def _leads_back(work: Path, gitdir: Path, common: Path) -> bool:
     back = gitdir / "gitdir"
     if _kind(back) == "file" and gitdir.parent.name == "worktrees":
         target = _resolved(_read(back, 4096).decode("utf-8", "surrogateescape").strip(), gitdir)
         if target == (work / ".git").resolve() and gitdir.parent.parent.resolve() == common.resolve():
-            return
+            return True
     cfg = gitdir / "config"
     if common == gitdir and _kind(cfg) == "file":
         entries = _entries(_read(cfg, _MAX_CONFIG).decode("utf-8", "surrogateescape")) or []
@@ -530,41 +560,150 @@ def _contained(work: Path, gitdir: Path, inside: Inside | None) -> None:
             n == "core.worktree" and all(_resolved(v, gitdir) == work.resolve() for v in r)
             for n, r in entries
         ):
-            return
-    raise Unsafe(f"{gitdir}: a git directory outside the workspace")
+            return True
+    return False
+
+
+def _links_stay(gitdir: Path, common: Path, inside: Inside) -> None:
+    """No symlink among what git reads a repository from may lead elsewhere: a shipped ``.git`` whose
+    ``objects`` and ``refs`` are symlinks into another repository's makes ``git show HEAD:notes.txt``
+    print that one's files. (A target inside the workspace, or inside the git directories themselves
+    when a genuine layout keeps them outside it, is fine.) Loose objects are left alone: linking to
+    another repository's needs their ids, which name content the attacker would already have."""
+    bases = [gitdir.resolve(), common.resolve()]
+
+    def stays(path: Path) -> bool:
+        target = path.resolve()
+        return inside(target) or any(target.is_relative_to(b) for b in bases)
+
+    todo: list[tuple[Path, bool]] = []
+    for d in dict.fromkeys([gitdir, common]):
+        for name in _CONTENT_NAMES:
+            if (d / name).is_symlink() and not stays(d / name):
+                raise Unsafe(f"{d / name}: a symlink out of the workspace")
+        todo += [
+            (d / rel, rel == "refs")
+            for rel in ("objects", "objects/pack", "objects/info", "refs", "reftable")
+        ]
+    seen = 0
+    while todo:
+        d, deep = todo.pop()
+        try:
+            entries = list(os.scandir(d))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        seen += len(entries)
+        if seen > _MAX_SCAN:
+            raise Unsafe(f"{d}: too many entries to check")
+        for e in entries:
+            if e.is_symlink():
+                if not stays(Path(e.path)):
+                    raise Unsafe(f"{e.path}: a symlink out of the workspace")
+            elif deep and e.is_dir(follow_symlinks=False):
+                todo.append((Path(e.path), True))
+
+
+# What git reads a repository's commits and files from (hooks, info/exclude ... may well be symlinks
+# to shared folders, and are checked or harmless otherwise)
+_CONTENT_NAMES = ("HEAD", "objects", "refs", "packed-refs", "reftable", "index", "shallow", "commondir")
 
 
 def _walk(work: Path, gitdir: Path, depth: int, seen: list[Path], inside: Inside | None = None) -> None:
-    seen.append(gitdir)
+    seen.append(gitdir.resolve())
     if len(seen) > _MAX_REPOS or depth > _MAX_DEPTH:
         raise Unsafe("too many nested repositories")
     _contained(work, gitdir, inside)
     id_len = _check_repo(work, gitdir)
-    for rel in _gitlinks(gitdir, id_len):
+    for sub, sub_gitdir in _submodules(work, gitdir, id_len):
+        if sub_gitdir.resolve() not in seen:
+            _walk(sub, sub_gitdir, depth + 1, seen, inside)
+
+
+def _submodules(work: Path, gitdir: Path, id_len: int) -> Iterator[tuple[Path, Path]]:
+    """(work tree, git directory) of every submodule git may run in: each checked out one (git status
+    runs git inside it), then every repository kept in ``<common>/modules``, checked out or not. Git
+    uses one whose checkout is missing too: ``diff.submodule=diff`` makes ``git show`` run ``git diff``
+    in it, with its own configuration."""
+    for rel in _index_info(gitdir, id_len)[0]:
         parts = rel.split("/")
         if os.path.isabs(rel) or any(p in ("", ".", "..") for p in parts):
             raise Unsafe(f"submodule path {rel!r}")
         sub = work.joinpath(*parts)
         sub_gitdir = _gitdir_of(sub)
-        if sub_gitdir is not None:  # checked out: git status runs git inside it
-            _walk(sub, sub_gitdir, depth + 1, seen, inside)
+        if sub_gitdir is not None:
+            yield sub, sub_gitdir
+    for module in _modules(_common_dir(gitdir)):
+        yield _module_work(module, work), module
+
+
+def _modules(common: Path) -> list[Path]:
+    """The git directories under ``<common>/modules``: a submodule's name may hold slashes
+    (``modules/libs/a``), and a repository there keeps its own submodules in its own ``modules``."""
+    root = common / "modules"
+    if root.is_symlink():
+        raise Unsafe(f"{root}: a symlink")
+    if _kind(root) != "dir":
+        return []
+    found: list[Path] = []
+    todo, seen = [root], 0
+    while todo:
+        d = todo.pop()
+        entries = sorted(os.scandir(d), key=lambda e: e.name)
+        seen += len(entries)
+        if seen > _MAX_SCAN:
+            raise Unsafe(f"{root}: too many entries to check")
+        for e in entries:
+            if e.is_symlink():
+                raise Unsafe(f"{e.path}: a symlink among submodule repositories")
+            if e.is_dir(follow_symlinks=False):
+                (found if _is_git_directory(Path(e.path)) else todo).append(Path(e.path))
+    return found
+
+
+def _module_work(module: Path, work: Path) -> Path:
+    """A submodule repository's work tree: its ``core.worktree``, which must lie in the superproject's
+    (git writes a relative path to the checkout there), else the superproject's own."""
+    cfg = module / "config"
+    if _kind(cfg) == "file":
+        for name, readings in _entries(_read(cfg, _MAX_CONFIG).decode("utf-8", "surrogateescape")) or []:
+            if name == "core.worktree":
+                trees = {_resolved(v, module) for v in readings}
+                tree = trees.pop() if len(trees) == 1 else None
+                if tree is None or not tree.is_relative_to(work.resolve()):
+                    raise Unsafe(f"{cfg}: core.worktree outside the superproject")
+                return tree
+    return work
+
+
+def _add_config(env: dict[str, str], pairs: tuple[tuple[str, str], ...]) -> dict[str, str]:
+    """Append settings with git's GIT_CONFIG_COUNT protocol (they take precedence over every file)."""
+    try:
+        n = int(env.get("GIT_CONFIG_COUNT", "0") or 0)
+    except ValueError:
+        n = 0
+    for i, (key, value) in enumerate(pairs):
+        env[f"GIT_CONFIG_KEY_{n + i}"] = key
+        env[f"GIT_CONFIG_VALUE_{n + i}"] = value
+    env["GIT_CONFIG_COUNT"] = str(n + len(pairs))
+    return env
 
 
 def harden_env(env: dict[str, str]) -> dict[str, str]:
     """Make git ignore bare repositories it merely finds (a cloned repo can ship one whose config runs
     programs on `git status`; explicit --git-dir still works), and never let `git grep` fall back to
-    searching plain files outside a repository. Git's GIT_CONFIG_COUNT protocol."""
-    try:
-        n = int(env.get("GIT_CONFIG_COUNT", "0") or 0)
-    except ValueError:
-        n = 0
-    for i, (key, value) in enumerate(
-        (("safe.bareRepository", "explicit"), ("grep.fallbackToNoIndex", "false"))
-    ):
-        env[f"GIT_CONFIG_KEY_{n + i}"] = key
-        env[f"GIT_CONFIG_VALUE_{n + i}"] = value
-    env["GIT_CONFIG_COUNT"] = str(n + 2)
-    return env
+    searching plain files outside a repository."""
+    return _add_config(env, (("safe.bareRepository", "explicit"), ("grep.fallbackToNoIndex", "false")))
+
+
+def offline_env(env: dict[str, str]) -> dict[str, str]:
+    """For commands auto-approved as read-only: none needs the network, so whatever the check missed
+    can't reach it either. No lazy fetch (git 2.44+, or a patched 2.43), no git transport at all, no
+    Git LFS download (a smudge filter fetches what isn't stored locally), no credential helper, no
+    prompt. The settings that only configure the network can then stay inert (see _INERT_SECTIONS)."""
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_LFS_SKIP_SMUDGE"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return _add_config(env, (("protocol.allow", "never"), ("credential.helper", "")))
 
 
 def _discover(cwd: Path) -> tuple[Path, Path, bool] | None:
@@ -596,19 +735,10 @@ def repository_ok(cwd: Path, inside: Inside | None = None) -> bool:
 
 # ---------------------------------------------------------------- tracked secrets (round 5, R5-2)
 
-# Lowercased pieces of secret names (tools/walk.SECRET_PATTERNS, SECRET_DIRS): an index without any of
-# these bytes records no secret-named path, which is decided without parsing it.
-_SECRET_HINTS = (
-    b".env", b".pem", b".key", b".p12", b".pfx", b"id_rsa", b"id_ed25519", b"id_ecdsa", b".netrc",
-    b".pgpass", b".git-credentials", b"credentials", b".keystore", b".npmrc", b".pypirc", b".ssh",
-    b".aws", b".gnupg", b".kube", b".docker",
-)  # fmt: skip
-_SECRETS_CACHE: dict[tuple[str, int, int, int, int], bool] = {}
-
 
 def tracks_secret(cwd: Path) -> bool:
-    """Whether the repository git uses from ``cwd`` (or a checked-out submodule) records a secret-named
-    file, ``.env`` or a key, in its index. Then ``git show HEAD`` or ``git grep`` prints it, so commands
+    """Whether the repository git uses from ``cwd`` (or a submodule's) records a secret-named file,
+    ``.env`` or a key, in its index. Then ``git show HEAD`` or ``git grep`` prints it, so commands
     that print repository content need the same approval as ``cat .env``. (A secret that only history
     holds can't be found this way; see the README's limitations.)"""
     try:
@@ -616,18 +746,18 @@ def tracks_secret(cwd: Path) -> bool:
         if found is None:
             return False
         stack = [(found[0], found[1], 0)]
+        seen: set[Path] = set()
         while stack:
             work, gitdir, depth = stack.pop()
-            if depth > _MAX_DEPTH:
+            seen.add(gitdir.resolve())
+            if depth > _MAX_DEPTH or len(seen) > _MAX_REPOS:
                 return True
             id_len = 32 if _object_format(gitdir) == "sha256" else 20
-            if _index_has_secret(gitdir, id_len):
+            if _index_info(gitdir, id_len)[1]:
                 return True
-            for rel in _gitlinks(gitdir, id_len):
-                sub = work.joinpath(*rel.split("/"))
-                sub_gitdir = _gitdir_of(sub)
-                if sub_gitdir is not None:
-                    stack.append((sub, sub_gitdir, depth + 1))
+            stack += [
+                (s, g, depth + 1) for s, g in _submodules(work, gitdir, id_len) if g.resolve() not in seen
+            ]
         return False
     except (Unsafe, OSError, UnicodeError, ValueError):
         return True  # (unreadable: assume the worst, the command only asks)
@@ -641,20 +771,3 @@ def _object_format(gitdir: Path) -> str:
         if name == "extensions.objectformat":
             return min(v.lower() for v in readings)
     return "sha1"
-
-
-def _index_has_secret(gitdir: Path, id_len: int) -> bool:
-    index = gitdir / "index"
-    if _kind(index) is None:
-        return False
-    st = index.stat()
-    key = (str(index), st.st_mtime_ns, st.st_size, st.st_ino, id_len)
-    if key not in _SECRETS_CACHE:
-        if len(_SECRETS_CACHE) > 32:
-            _SECRETS_CACHE.clear()
-        data = _read(index, _MAX_INDEX)
-        low = data.lower()
-        _SECRETS_CACHE[key] = any(h in low for h in _SECRET_HINTS) and any(
-            looks_secret(path) for path, _mode in _index_entries(data, index, id_len)
-        )
-    return _SECRETS_CACHE[key]

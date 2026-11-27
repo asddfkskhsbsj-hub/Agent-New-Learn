@@ -484,14 +484,32 @@ SAFE_GIT = {
 }  # fmt: skip
 SAFE_GIT_GLOBAL = {"--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs", "--no-replace-objects"}
 # Options that write files, run programs or read files outside the repository (abbreviations count).
+# cat-file --filters runs smudge filters: Git LFS's downloads what isn't stored locally, and its
+# credential helper and ssh command come with it.
 _GIT_FORBIDDEN = (
     "--output", "--open-files-in-pager", "--no-index", "--contents", "--untracked", "--no-exclude-standard",
-    "--ignore-revs-file", "--file", "--show-signature",
+    "--ignore-revs-file", "--file", "--show-signature", "--filters",
 )  # fmt: skip
 # Format placeholders that verify signatures, which runs gpg on bytes the repository supplies
 _GIT_SIGNATURE_FORMAT = re.compile(r"%G|%\(signature", re.IGNORECASE)
-# Subcommands that print file contents: in a repository that tracks a secret file they ask (R5-2)
-_GIT_CONTENT = {"diff", "log", "show", "grep", "cat-file", "blame", "whatchanged", "stash"}
+# In a repository that tracks a secret-named file (R5-2), commands that may print the contents of files
+# their words don't name ask (_git_prints_content). Diff options that print contents, or test them
+# (pickaxe); git takes abbreviations of long options, so a prefix of one counts, except where it is a
+# real option's own name:
+_GIT_PATCH = (
+    "--patch", "--unified", "--patch-with-raw", "--patch-with-stat", "--binary", "--word-diff",
+    "--color-words", "--function-context", "--cc", "--dd", "--remerge-diff", "--check", "--pickaxe-regex",
+    "--pickaxe-all", "--textconv", "--ext-diff",
+)  # fmt: skip
+_GIT_PATCH_EXACT = {"--color", "--text"}
+_GIT_PATCH_LETTERS = set("puUWcLSG")  # -p, -U3, -W, -c, -L1,5:f, -Sstring, -Gregex
+# ... and the options that make show, diff and stash show print names and counts instead of a patch
+_GIT_NO_PATCH = {
+    "-s", "--no-patch", "--stat", "--numstat", "--shortstat", "--dirstat", "--summary", "--name-only",
+    "--name-status", "--raw", "--compact-summary", "--quiet",
+}  # fmt: skip
+# A revision git show prints as a file when it names a blob: an object id (`git show --stat <id>`)
+_GIT_MAYBE_BLOB = re.compile(r"[0-9a-fA-F]{4,64}(?:\^\{(?:blob)?\})?")
 _GIT_BRANCH_LIST = {
     "-a", "--all", "-r", "--remotes", "-l", "--list", "-v", "-vv", "--verbose", "--show-current", "--column",
     "--no-column", "--color", "--no-color", "-i", "--ignore-case", "--omit-empty",
@@ -799,9 +817,54 @@ def _git_words_ok(args: list[str], cwds: Sequence[Path], to_native: Callable[[st
     return True
 
 
-def _git_subcommand(args: list[str]) -> str | None:
-    words = [a for a in args if not a.startswith("-")]
-    return words[0] if words else None
+def _git_prints_content(args: list[str], cwds: Sequence[Path], to_native: Callable[[str], str] = str) -> bool:
+    """Whether a read-only git command may print the contents of files its words don't name (which
+    matters in a repository that tracks a secret, R5-2): grep and cat-file can; log and whatchanged
+    with a patch option; show, diff and stash show unless told to print names and counts. Not blame,
+    nor anything limited to files named on the command line (``git log -p -- app.py``,
+    ``git show HEAD:app.py``): _git_words_ok has vetted those names."""
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        i += 1
+    sub, rest = (args[i], args[i + 1 :]) if i < len(args) else ("", [])
+    if sub in ("grep", "cat-file"):
+        return True
+    if sub == "stash":
+        sub, rest = ("show" if rest[:1] == ["show"] else "log"), rest[1:]
+    if sub not in ("diff", "log", "show", "whatchanged"):
+        return False
+    options: list[str] = []
+    words: list[str] = []
+    paths: list[str] | None = None
+    for k, a in enumerate(rest):
+        if a == "--":
+            paths = rest[k + 1 :]
+            break
+        (options if a.startswith("-") else words).append(a)
+
+    def found(w: str, test: Callable[[Path], bool]) -> bool:
+        p = expand_user(to_native(w))
+        return p is not None and all(test(c / p) for c in cwds)
+
+    if paths is None:  # without --, git takes a word that isn't a revision but an existing path as a path
+        paths = [w for w in words if found(w, Path.exists)]
+        words = [w for w in words if w not in paths]
+    if paths and all(found(w, Path.is_file) for w in paths):
+        if not any(_GIT_MAYBE_BLOB.fullmatch(w) for w in words):
+            return False  # (a blob's id is printed whatever the paths)
+    if words and all(re.fullmatch(r"[^:]*:(?!/).*", w) for w in words):
+        return False  # REV:path, a named file (or a tree, whose names are printed); not :/message
+    patch = any(
+        (a.startswith("--") and (n := a.split("=", 1)[0]) not in _GIT_PATCH_EXACT and len(n) > 2
+         and any(o.startswith(n) for o in _GIT_PATCH))
+        or (not a.startswith("--") and _GIT_PATCH_LETTERS & set(a[1:]))
+        for a in options
+    )  # fmt: skip
+    if sub in ("log", "whatchanged"):
+        return patch  # (whatchanged prints --raw: names and object ids)
+    quiet = any(a.split("=", 1)[0] in _GIT_NO_PATCH for a in options)
+    blob = sub == "show" and any(_GIT_MAYBE_BLOB.fullmatch(w) for w in words)
+    return patch or not quiet or blob
 
 
 def _git_diff_paths(args: list[str]) -> list[str]:
@@ -822,8 +885,11 @@ def _git_diff_paths(args: list[str]) -> list[str]:
 # formats, never a user, group or session list, and never BSD `e`.
 # SysV flags without a value. Not u or x (`-aux` falls back to BSD), and not the thread views (T, L) or
 # the hierarchy ones (H, M, --forest): procps refuses their combinations (`-eHT`) and parses everything
-# again as BSD options, `e` included. Nor y, which fails on its own. 15,000+ combinations of what is
-# left, with every value option and mixed with BSD words, leak nothing on procps-ng 4.0.4.
+# again as BSD options, `e` included. Nor y, which fails on its own. And `e` (every process) never
+# with a pid list, --deselect or a BSD word: some such combinations still fail the SysV way
+# (`ps -efoargs:999 -p1 --deselect`). What is left leaks nothing on procps-ng 4.0.4: 23,000+ lists of
+# flag clusters with `e`, as many with formats and sort keys added, and 15,000+ combinations without
+# `e` of every value option and BSD words.
 _PS_FLAGS = set("AadfFjlNw")
 if not sys.platform.startswith(("darwin", "freebsd", "openbsd", "netbsd")):
     _PS_FLAGS.add("e")  # procps and MSYS: every process. On macOS and the BSDs -e prints environments.
@@ -838,11 +904,12 @@ _PS_LONG = {"--no-headers", "--no-heading", "--headers", "--cumulative", "--dese
 
 
 def _ps_read_only(args: list[str]) -> bool:
-    i = 0
+    i, every, picked = 0, False, False  # SysV `e` seen; a pid list, --deselect or a BSD word seen
     while i < len(args):
         a = args[i]
         if a.startswith("--"):
             name, eq, value = a.partition("=")
+            picked = picked or name in ("--pid", "--ppid", "--quick-pid", "--deselect")
             if a in _PS_LONG:
                 i += 1
                 continue
@@ -871,6 +938,8 @@ def _ps_read_only(args: list[str]) -> bool:
         k = 0
         while k < len(letters) and letters[k] in flags:
             k += 1
+        every = every or (dash and "e" in letters[:k])
+        picked = picked or not dash or (k < len(letters) and letters[k] in "pq")
         if k < len(letters):  # a value option: the rest of the word (SysV only), else the next word
             rx = values.get(letters[k])
             if rx is None:
@@ -886,7 +955,7 @@ def _ps_read_only(args: list[str]) -> bool:
             if not rx.fullmatch(value):  # (never a word that starts with -)
                 return False
         i += 1
-    return True
+    return not (every and picked)
 
 
 def _find_read_only(args: list[str]) -> bool:
@@ -976,7 +1045,7 @@ def is_read_only(
             and _git_read_only(args)
             and all(repository_ok(c, None if path_ok is None else lambda d: path_ok(str(d))) for c in cwds)
             and _git_words_ok(args, cwds, to_native)
-            and not (_git_subcommand(args) in _GIT_CONTENT and any(tracks_secret(c) for c in cwds))
+            and not (_git_prints_content(args, cwds, to_native) and any(tracks_secret(c) for c in cwds))
             and all(
                 vet_operand(a, cwds, path_ok, glob=False, to_native=to_native) for a in _git_diff_paths(args)
             )

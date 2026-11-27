@@ -45,7 +45,7 @@ from rein.paths import expand_user, is_within, outputs_dir
 from rein.procutil import group_kwargs, kill_tree, which
 from rein.providers import all_key_envs
 from rein.tools.base import Tool, ToolContext, ToolResult, error
-from rein.tools.gitcheck import harden_env
+from rein.tools.gitcheck import harden_env, offline_env
 from rein.tools.shell_policy import (
     Simple,
     danger,
@@ -152,9 +152,7 @@ class Bash(Tool):
             env.setdefault("PYTHONIOENCODING", "utf-8")
         harden_env(env)
         if self.permission(args, ctx).read_only:
-            # A partial clone's lazy fetch is the only way a read-only git command reaches the network
-            # (its triggers are refused already); this switches it off for whatever the check missed.
-            env["GIT_NO_LAZY_FETCH"] = "1"
+            offline_env(env)  # (git: no fetch, no LFS download, no credential helper, for what was missed)
         shell = find_bash(cfg.shell, ctx.root)
         if shell is None:
             return error(NO_BASH_HELP, summary="bash not found")

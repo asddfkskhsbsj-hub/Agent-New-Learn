@@ -111,7 +111,8 @@ Independent reviewers then read the result:
 - in round 2, a third attacked the shell classifier and the trust gate;
 - in round 3, one attacked the classifier again, and one reviewed everything changed since the baseline;
 - in round 4, the same two checked the round-3 fixes and attacked the code they changed;
-- in round 5 they did so again, and CI ran the suite on real Windows and macOS runners.
+- in round 5 they did so again, and CI ran the suite on real Windows and macOS runners;
+- in round 6 they checked the round-5 fixes, and the High and Medium findings were fixed.
 
 Every claim was re-run on the current code before anything was changed; all reproduced except where
 noted.
@@ -432,6 +433,67 @@ repositories pass; a partial clone still asks.
 
 macOS passed once the round-3 zsh and BSD `ps` fixes were in.
 
+**Round 6.** Both reviewers confirmed every round-5 fix: the classifier reviewer's 17 round-5 checks
+and rounds 3 and 4 stay refused, and the regression reviewer's 17 ordinary repositories pass. Following
+the owner's direction, the High and Medium findings were fixed and the low ones left, except where the
+fix was one line.
+
+The classifier reviewer (D) found:
+
+- **High**:
+  - `git cat-file --filters` runs smudge filters. With Git LFS, which most users install globally, that
+    contacts the LFS server a cloned repository's `.lfsconfig` names, and with a crafted `.git` it runs
+    `credential.helper` or `core.sshCommand`;
+  - an unpopulated submodule's repository (`.git/modules/<name>`) was never checked, yet
+    `diff.submodule=diff` makes `git show` run `git diff` inside it, with its own textconv driver;
+  - `ps -efoargs:999 -p1 --deselect` and `ps --pid=N -efOargs` still fell back to BSD parsing, where
+    `e` prints environments;
+- **Medium**:
+  - a `.git` inside the workspace whose `objects` and `refs` are symlinks into another repository let
+    `git show HEAD:notes.txt` print that one's files;
+  - the tracked-secret scan missed split indexes, sparse indexes and index v4's prefix compression.
+
+The regression reviewer (E) found:
+
+- **Medium**: the tracked-secret rule was too broad. In repositories that commit `.env.production`,
+  `.npmrc`, a debug keystore or test certificates on purpose, `git log --oneline`, `git diff --name-only`
+  and `git blame FILE` asked, though they print no unnamed file's contents;
+- **Medium-low**: the scan called `looks_secret` on every entry of a large index: 3.8 s for 300,000
+  entries, on the event loop, after every index change;
+- **Low-medium**: a session rooted below the repository's top level asks for every git command (not
+  changed; see below).
+
+Fixes:
+
+- `--filters` asks. Every auto-approved command also runs offline: `GIT_LFS_SKIP_SMUDGE=1`,
+  `protocol.allow=never`, an empty `credential.helper` (which clears the helper list),
+  `GIT_TERMINAL_PROMPT=0` and `GIT_NO_LAZY_FETCH=1`. The network-only settings stay inert on that basis:
+  Git LFS's clean filter, which `git status` and `git diff` run, was checked to run neither helper. It
+  does reinstall LFS's own standard hooks.
+- Every repository under `<common>/modules` is checked like a checked-out submodule, at any depth (names
+  may contain slashes), and its `core.worktree` must lie in the superproject.
+- `e` (every process) never goes with a pid list, `--deselect` or a BSD word. What remains leaks nothing
+  on procps-ng 4.0.4: 23,000 flag-cluster lists with `e`, 20,000 more with formats and sort keys added.
+  `ps -ef`, `ps -eF` and `ps -eo pid,args` still run.
+- No symlink among what git reads a repository from (HEAD, objects, packs, refs, the index) may lead out
+  of the workspace. Shared hook folders are fine.
+- One cached pass over each index serves both checks: the submodules, and whether a secret may be
+  tracked. It reads every shared index too, and counts a sparse-directory entry as a possible secret. It
+  locates a single hint pattern in the raw bytes and decodes only the entries it falls in; version 4 is
+  walked in full. 300,000 entries take 0.36 s instead of 3.8 s.
+- With a tracked secret, only commands that can print the contents of files their words don't name ask:
+  - `grep` and `cat-file`;
+  - `show`, `diff` and `stash show`, unless they print names or counts only;
+  - `log` and `whatchanged` with a patch option (prefixes count; pickaxe `-S`/`-G` too);
+  - `show` with an object id, which prints a blob whatever the format.
+
+  Commands limited to named files (`git log -p -- app.py`, `git show HEAD:app.py`) and `blame` don't ask.
+- One-line fixes:
+  - branch names with `<` or `>` stay out of the system prompt;
+  - the prompt escapes only control characters and line separators, so a full-width space (U+3000) in a
+    path stays as it is;
+  - `fsmonitor.*` is no longer inert.
+
 Not changed, by design or as a known limitation:
 
 - The Python grep fallback checks its stop flag between files. A catastrophically backtracking regex on
@@ -448,8 +510,13 @@ Not changed, by design or as a known limitation:
   description and the plan-mode refusal point to it.
 - `echo $HOME` and other unquoted variables ask (see round 3); only `$?` is accepted.
 - A secret that only history holds (committed, then deleted) can still be printed by `git log -p`:
-  only the index is checked for secret-named files. A secret that is still tracked makes every
-  content-printing git command ask.
+  only the index is checked for secret-named files. A secret that is still tracked makes the git
+  commands that can print unnamed files' contents ask.
+- A session rooted below its repository's top level (a monorepo package with its own `.rein/`) asks for
+  every git command, because the git directory lies outside the workspace (round 6, E). It asks rather
+  than misjudging; start rein at the repository's root to have git commands auto-approved. A symlinked
+  `.git` directory asks for the same reason.
+- `ps -e` together with a pid list asks; `ps -A -p N` is the same selection and runs.
 - On Windows with Python 3.11, the test run prints "Event loop is closed" at teardown. This is
   CPython's own warning about subprocess pipes collected after a test's event loop closed; 3.12+ doesn't
   print it.
@@ -468,7 +535,7 @@ Not changed, by design or as a known limitation:
 
 ## Verification
 
-- `pytest` passes: 640 tests (240 before) on Python 3.13 and 3.11 with the owner's pinned versions, and
+- `pytest` passes: 661 tests (240 before) on Python 3.13 and 3.11 with the owner's pinned versions, and
   with cp932 forced as the locale. `ruff check`, `ruff format --check` and `mypy` (59 source files) are
   clean.
 - Windows-only code paths (Git Bash discovery, `taskkill`, `pwd -W`, the stdin thread) can't run in this

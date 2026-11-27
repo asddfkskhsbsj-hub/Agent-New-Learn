@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import platform
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -216,9 +217,12 @@ def git_summary(root: Path) -> str:
 
 
 def _one_line(value: object) -> str:
-    """``value`` with control characters escaped: a directory name may contain a newline, and the
-    environment block must stay what it says it is."""
-    return "".join(ch if ch.isprintable() else ascii(ch)[1:-1] for ch in str(value))
+    """``value`` with control characters and line separators escaped: a directory name may contain a
+    newline, and the environment block must stay what it says it is. Other characters stay as they
+    are (a full-width space, U+3000, is part of many a real path)."""
+    return "".join(
+        ascii(ch)[1:-1] if unicodedata.category(ch) in ("Cc", "Zl", "Zp") else ch for ch in str(value)
+    )
 
 
 def build_system_prompt(pc: PromptContext) -> list[Block]:
