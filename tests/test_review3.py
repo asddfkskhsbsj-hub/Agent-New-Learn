@@ -1040,7 +1040,7 @@ def _module_repo(tmp_path: Path, name: str, config: str = "") -> tuple[Path, Pat
     module = proj / ".git" / "modules" / name
     shutil.copytree(origin / ".git", module)
     with open(module / "config", "a") as f:
-        f.write(f"[core]\n\tworktree = {os.path.relpath(proj / name, module)}\n{config}")
+        f.write(f"[core]\n\tworktree = {Path(os.path.relpath(proj / name, module)).as_posix()}\n{config}")
     with open(proj / ".git" / "config", "a") as f:
         f.write("[diff]\n\tsubmodule = diff\n")  # git show runs git diff inside the module's repository
     return proj, module
@@ -1126,19 +1126,16 @@ def test_r6_a_large_index_is_scanned_by_its_hints(tmp_path: Path) -> None:
         r = tmp_path / tag
         r.mkdir()
         _git("init", "-q", cwd=r)
-        blob = subprocess.run(
-            ["git", "hash-object", "-w", "--stdin"],
-            cwd=r,
-            input="",
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
-        names = [f"pkg{i // 100:03d}/module_{i:05d}.py" for i in range(3000)] + extra
-        info = "".join(f"100644 {blob} 0\t{n}\n" for n in names)
-        subprocess.run(
-            ["git", "update-index", "--add", "--index-info"], cwd=r, input=info, text=True, check=True
+        blob = (
+            subprocess.run(
+                ["git", "hash-object", "-w", "--stdin"], cwd=r, input=b"", capture_output=True, check=True
+            )
+            .stdout.decode()
+            .strip()
         )
+        names = [f"pkg{i // 100:03d}/module_{i:05d}.py" for i in range(3000)] + extra
+        info = "".join(f"100644 {blob} 0\t{n}\n" for n in names).encode()  # (bytes: no \r\n on Windows)
+        subprocess.run(["git", "update-index", "--add", "--index-info"], cwd=r, input=info, check=True)
         return r
 
     assert tracks_secret(repo("hint-only", [".dockerignore", ".env.example", "x.keymap"])) is False
