@@ -1235,3 +1235,102 @@ def test_r6_fsmonitor_settings_are_not_inert(tmp_path: Path) -> None:
     with open(repo / ".git" / "config", "a") as f:
         f.write("[fsmonitor]\n\tsocketDir = /tmp/elsewhere\n")  # (macOS: where git's daemon listens)
     assert repository_ok(repo) is False
+
+
+# ----------------------------------------------------------------------------- round 7
+
+
+@needs_git
+@POSIX
+def test_r7_a_repository_is_recognised_exactly_as_git_recognises_it(tmp_path: Path) -> None:
+    from rein.tools.gitcheck import repository_ok
+
+    for d in ("upper", "vt"):
+        (tmp_path / d).mkdir()
+    repo, _marker = _fsmonitor_repo(tmp_path / "upper")  # its config runs a program
+    commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True).stdout
+    (repo / ".git" / "HEAD").write_text(commit.strip().upper() + "\n")  # a detached HEAD to git, too
+    found = subprocess.run(["git", "rev-parse", "--git-dir"], cwd=repo, capture_output=True, text=True)
+    assert found.stdout.strip() == ".git"
+    assert repository_ok(repo) is False
+    assert Bash().permission(BashInput(command="git status"), _ctx(repo)).decision is Decision.ASK
+
+    parent, _ = _fsmonitor_repo(tmp_path / "vt")  # git passes over a HEAD with \v after ref:
+    child = parent / "child"
+    for name in ("objects", "refs"):
+        (child / ".git" / name).mkdir(parents=True)
+    (child / ".git" / "HEAD").write_text("ref:\x0brefs/heads/main\n")
+    assert repository_ok(child) is False  # (the parent's configuration is in force there)
+
+    plain = _repo_with(tmp_path / "plain", {"a.txt": "x\n"})  # a .git that is only half a repository
+    (plain / "sub" / ".git").mkdir(parents=True)
+    (plain / "sub" / ".git" / "config").write_text("[core]\n\tbare = false\n")
+    assert repository_ok(plain) is True and repository_ok(plain / "sub") is False
+
+
+def test_r7_commondir_is_trimmed_as_git_trims_it(tmp_path: Path) -> None:
+    from rein.tools.gitcheck import _common_dir
+
+    gitdir = tmp_path / "wt"
+    gitdir.mkdir()
+    (gitdir / "commondir").write_text(" ../main\r\n")  # git keeps the leading space
+    assert _common_dir(gitdir) == gitdir / " ../main"
+
+
+@needs_git
+@POSIX
+def test_r7_a_tracked_secret_isnt_printed_by_forms_that_look_content_free(tmp_path: Path) -> None:
+    repo = _repo_with(tmp_path / "r", {"README.md": "hi\n"})
+    (repo / "src").mkdir()
+    (repo / "src" / "a.py").write_text("x = 1\n")
+    (repo / "README.md").write_text("hi again\n")
+    (repo / ".env").write_text("API_KEY=1\n")
+    _git("add", "-f", "src/a.py", "README.md", ".env", cwd=repo)
+    _git("commit", "-qm", "two", cwd=repo)
+    (repo / ".env").write_text("API_KEY=2\n")
+    ctx = _ctx(repo)
+    for command in (
+        "git reflog -p -1",
+        "git reflog show -p -1",
+        "git status -v",
+        "git status -v -v",
+        "git status --verbose",
+        "git status -sv",
+        "git show :0:.env",
+        "git show ':2:.env'",
+        "git show 'HEAD@{2026-01-01 12:00:00}:.env'",
+        "git diff HEAD:src HEAD:",
+        "git diff HEAD~1: HEAD:",
+        "git log -p --full-diff -- README.md",
+        "git show --full-diff HEAD -- README.md",
+    ):
+        assert Bash().permission(BashInput(command=command), ctx).decision is Decision.ASK, command
+    for command in (
+        "git status",
+        "git status -s",
+        "git status --porcelain=v2 -b",
+        "git reflog -3",
+        "git show HEAD:src/a.py",
+        "git show HEAD:src",
+        "git log -p -- README.md",
+        "git log --oneline --full-history -- README.md",
+    ):
+        assert Bash().permission(BashInput(command=command), ctx).decision is Decision.ALLOW, command
+
+
+@POSIX
+async def test_r7_no_git_transport_is_allowed_whatever_the_config_says(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rein.tools import shell
+
+    seen: list[dict[str, str]] = []
+    real = asyncio.create_subprocess_exec
+
+    async def spy(*args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs.get("env") or {})
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(shell.asyncio, "create_subprocess_exec", spy)
+    await Bash().run(BashInput(command="ls"), _ctx(tmp_path))
+    assert seen[0]["GIT_ALLOW_PROTOCOL"] == ""  # (protocol.file.allow=always in a config can't undo it)

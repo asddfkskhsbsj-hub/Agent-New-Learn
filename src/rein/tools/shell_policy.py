@@ -802,7 +802,8 @@ def _git_words_ok(args: list[str], cwds: Sequence[Path], to_native: Callable[[st
     """
     words = [a for a in args if not a.startswith("-")]
     for w in words:
-        names = [w, w.split(":", 1)[1] if ":" in w else ""]
+        # REV:path names a file after any colon: :0:.env (an index stage), HEAD@{<date> 12:00:00}:.env
+        names = [w, *(w[i + 1 :] for i, ch in enumerate(w) if ch == ":")]
         names.append(re.sub(r"^:(?:\([^)]*\)|[/!^]+)?", "", w))  # pathspec magic: :(top).env, :/.env
         if any(n and looks_secret(n) for n in names):
             return False
@@ -829,6 +830,14 @@ def _git_prints_content(args: list[str], cwds: Sequence[Path], to_native: Callab
     sub, rest = (args[i], args[i + 1 :]) if i < len(args) else ("", [])
     if sub in ("grep", "cat-file"):
         return True
+    if sub == "status":  # -v prints the staged changes as a patch, -vv the unstaged ones too
+        return any(
+            (a.startswith("--") and len(n := a.split("=", 1)[0]) > 2 and "--verbose".startswith(n))
+            or (a.startswith("-") and not a.startswith("--") and "v" in a)
+            for a in rest
+        )
+    if sub == "reflog":  # (reflog show takes log's options, -p included)
+        sub, rest = "log", rest[1:] if rest[:1] == ["show"] else rest
     if sub == "stash":
         sub, rest = ("show" if rest[:1] == ["show"] else "log"), rest[1:]
     if sub not in ("diff", "log", "show", "whatchanged"):
@@ -849,11 +858,12 @@ def _git_prints_content(args: list[str], cwds: Sequence[Path], to_native: Callab
     if paths is None:  # without --, git takes a word that isn't a revision but an existing path as a path
         paths = [w for w in words if found(w, Path.exists)]
         words = [w for w in words if w not in paths]
-    if paths and all(found(w, Path.is_file) for w in paths):
+    full = any(len(n := a.split("=", 1)[0]) > 2 and "--full-diff".startswith(n) for a in options)
+    if paths and all(found(w, Path.is_file) for w in paths) and not full:  # (--full-diff: whole commits)
         if not any(_GIT_MAYBE_BLOB.fullmatch(w) for w in words):
             return False  # (a blob's id is printed whatever the paths)
-    if words and all(re.fullmatch(r"[^:]*:(?!/).*", w) for w in words):
-        return False  # REV:path, a named file (or a tree, whose names are printed); not :/message
+    if sub == "show" and words and all(re.fullmatch(r"[^:]*:(?!/).*", w) for w in words):
+        return False  # REV:path: a named file, or a tree's names (git diff of two trees prints files)
     patch = any(
         (a.startswith("--") and (n := a.split("=", 1)[0]) not in _GIT_PATCH_EXACT and len(n) > 2
          and any(o.startswith(n) for o in _GIT_PATCH))

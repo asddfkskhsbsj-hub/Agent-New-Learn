@@ -329,8 +329,16 @@ def _gitdir_of(work: Path) -> Path | None:
     sees it: a ``.git`` directory that isn't a repository is passed over (None), as git does."""
     dot = work / ".git"
     kind = _kind(dot)
-    if kind != "file":
-        return dot if kind == "dir" and _is_git_directory(dot) else None
+    if kind == "dir":
+        if _is_git_directory(dot):
+            return dot
+        if any(os.path.lexists(dot / n) for n in ("HEAD", "objects", "refs", "commondir", "config")):
+            # Not quite a repository: git passes it over only if its own test agrees, and a parent's
+            # configuration would then be the one in force. Never guess which: ask.
+            raise Unsafe(f"{dot}: a git directory that may or may not be a repository")
+        return None
+    if kind is None:
+        return None
     m = re.fullmatch(rb"gitdir: (.+?)[\r\n]*", _read(dot, 4096))
     if m is None:
         raise Unsafe(f"{dot}: not a gitdir file")
@@ -342,7 +350,10 @@ def _gitdir_of(work: Path) -> Path | None:
 
 
 def _is_git_directory(d: Path) -> bool:
-    """git's is_git_directory(): a valid HEAD, and objects/ and refs/ in the common directory."""
+    """git's is_git_directory(), exactly (setup.c, validate_headref): HEAD is a symlink into refs/, a
+    ``ref: refs/...`` (only space, tab, CR or LF between), or an object id in hex of either case; and
+    the common directory's objects and refs pass access(X_OK). Accepting anything git doesn't would be
+    unsafe: git would pass over this directory and use a parent's configuration, unchecked."""
     head = d / "HEAD"
     if head.is_symlink():
         if not os.readlink(head).startswith("refs/"):
@@ -351,15 +362,13 @@ def _is_git_directory(d: Path) -> bool:
         return False
     else:
         text = _read(head, 255).decode("latin-1")
-        if not (text.startswith("ref:") and text[4:].lstrip().startswith("refs/")) and not re.match(
-            r"[0-9a-f]{40}", text
+        if not (text.startswith("ref:") and text[4:].lstrip(" \t\r\n").startswith("refs/")) and not re.match(
+            r"[0-9a-fA-F]{40}", text
         ):
             return False
     common = _common_dir(d)
     objects = os.environ.get("GIT_OBJECT_DIRECTORY")
-    return (
-        _kind(Path(objects) if objects else common / "objects") == "dir" and _kind(common / "refs") == "dir"
-    )
+    return os.access(objects or common / "objects", os.X_OK) and os.access(common / "refs", os.X_OK)
 
 
 _REF_NAME = re.compile(r"[^\x00-\x20\x7f~^:?*\[\\<>]{1,200}")  # check-ref-format, and no tags (<, >)
@@ -401,7 +410,7 @@ def _common_dir(gitdir: Path) -> Path:
     f = gitdir / "commondir"  # a linked worktree's: the main repository's git directory
     if _kind(f) != "file":
         return gitdir
-    p = Path(_read(f, 4096).decode("utf-8", "surrogateescape").strip())
+    p = Path(_read(f, 4096).decode("utf-8", "surrogateescape").rstrip("\r\n"))  # (git trims only these)
     return p if p.is_absolute() else gitdir / p
 
 
@@ -701,6 +710,7 @@ def offline_env(env: dict[str, str]) -> dict[str, str]:
     Git LFS download (a smudge filter fetches what isn't stored locally), no credential helper, no
     prompt. The settings that only configure the network can then stay inert (see _INERT_SECTIONS)."""
     env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_ALLOW_PROTOCOL"] = ""  # (overrides protocol.<name>.allow in any config, unlike protocol.allow)
     env["GIT_LFS_SKIP_SMUDGE"] = "1"
     env["GIT_TERMINAL_PROMPT"] = "0"
     return _add_config(env, (("protocol.allow", "never"), ("credential.helper", "")))

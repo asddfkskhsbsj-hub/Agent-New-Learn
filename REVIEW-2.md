@@ -112,7 +112,9 @@ Independent reviewers then read the result:
 - in round 3, one attacked the classifier again, and one reviewed everything changed since the baseline;
 - in round 4, the same two checked the round-3 fixes and attacked the code they changed;
 - in round 5 they did so again, and CI ran the suite on real Windows and macOS runners;
-- in round 6 they checked the round-5 fixes, and the High and Medium findings were fixed.
+- in round 6 they checked the round-5 fixes, and the High and Medium findings were fixed;
+- in round 7 they checked those fixes; the High and Medium findings were fixed, and at the owner's
+  request the reviews ended there.
 
 Every claim was re-run on the current code before anything was changed; all reproduced except where
 noted.
@@ -494,6 +496,49 @@ Fixes:
     path stays as it is;
   - `fsmonitor.*` is no longer inert.
 
+**Round 7.** Both reviewers confirmed every round-6 fix. D's scripts show rounds 3 to 6 all refused. E
+checked 24 real indexes (SHA-1 and SHA-256; versions 2 to 4; split; extended flags) against
+`git ls-files --stage` and found no difference. E's 17 ordinary repositories pass, and so do the six
+repositories that commit secret-named files on purpose.
+
+Findings:
+
+- **High (D)**: a `.git` whose detached HEAD was an object id in upper case is a repository to git but
+  wasn't to rein. rein passed it over, found no repository, never read its config, and an auto-approved
+  `git status` ran its `core.fsmonitor` program. The reverse also broke: rein accepted some HEADs that
+  git rejects (`ref:` followed by `\v`). Git then passes over the directory and uses a parent's
+  configuration, which rein never checked.
+- **Medium (D, E)**: a tracked `.env` was still printed without approval by:
+  - `git reflog -p` and `git status -v`;
+  - `git show :0:.env` and `git show 'HEAD@{<date> <time>}:.env'`: the name was vetted only after the
+    first colon;
+  - `git diff HEAD:src HEAD:`: two trees, which `diff` prints in full;
+  - `--full-diff` with named paths.
+
+Fixes:
+
+- Repository recognition mirrors git's `is_git_directory` exactly:
+  - hex of either case;
+  - only space, tab, CR and LF after `ref:`;
+  - `access(X_OK)` for objects and refs;
+  - only trailing CR and LF trimmed from `commondir`.
+
+  A `.git` that looks like a repository but fails the test now asks instead of being passed over.
+- `reflog` is judged like `log`, and `status` with `-v` like `diff`.
+- Every text after a colon in a word is vetted as a path.
+- `REV:path` counts as naming a file only for `show`.
+- `--full-diff` disables the named-files shortcut.
+- `GIT_ALLOW_PROTOCOL` is now set empty for auto-approved commands. It overrides a repository's
+  `protocol.<name>.allow`, which `protocol.allow=never` alone didn't (D, Low).
+
+Left as Low, per the owner's rule:
+
+- with over 20,000 loose refs, the symlink check gives up and git commands ask;
+- a symlinked `logs/` can show another repository's commit subjects through `git reflog`;
+- `git stash show` and `git log -S` without `-p` ask in a repository that tracks a secret, though
+  they print no file contents;
+- a sparse-index repository always counts as tracking a secret.
+
 Not changed, by design or as a known limitation:
 
 - The Python grep fallback checks its stop flag between files. A catastrophically backtracking regex on
@@ -535,7 +580,7 @@ Not changed, by design or as a known limitation:
 
 ## Verification
 
-- `pytest` passes: 661 tests (240 before) on Python 3.13 and 3.11 with the owner's pinned versions, and
+- `pytest` passes: 665 tests (240 before) on Python 3.13 and 3.11 with the owner's pinned versions, and
   with cp932 forced as the locale. `ruff check`, `ruff format --check` and `mypy` (59 source files) are
   clean.
 - Windows-only code paths (Git Bash discovery, `taskkill`, `pwd -W`, the stdin thread) can't run in this
