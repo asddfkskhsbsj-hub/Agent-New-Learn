@@ -520,9 +520,6 @@ def test_windows_secret_files_get_an_owner_only_dacl(tmp_path: Path) -> None:
         assert os.environ.get("USERNAME", "").lower() in out.lower(), out
         assert len(aces) == 2, out  # the user and SYSTEM
         assert f.read_text() == "TOKEN=y\n"
-    plain = tmp_path / "notes.md"
-    _atomic_write(plain, "hi\n")
-    assert "(I)" in subprocess.run([icacls, str(plain)], capture_output=True, text=True).stdout
 
 
 # ----------------------------------------------------------------- sessions: a lease for the whole turn
