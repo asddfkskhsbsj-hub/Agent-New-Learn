@@ -149,12 +149,15 @@ def _write_problem(p: Path) -> str | None:
 
 
 def _windows_owner_only(path: str) -> None:
-    """Give ``path`` a protected DACL: full control for the current user and SYSTEM, nothing inherited.
+    """Give ``path`` exactly this protected DACL: full control for the current user and SYSTEM, and
+    nothing else (no inherited entries, none of the explicit ones the folder or Python put there).
 
     On Windows ``os.chmod`` only toggles the read-only flag, and a file otherwise inherits its folder's
-    ACL (outside the profile often ``Authenticated Users: Modify``). icacls and whoami are taken from
-    System32 by absolute path, never from PATH or the project. Raises OSError when it can't be done.
+    ACL (outside the profile often ``Authenticated Users: Modify``). The user's SID comes from
+    whoami.exe, taken from System32 by absolute path (never PATH or the project). Raises OSError when
+    the DACL can't be set.
     """
+    import ctypes
     import subprocess
 
     system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
@@ -166,25 +169,57 @@ def _windows_owner_only(path: str) -> None:
             timeout=15,
             check=True,
         )
-        sid = who.stdout.strip().rsplit(",", 1)[-1].strip().strip('"')
-        if not sid.startswith("S-1-"):
-            raise OSError(f"unexpected whoami output: {who.stdout[:100]!r}")
-        subprocess.run(
-            [
-                str(system32 / "icacls.exe"),
-                path,
-                "/inheritance:r",
-                "/grant:r",
-                f"*{sid}:(F)",
-                "*S-1-5-18:(F)",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=True,
-        )
     except (subprocess.SubprocessError, FileNotFoundError) as e:
         raise OSError(f"could not restrict {path} to its owner: {e}") from e
+    sid = who.stdout.strip().rsplit(",", 1)[-1].strip().strip('"')
+    if not re.fullmatch(r"S-1-[0-9-]+", sid):
+        raise OSError(
+            f"could not restrict {path} to its owner: unexpected whoami output {who.stdout[:100]!r}"
+        )
+    # (WinDLL and get_last_error exist only on Windows, so the type stubs of other platforms lack them)
+    windll = getattr(ctypes, "WinDLL")  # noqa: B009
+    last_error = getattr(ctypes, "get_last_error")  # noqa: B009
+    advapi32 = windll("advapi32", use_last_error=True)
+    kernel32 = windll("kernel32", use_last_error=True)
+    vp, u32, i32 = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        ctypes.c_wchar_p,
+        u32,
+        ctypes.POINTER(vp),
+        vp,
+    ]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = i32
+    advapi32.GetSecurityDescriptorDacl.argtypes = [
+        vp,
+        ctypes.POINTER(i32),
+        ctypes.POINTER(vp),
+        ctypes.POINTER(i32),
+    ]
+    advapi32.GetSecurityDescriptorDacl.restype = i32
+    advapi32.SetNamedSecurityInfoW.argtypes = [ctypes.c_wchar_p, i32, u32, vp, vp, vp, vp]
+    advapi32.SetNamedSecurityInfoW.restype = u32
+    kernel32.LocalFree.argtypes = [vp]
+    kernel32.LocalFree.restype = vp
+    sd = vp()
+    # P: protected (no inheritance); FA: file all access; SY: LocalSystem.
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        f"D:P(A;;FA;;;{sid})(A;;FA;;;SY)", 1, ctypes.byref(sd), None
+    ):
+        raise OSError(f"could not restrict {path} to its owner: error {last_error()}")
+    try:
+        present, defaulted, dacl = i32(), i32(), vp()
+        if not advapi32.GetSecurityDescriptorDacl(
+            sd, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)
+        ):
+            raise OSError(f"could not restrict {path} to its owner: error {last_error()}")
+        dacl_info, protected = 0x4, 0x80000000  # DACL_SECURITY_INFORMATION | PROTECTED_DACL_...
+        rc = advapi32.SetNamedSecurityInfoW(
+            path, 1, dacl_info | protected, None, None, dacl, None
+        )  # SE_FILE_OBJECT
+        if rc != 0:
+            raise OSError(f"could not restrict {path} to its owner: error {rc}")
+    finally:
+        kernel32.LocalFree(sd)
 
 
 def _atomic_write(p: Path, data: str | bytes) -> None:

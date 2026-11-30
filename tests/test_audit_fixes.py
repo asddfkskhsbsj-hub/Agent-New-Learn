@@ -509,7 +509,13 @@ def test_windows_secret_files_get_an_owner_only_dacl(tmp_path: Path) -> None:
         out = subprocess.run([icacls, str(f)], capture_output=True, text=True, check=True).stdout
         aces = [ln.strip() for ln in out.splitlines()[:-2] if ln.strip()]  # (last lines: summary)
         assert "(I)" not in out, out  # nothing inherited from the folder
-        for broad in ("Everyone", "BUILTIN\\Users", "Authenticated Users", "BUILTIN\\Administrators"):
+        for broad in (
+            "Everyone",
+            "BUILTIN\\Users",
+            "Authenticated Users",
+            "BUILTIN\\Administrators",
+            "OWNER RIGHTS",
+        ):
             assert broad not in out, out
         assert os.environ.get("USERNAME", "").lower() in out.lower(), out
         assert len(aces) == 2, out  # the user and SYSTEM
