@@ -18,7 +18,7 @@ grew from 665 to 704 tests. The run counted 703 passed and 1 skipped (the skippe
 and `ruff check`, `ruff format --check` and `mypy` were clean, on the working tree and again on a freshly
 unpacked copy of the delivered archive. The GitHub Actions matrix (Ubuntu, Windows and macOS) runs the
 same suite. Its result for a commit is on the commit's checks, which report pass or fail but no test
-count. The Windows-only DACL test runs only there.
+count. The Windows-only DACL test runs only there: it passed on Windows with Python 3.11 and 3.13 at commit a898b27.
 
 ## Fixed
 
