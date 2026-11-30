@@ -166,8 +166,13 @@ class MemoryStore:
         sets: builtins.list[str] = ["updated_at=?"]
         params: builtins.list[Any] = [time.time()]
         if content is not None:
+            content = " ".join(content.split())
+            if not content:
+                raise ValueError("empty memory")
+            if _SECRETISH.search(content):  # (every write path, not just add)
+                raise ValueError("refusing to store something that looks like a secret")
             sets.append("content=?")
-            params.append(" ".join(content.split()))
+            params.append(content)
         if importance is not None:
             sets.append("importance=?")
             params.append(max(1, min(5, int(importance))))

@@ -146,7 +146,9 @@ rules and modes, `[providers]`/`base_url` endpoints), `.rein/permissions.local.j
 started at launch), `.env` (`REIN_*` settings, `ANTHROPIC_BASE_URL`) and `.rein/knowledge.db` (passages
 the model would get as search results). Each of these could run programs, send your API key elsewhere or
 feed the model text, so they take effect only in projects you trust. The first interactive start in such a
-project asks; `rein trust` records it for headless runs (`rein trust --remove` withdraws it). Until then
+project asks; `rein trust` records it for headless runs (`rein trust --remove` withdraws it). Trust pins
+the contents of these files (all but the knowledge index): when one changes afterwards, say a `git pull`
+adds an MCP server or a hook, rein treats the project as untrusted again and asks. Until then
 rein says which files it is ignoring, and "don't ask again" lasts for the session only. Your own `~/.rein/`
 files always apply, and `AGENTS.md` and `.rein/commands/` are loaded regardless (they are text, not
 settings); a project command never replaces one of yours with the same name.
@@ -303,7 +305,9 @@ indexes and sample rows; `sql_query` runs one statement with a row cap and timeo
 sqlglot walks the whole statement tree for the connection's dialect (so `WITH d AS (DELETE …) SELECT` is a
 write, and anything unparseable counts as a write); read-only connections are read-only *in the database*
 too (SQLite `mode=ro` + `query_only`, PostgreSQL/MySQL read-only transactions); reads always roll back;
-writes need a writable connection and approval.
+writes need a writable connection and approval. On other backends (DuckDB, MSSQL, Snowflake, ...) nothing
+but the classification stands between a `SELECT` and side effects (DuckDB's `read_csv('/any/file')`), so
+reads ask there too; `sql_query(<connection>:read)` in `permissions.allow` grants them.
 
 **Tools.** `read_file` (line numbers, ranges, images, PDFs; large files are streamed), `write_file`/`edit_file`
 (must read first, refuse if the file changed on disk since, atomic writes, CRLF preserved, diff previews,

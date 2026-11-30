@@ -50,6 +50,11 @@ _DIALECTS = {
     "trino": "trino",
     "clickhouse": "clickhouse",
 }
+# Backends where run_sync makes a read the database's own business (a read-only transaction, query_only):
+# a statement classified as a read runs there without approval. Elsewhere (DuckDB's read_csv('/any/file'),
+# side-effecting functions in a SELECT, ...) the classification is all there is, so reads ask too
+# (an allow rule `sql_query(<connection>:read)` grants them).
+_ENFORCED_READ_ONLY = {"sqlite", "postgresql", "mysql", "mariadb"}
 _READ_COMMANDS = {"EXPLAIN", "SHOW", "DESCRIBE", "DESC"}
 # PRAGMA foo(x) is sometimes a setter (journal_mode(WAL)); only introspection pragmas count as reads.
 _READ_PRAGMAS = {
@@ -448,7 +453,21 @@ class SqlQuery(Tool):
             return PermissionCheck(Decision.ALLOW)  # run() reports the problem
         kind, name, conn = k
         if kind == "read":
-            return PermissionCheck(Decision.ALLOW, subjects=[f"{name}:read"], read_only=True)
+            mgr = ctx.services.sql
+            try:
+                backend = mgr.backend(name) if mgr is not None else ""
+            except Exception:
+                backend = ""
+            if backend in _ENFORCED_READ_ONLY:
+                return PermissionCheck(Decision.ALLOW, subjects=[f"{name}:read"], read_only=True)
+            return PermissionCheck(
+                Decision.ASK,
+                subjects=[f"{name}:read"],
+                title=f"SQL read on {name}",
+                detail=args.sql,
+                suggest=f"sql_query({name}:read)",
+                read_only=True,  # (still a read: plan mode and sub-agents may run it once approved)
+            )
         if conn.read_only:
             return PermissionCheck(
                 Decision.DENY,

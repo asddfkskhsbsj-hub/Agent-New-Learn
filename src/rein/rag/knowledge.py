@@ -104,6 +104,7 @@ class KnowledgeBase:
         self.cfg = cfg
         self.embedder = embedder
         self.contextualizer = contextualizer
+        self._outside: list[str] = []  # configured paths the last collection skipped (outside the project)
         self.db = Database(db_path or (root / ".rein" / "knowledge.db"), migrations=KB_MIGRATIONS)
         self._matrix: np.ndarray | None = None
         self._matrix_ids: np.ndarray | None = None
@@ -144,8 +145,14 @@ class KnowledgeBase:
 
     def _collect(self, paths: list[str]) -> list[Path]:
         files: list[Path] = []
+        root = self.root.resolve()
+        self._outside = []
         for p in paths:
             target = (self.root / p).resolve() if not Path(p).is_absolute() else Path(p).resolve()
+            if not self.cfg.allow_outside_project and not target.is_relative_to(root):
+                log.warning("not indexing %s: it resolves outside the project (%s)", p, target)
+                self._outside.append(p)
+                continue
             if target.is_file():
                 files.append(target)
             elif target.is_dir():
@@ -192,6 +199,10 @@ class KnowledgeBase:
             if not scope:
                 return rep
             files = await asyncio.to_thread(self._collect, scope)
+            rep.errors += [
+                f"{p}: outside the project, not indexed (set rag.allow_outside_project = true to index it)"
+                for p in self._outside
+            ]
             existing = {
                 r["path"]: r for r in self.db.query("SELECT id, path, sha, mtime, size FROM documents")
             }

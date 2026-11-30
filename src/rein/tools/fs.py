@@ -151,7 +151,8 @@ def _write_problem(p: Path) -> str | None:
 def _atomic_write(p: Path, data: str | bytes) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
     # Existing files keep their mode; new ones get the usual 0666 & ~umask (mkstemp would make them 0600).
-    mode = p.stat().st_mode if p.exists() else 0o666 & ~_UMASK
+    # A new credentials file (.env, a key, credentials.json) is owner-only, as ssh and cloud CLIs expect.
+    mode = p.stat().st_mode if p.exists() else (0o600 if looks_secret(p) else 0o666) & ~_UMASK
     fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=f".{p.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as f:

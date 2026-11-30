@@ -27,6 +27,10 @@ class SessionNotFound(LookupError):
     """No session matches the given id, prefix or suffix (or there is none yet)."""
 
 
+class SessionConflict(RuntimeError):
+    """Another rein process appended to this session since it was loaded here."""
+
+
 def new_session_id() -> str:
     return time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(2)
 
@@ -115,12 +119,29 @@ class SessionStore:
                     self.db.execute("UPDATE sessions SET title=? WHERE id=?", (title, s.id))
         if self.db:
             now = time.time()
-            with self.db.tx() as c:
-                c.execute(
-                    "INSERT INTO messages(session_id, seq, role, kind, content_json, created_at) VALUES (?,?,?,?,?,?)",
-                    (s.id, len(s.messages) - 1, msg["role"], kind, json.dumps(msg, ensure_ascii=False), now),
-                )
-                c.execute("UPDATE sessions SET updated_at=? WHERE id=?", (now, s.id))
+            seq = len(s.messages) - 1
+            try:
+                with self.db.tx() as c:
+                    # Optimistic check: the transcript in the database must end where ours did. Two
+                    # processes resuming one session would otherwise interleave (or collide on seq).
+                    last = c.execute(
+                        "SELECT COALESCE(MAX(seq), -1) FROM messages WHERE session_id=?", (s.id,)
+                    ).fetchone()[0]
+                    if last != seq - 1:
+                        raise SessionConflict(s.id)
+                    c.execute(
+                        "INSERT INTO messages(session_id, seq, role, kind, content_json, created_at)"
+                        " VALUES (?,?,?,?,?,?)",
+                        (s.id, seq, msg["role"], kind, json.dumps(msg, ensure_ascii=False), now),
+                    )
+                    c.execute("UPDATE sessions SET updated_at=? WHERE id=?", (now, s.id))
+            except (SessionConflict, sqlite3.IntegrityError):
+                s.messages.pop()
+                s.kinds.pop()
+                raise SessionConflict(
+                    f"Session {s.id} was continued in another rein process since it was opened here; "
+                    "this process stopped writing to it. Resume it again (rein -r) to see the latest state."
+                ) from None
 
     def save_state(self, s: Session) -> None:
         if self.db:

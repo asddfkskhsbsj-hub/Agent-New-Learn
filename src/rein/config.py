@@ -99,6 +99,9 @@ class ShellConfig(_Model):
     # Remove provider API keys (ANTHROPIC_API_KEY, OPENAI_API_KEY, ...) from the environment
     # of commands the agent runs, so `printenv` or a prompt-injected script can't read them.
     scrub_env: bool = True
+    # More variables to remove from every command and hook (fnmatch patterns on the name, e.g.
+    # "AWS_*", "GH_TOKEN"). Commands auto-approved as read-only never see credential-like variables.
+    scrub_env_extra: list[str] = Field(default_factory=list)
 
 
 class WebConfig(_Model):
@@ -111,6 +114,9 @@ class WebConfig(_Model):
 
 class RagConfig(_Model):
     paths: list[str] = Field(default_factory=list)  # project-relative dirs/files to index
+    # Paths that resolve outside the project (absolute paths, `..`, a symlinked directory) are skipped
+    # unless this is set: indexed passages go to the model and, with remote embeddings, to that provider.
+    allow_outside_project: bool = False
     auto_index: bool = True  # incrementally refresh at startup (in the background)
     embeddings: Literal["auto", "voyage", "fastembed", "openai-compatible", "hash", "none"] = "auto"
     embedding_model: str | None = None
@@ -149,6 +155,9 @@ class HookConfig(_Model):
     command: str
     matcher: str = ""  # regex on tool name (tool events only); empty = all
     timeout_s: float = 30.0
+    # What a hook that fails (crashes, times out, exits with a code other than 0 and 2) means:
+    # "warn" (default) carries on; "block" makes a PreToolUse/UserPromptSubmit guard fail closed.
+    on_error: Literal["warn", "block"] = "warn"
 
     @field_validator("matcher")
     @classmethod
@@ -349,6 +358,9 @@ def _granted_permissions(project_root: Path) -> dict[str, Any]:
 
 
 def persist_allow_rule(project_root: Path, rule: str) -> None:
+    from rein import trust
+
+    was_trusted = trust.real_is_trusted(project_root)  # (this file is part of the trust fingerprint)
     project_state_dir(project_root)
     f = _grants_file(project_root)
     try:
@@ -360,6 +372,8 @@ def persist_allow_rule(project_root: Path, rule: str) -> None:
     tmp = f.with_suffix(".tmp")
     tmp.write_text(json.dumps({"allow": allow}, indent=2) + "\n", encoding="utf-8")
     tmp.replace(f)  # atomic on POSIX and Windows
+    if was_trusted:
+        trust.repin(project_root)  # rein's own write doesn't withdraw the trust the user gave
 
 
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")

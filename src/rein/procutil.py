@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fnmatch
 import os
+import re
 import signal
 import subprocess
 import time
@@ -135,3 +137,34 @@ async def _taskkill(pid: int) -> None:  # pragma: no cover - Windows only
             stderr=asyncio.subprocess.DEVNULL,
         )
         await asyncio.wait_for(killer.wait(), timeout=10)
+
+
+# Names that conventionally hold credentials: GH_TOKEN, NPM_TOKEN, AWS_SECRET_ACCESS_KEY, DATABASE_PASSWORD,
+# OPENAI_API_KEY, ... (and the agent socket that lets `git push`/`ssh` authenticate).
+_CREDENTIAL_NAME = re.compile(
+    r"(TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL|_AUTH$)", re.I
+)
+_CREDENTIAL_EXACT = {"SSH_AUTH_SOCK", "GPG_AGENT_INFO", "KUBECONFIG", "DOCKER_AUTH_CONFIG", "PGPASSFILE"}
+
+
+def is_credential_name(name: str) -> bool:
+    return name.upper() in _CREDENTIAL_EXACT or bool(_CREDENTIAL_NAME.search(name))
+
+
+def scrub_env(
+    env: dict[str, str], names: Iterable[str] = (), patterns: Iterable[str] = (), *, credentials: bool = False
+) -> dict[str, str]:
+    """Remove ``names``, names matching any fnmatch ``patterns`` and, with ``credentials``, every
+    credential-like name (in place; returns ``env``)."""
+    drop = set(names)
+    pats = [p.upper() for p in patterns]
+    for k in list(env):
+        ku = k.upper()
+        if (
+            k in drop
+            or ku in drop
+            or any(fnmatch.fnmatchcase(ku, p) for p in pats)
+            or (credentials and is_credential_name(k))
+        ):
+            del env[k]
+    return env

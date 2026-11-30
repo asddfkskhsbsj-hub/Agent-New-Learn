@@ -42,7 +42,7 @@ from rein import textio
 from rein.core.events import ToolProgress
 from rein.core.permissions import Decision, PermissionCheck
 from rein.paths import expand_user, is_within, outputs_dir
-from rein.procutil import group_kwargs, kill_tree, which
+from rein.procutil import group_kwargs, kill_tree, scrub_env, which
 from rein.providers import all_key_envs
 from rein.tools.base import Tool, ToolContext, ToolResult, error
 from rein.tools.gitcheck import harden_env, offline_env
@@ -118,6 +118,18 @@ class Bash(Tool):
             return PermissionCheck(
                 Decision.ALLOW, subjects=subjects, deny_subjects=[*subjects, *deny_subjects], read_only=True
             )
+        if any(p.writes or p.redirect_first for p in parts):
+            # Rule subjects leave redirections out, so `bash(git diff:*)` would also cover
+            # `git diff >> .git/hooks/pre-commit`: a command that writes a file through a redirection
+            # matches no patterned allow rule (only a bare `bash` grant) and offers none.
+            return PermissionCheck(
+                Decision.ASK,
+                subjects=[],
+                deny_subjects=[*subjects, *deny_subjects],
+                title=title,
+                detail=cmd,
+                warning=warning,
+            )
         return PermissionCheck(
             Decision.ASK,
             subjects=[" ".join(p) for p in unsafe],
@@ -145,13 +157,19 @@ class Bash(Tool):
             "TERM": os.environ.get("TERM", "dumb") if os.name != "nt" else "dumb",
             "PYTHONUNBUFFERED": "1",
         }
-        if cfg.scrub_env:  # the harness's own API keys are none of the command's business
-            for name in all_key_envs(ctx.settings):
-                env.pop(name, None)
+        read_only = self.permission(args, ctx).read_only
+        # The harness's own API keys are none of the command's business; a command that runs without
+        # approval (read-only) needs no credentials at all (GH_TOKEN, AWS_*, the ssh agent, ...).
+        scrub_env(
+            env,
+            all_key_envs(ctx.settings) if cfg.scrub_env else (),
+            cfg.scrub_env_extra,
+            credentials=read_only,
+        )
         if os.name == "nt":  # Python children print UTF-8 to the pipe instead of the ANSI code page
             env.setdefault("PYTHONIOENCODING", "utf-8")
         harden_env(env)
-        if self.permission(args, ctx).read_only:
+        if read_only:
             offline_env(env)  # (git: no fetch, no LFS download, no credential helper, for what was missed)
         shell = find_bash(cfg.shell, ctx.root)
         if shell is None:

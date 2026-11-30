@@ -33,7 +33,7 @@ from rein.llm.router import KeyStatus, ProviderRouter
 from rein.memory.store import MemoryStore
 from rein.models import get_model
 from rein.paths import find_project_root, project_state_dir, state_db_path
-from rein.providers import route
+from rein.providers import all_key_envs, route
 from rein.rag.embeddings import make_embedder
 from rein.rag.knowledge import KnowledgeBase
 from rein.storage.db import Database
@@ -69,6 +69,7 @@ class Runtime:
     background: set[asyncio.Task[Any]] = field(default_factory=set)
     ignored_config: list[Path] = field(default_factory=list)  # the project's files, until it is trusted
     git: str | None = None  # the system prompt's git line, computed once (it runs git)
+    _extracting: set[str] = field(default_factory=set)  # sessions with a memory extraction in flight
 
     @classmethod
     async def create(
@@ -239,7 +240,7 @@ class Runtime:
             store=self.store,
             tools=self.registry,
             permissions=self.permissions,
-            hooks=HookManager(self.settings.hooks, self.root, session.id),
+            hooks=self._hooks(self.settings.hooks, session.id),
             services=self.services,
             root=self.root,
             system=session.system or self.system_prompt(session.model),
@@ -247,6 +248,16 @@ class Runtime:
             approver=approver,
             recall=recall,
             on_compacted=lambda summary: self._spawn(self._save_episode(session, summary)),
+        )
+
+    def _hooks(self, hooks: list[Any], session_id: str) -> HookManager:
+        sh = self.settings.shell
+        return HookManager(
+            hooks,
+            self.root,
+            session_id,
+            scrub=all_key_envs(self.settings) if sh.scrub_env else (),
+            scrub_patterns=sh.scrub_env_extra,
         )
 
     def _recall_for(self, session: Session) -> Any:
@@ -287,7 +298,7 @@ class Runtime:
             permissions=perms,
             # The user's tool policy hooks (e.g. a PreToolUse guard on bash) apply here too; prompt and
             # session hooks belong to the lead agent's conversation.
-            hooks=HookManager([h for h in cfg.hooks if h.event in TOOL_HOOK_EVENTS], self.root, child.id),
+            hooks=self._hooks([h for h in cfg.hooks if h.event in TOOL_HOOK_EVENTS], child.id),
             services=self.services,
             root=self.root,
             system=system,
@@ -329,14 +340,21 @@ class Runtime:
         mem = self.services.memory
         if mem is None:
             return []
+        if session.id in self._extracting:
+            return []  # the previous extraction is still running; its successor picks these turns up
         cursor = int(session.state.get("memory_cursor", 0))
-        msgs = session.messages[cursor:]
-        session.state["memory_cursor"] = len(session.messages)
+        end = len(session.messages)
+        msgs = session.messages[cursor:end]
+        self._extracting.add(session.id)
         try:
             changes = await mem.extract(self.provider, self.small_model(session.model), msgs, session.id)
         except Exception as e:
+            # The cursor stays where it was: the next extraction covers these messages again.
             log.warning("memory extraction failed: %s", e)
             return []
+        finally:
+            self._extracting.discard(session.id)
+        session.state["memory_cursor"] = max(end, int(session.state.get("memory_cursor", 0)))
         self.store.save_state(session)
         return changes
 

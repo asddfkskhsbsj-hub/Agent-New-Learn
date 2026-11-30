@@ -5,7 +5,8 @@ scripts port over: the event payload arrives as JSON on stdin; exit code 2
 blocks the action (stderr is the reason fed back to the model); exit code 0
 may print JSON ``{"decision": "block"|"approve", "reason": ..., "additional_context": ...}``
 or, for prompt/session events, plain text that is added as context. Any other
-exit code is a non-blocking error.
+exit code is a non-blocking error, unless the hook sets ``on_error = "block"``: then a crash, a
+timeout or an unexpected exit code blocks the action (a security gate fails closed).
 """
 
 from __future__ import annotations
@@ -16,18 +17,19 @@ import json
 import logging
 import os
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from rein import textio
 from rein.config import HookConfig
-from rein.procutil import group_kwargs, kill_tree
+from rein.procutil import group_kwargs, kill_tree, scrub_env
 
 log = logging.getLogger(__name__)
 
 _TEXT_CONTEXT_EVENTS = {"SessionStart", "UserPromptSubmit", "PostToolUse"}
+_GATE_EVENTS = {"PreToolUse", "UserPromptSubmit"}  # events whose hooks can fail closed (on_error = "block")
 
 
 @dataclass(slots=True)
@@ -37,9 +39,11 @@ class HookResult:
     approve: bool = False
     context: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    failed: bool = False  # the hook itself failed (crash, timeout, unexpected exit code)
 
     def merge(self, other: HookResult) -> None:
         self.approve = self.approve or other.approve
+        self.failed = self.failed or other.failed
         self.context.extend(other.context)
         self.warnings.extend(other.warnings)
         if other.blocked:
@@ -56,18 +60,30 @@ class _Registered:
     command: str | None = None
     fn: PyHook | None = None
     timeout_s: float = 30.0
+    on_error: str = "warn"
 
 
 class HookManager:
-    def __init__(self, hooks: list[HookConfig], root: Path, session_id: str = "") -> None:
+    def __init__(
+        self,
+        hooks: list[HookConfig],
+        root: Path,
+        session_id: str = "",
+        *,
+        scrub: Iterable[str] = (),
+        scrub_patterns: Iterable[str] = (),
+    ) -> None:
         self.root = root
         self.session_id = session_id
+        self._scrub = set(scrub)  # provider API keys: hooks are given payloads, not rein's credentials
+        self._scrub_patterns = list(scrub_patterns)
         self._hooks: list[_Registered] = [
             _Registered(
                 h.event,
                 re.compile(h.matcher) if h.matcher else None,
                 command=h.command,
                 timeout_s=h.timeout_s,
+                on_error=h.on_error,
             )
             for h in hooks
         ]
@@ -90,7 +106,10 @@ class HookManager:
                 r = await (self._run_fn(h, event, body) if h.fn else self._run_command(h, event, body))
             except Exception as e:  # a broken hook must never take the agent down
                 log.exception("hook failed")
-                r = HookResult(warnings=[f"hook error ({event}): {e}"])
+                r = HookResult(warnings=[f"hook error ({event}): {e}"], failed=True)
+            if r.failed and h.on_error == "block" and event in _GATE_EVENTS and not r.blocked:
+                # A security gate that can't give its verdict fails closed.
+                r.blocked, r.reason = True, f"a required {event} hook failed: {'; '.join(r.warnings)[:300]}"
             result.merge(r)
             if result.blocked:
                 break
@@ -111,6 +130,7 @@ class HookManager:
             "REIN_SESSION_ID": self.session_id,
             "REIN_HOOK_EVENT": event,
         }
+        scrub_env(env, self._scrub, self._scrub_patterns)
         if os.name == "nt":  # Python hooks print UTF-8 to the pipe instead of the ANSI code page
             env.setdefault("PYTHONIOENCODING", "utf-8")
             # cmd.exe looks for the hook's program in the current directory (the project) before PATH
@@ -131,7 +151,7 @@ class HookManager:
             )
         except TimeoutError:
             await _kill_group(proc)
-            return HookResult(warnings=[f"hook timed out after {h.timeout_s:.0f}s: {h.command}"])
+            return HookResult(warnings=[f"hook timed out after {h.timeout_s:.0f}s: {h.command}"], failed=True)
         except BaseException:  # cancelled (user interrupt): don't leave the hook running
             await _kill_group(proc)
             raise
@@ -139,13 +159,15 @@ class HookManager:
         if proc.returncode == 2:
             return HookResult(blocked=True, reason=stderr or stdout or f"blocked by hook: {h.command}")
         if proc.returncode != 0:
-            return HookResult(warnings=[f"hook exited {proc.returncode}: {stderr[:300]}"])
+            return HookResult(warnings=[f"hook exited {proc.returncode}: {stderr[:300]}"], failed=True)
         if not stdout:
             return HookResult()
         try:
             data = json.loads(stdout)
         except ValueError:
             data = None
+            if stdout.startswith("{"):  # meant as a decision, but unreadable
+                return HookResult(warnings=[f"hook printed invalid JSON: {stdout[:200]}"], failed=True)
         if isinstance(data, dict):
             r = HookResult()
             decision = str(data.get("decision", "")).lower()

@@ -67,6 +67,8 @@ max_timeout_s = 600
 # shell = "/bin/zsh"            # default: $SHELL if bash/zsh, else /bin/bash; on Windows, Git Bash
 # shell = "C:/Program Files/Git/bin/bash.exe"   # Windows: set this if Git Bash isn't found
 scrub_env = true                 # remove provider API keys from the environment of commands the agent runs
+scrub_env_extra = []             # more names to remove from commands and hooks, e.g. ["AWS_*", "GH_TOKEN"]
+                                 # (commands auto-approved as read-only never get credential-like variables)
 
 [web]                            # Anthropic server-side tools (Claude models only; no extra API keys)
 search = true
@@ -77,6 +79,7 @@ blocked_domains = []
 
 [rag]
 paths = []                       # example: ["docs", "README.md"]
+allow_outside_project = false    # index paths that resolve outside the project (absolute, .., symlinks)
 auto_index = true                # incremental refresh in the background at startup
 embeddings = "auto"              # auto | voyage | fastembed | openai-compatible | hash | none
 # embedding_model = "voyage-4"   # auto picks: voyage (VOYAGE_API_KEY) > fastembed (if installed) > BM25 only
@@ -130,6 +133,7 @@ call_timeout_s = 120
 # matcher = "^bash$"             # regex on the tool name (tool events only)
 # command = "python examples/hooks/guard_bash.py"
 # timeout_s = 30
+# on_error = "block"             # a security gate fails closed: crash, timeout or bad output blocks (default "warn")
 
 # Providers. Built in: anthropic, openai, gemini, deepseek, openrouter, ollama. A table here adjusts a
 # built-in one or declares any OpenAI-compatible endpoint (vLLM, LM Studio, a company gateway...).
