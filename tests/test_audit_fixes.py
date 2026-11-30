@@ -100,7 +100,9 @@ def test_trust_is_withdrawn_when_trusted_config_changes(
     assert not trust.is_trusted(project)
 
 
-def test_trust_legacy_entries_are_pinned_on_first_use(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_trust_legacy_entries_need_one_explicit_confirmation(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from rein import trust
     from rein.paths import rein_home
 
@@ -108,9 +110,14 @@ def test_trust_legacy_entries_are_pinned_on_first_use(project: Path, monkeypatch
     write_config(project, "[shell]\ntimeout_s = 5\n")
     key = os.path.normcase(str(project.resolve()))
     (rein_home() / "trusted.json").write_text(json.dumps({"projects": [key]}))
-    assert trust.is_trusted(project)  # unchanged behaviour for an existing trust record...
+    # A path-only record says nothing about what the files were: not trusted until confirmed...
+    assert trust.trust_state(project) == "legacy" and not trust.is_trusted(project)
+    assert trust.untrusted_files(project)
+    assert trust.trust_state(project) == "legacy"  # (and checking doesn't silently pin anything)
+    trust.trust(project)  # ...which `rein trust` or the start prompt records
+    assert trust.is_trusted(project)
     write_config(project, "[shell]\ntimeout_s = 6\n")
-    assert not trust.is_trusted(project)  # ...but from now on its content is pinned
+    assert trust.trust_state(project) == "changed"
 
 
 def test_reins_own_saved_grant_keeps_the_project_trusted(
@@ -430,3 +437,298 @@ def test_new_secret_files_are_owner_only(tmp_path: Path) -> None:
     existing.chmod(0o640)
     _atomic_write(existing, "new")
     assert stat.S_IMODE(existing.stat().st_mode) == 0o640  # existing files keep their mode
+
+
+# ================================================================= second review (2026-11-30)
+
+# ----------------------------------------------------------------- sql_schema follows the read policy
+
+
+def _sqlite_with_view(tmp_path: Path) -> Path:
+    import sqlite3
+
+    db = tmp_path / "v.db"
+    c = sqlite3.connect(db)
+    c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
+    c.execute("INSERT INTO t VALUES (1, 'table-row')")
+    c.execute("CREATE VIEW v AS SELECT name || '-via-view' AS name FROM t")
+    c.commit()
+    c.close()
+    return db
+
+
+def test_schema_samples_views_only_where_reads_are_database_enforced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rein.tools import sql as sqlmod
+    from rein.tools.sql import SqlManager
+
+    db = _sqlite_with_view(tmp_path)
+    mgr = SqlManager({"x": SqlConnection(url=f"sqlite:///{db}")}, tmp_path)
+    try:
+        assert "table-row-via-view" in mgr.schema_sync("x", ["v"])  # SQLite: enforced, sampled
+        ran: list[str] = []
+        real = mgr.run_sync
+
+        def spy(name: str, sql: str, **kw: Any) -> Any:
+            ran.append(sql)
+            return real(name, sql, **kw)
+
+        monkeypatch.setattr(mgr, "run_sync", spy)
+        monkeypatch.setattr(sqlmod, "read_only_enforced", lambda backend: False)  # as on DuckDB, MSSQL...
+        out = mgr.schema_sync("x", ["t", "v"])
+        assert "table-row" in out and "via-view" not in out and "no sample rows for a view" in out
+        assert ran and all('"v"' not in q and " v " not in q for q in ran)  # the view's query never ran
+    finally:
+        mgr.close()
+
+
+def test_only_backends_that_enforce_read_only_count_as_such() -> None:
+    from rein.tools.sql import read_only_enforced
+
+    for b in ("sqlite", "postgresql", "mysql", "mariadb"):
+        assert read_only_enforced(b)
+    for b in ("duckdb", "mssql", "oracle", "snowflake", "bigquery", "redshift", "trino", "clickhouse"):
+        assert not read_only_enforced(b)
+
+
+# ----------------------------------------------------------------- Windows: owner-only DACL
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACLs")
+def test_windows_secret_files_get_an_owner_only_dacl(tmp_path: Path) -> None:
+    import subprocess
+
+    from rein.tools.fs import _atomic_write
+
+    icacls = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "icacls.exe")
+    for name in (".env", "id_rsa"):
+        f = tmp_path / name
+        _atomic_write(f, "TOKEN=x\n")
+        _atomic_write(f, "TOKEN=y\n")  # rewriting an existing one keeps it protected
+        out = subprocess.run([icacls, str(f)], capture_output=True, text=True, check=True).stdout
+        aces = [ln.strip() for ln in out.splitlines()[:-2] if ln.strip()]  # (last lines: summary)
+        assert "(I)" not in out, out  # nothing inherited from the folder
+        for broad in ("Everyone", "BUILTIN\\Users", "Authenticated Users", "BUILTIN\\Administrators"):
+            assert broad not in out, out
+        assert os.environ.get("USERNAME", "").lower() in out.lower(), out
+        assert len(aces) == 2, out  # the user and SYSTEM
+        assert f.read_text() == "TOKEN=y\n"
+    plain = tmp_path / "notes.md"
+    _atomic_write(plain, "hi\n")
+    assert "(I)" in subprocess.run([icacls, str(plain)], capture_output=True, text=True).stdout
+
+
+# ----------------------------------------------------------------- sessions: a lease for the whole turn
+
+
+def _two_stores(tmp_path: Path) -> tuple[Database, Database, SessionStore, SessionStore]:
+    d1, d2 = Database(tmp_path / "state.db"), Database(tmp_path / "state.db")
+    return d1, d2, SessionStore(d1), SessionStore(d2)
+
+
+def test_lease_excludes_a_second_writer_and_state_is_compare_and_swap(tmp_path: Path) -> None:
+    from rein.core.session import SessionBusy
+
+    d1, d2, a, b = _two_stores(tmp_path)
+    try:
+        s = a.create(str(tmp_path), "m")
+        a.append(s, user_message("first"))
+        other = b.load(s.id)
+        a.acquire(s)
+        with pytest.raises(SessionBusy):
+            b.acquire(other)  # refused before it can run anything
+        with pytest.raises(SessionConflict):
+            b.append(other, user_message("sneaking in"))  # and it can't write around the lease
+        a.append(s, user_message("second"))
+        s.state["x"] = 1
+        a.save_state(s)
+        a.release(s)
+        with pytest.raises(SessionConflict):
+            b.acquire(other)  # free now, but its copy is stale: resume again
+        with pytest.raises(SessionConflict):
+            b.save_state(other)  # a stale copy can't overwrite newer state
+        fresh = b.load(s.id)
+        b.acquire(fresh)
+        fresh.state["y"] = 2
+        b.save_state(fresh)
+        b.release(fresh)
+        assert b.load(s.id).state == {"x": 1, "y": 2}
+    finally:
+        d1.close()
+        d2.close()
+
+
+def test_lapsed_or_dead_owner_lease_can_be_taken_over(tmp_path: Path) -> None:
+    import socket
+
+    d1, d2, a, b = _two_stores(tmp_path)
+    try:
+        s = a.create(str(tmp_path), "m")
+        d1.execute(
+            "UPDATE sessions SET lease_owner=?, lease_until=? WHERE id=?", ("elsewhere|1|x", 0.0, s.id)
+        )
+        b.acquire(b.load(s.id))  # lapsed
+        b.release(b.load(s.id))
+        if os.name != "nt":
+            # a process of this machine that no longer exists, lease still unexpired
+            import subprocess
+
+            p = subprocess.Popen([sys.executable, "-c", "pass"])
+            p.wait()
+            d1.execute(
+                "UPDATE sessions SET lease_owner=?, lease_until=? WHERE id=?",
+                (f"{socket.gethostname()}|{p.pid}|x", 9e12, s.id),
+            )
+            b.acquire(b.load(s.id))
+    finally:
+        d1.close()
+        d2.close()
+
+
+_HOLDER = """
+import sys
+from rein.core.session import SessionStore
+from rein.storage.db import Database
+
+db = Database(sys.argv[1])
+store = SessionStore(db)
+s = store.load(sys.argv[2])
+store.acquire(s)
+print("held", flush=True)
+sys.stdin.readline()
+store.release(s)
+print("released", flush=True)
+"""
+
+
+def test_lease_across_two_real_processes(tmp_path: Path) -> None:
+    import subprocess
+
+    from rein.core.session import SessionBusy
+
+    db = Database(tmp_path / "state.db")
+    try:
+        store = SessionStore(db)
+        s = store.create(str(tmp_path), "m")
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _HOLDER, str(tmp_path / "state.db"), s.id],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert proc.stdout is not None and proc.stdin is not None
+            assert proc.stdout.readline().strip() == "held"
+            with pytest.raises(SessionBusy):
+                store.acquire(store.load(s.id))
+            proc.stdin.write("\n")
+            proc.stdin.flush()
+            assert proc.stdout.readline().strip() == "released"
+            store.acquire(store.load(s.id))
+        finally:
+            proc.kill()
+            proc.wait()
+    finally:
+        db.close()
+
+
+async def test_second_process_runs_no_tool_while_a_turn_is_in_progress(make_runtime: Any) -> None:
+    from pydantic import BaseModel
+
+    from rein.core.session import SessionBusy
+    from rein.llm.fake import text, tool
+    from rein.tools.base import Tool, ToolResult
+
+    class _In(BaseModel):
+        pass
+
+    started, release = asyncio.Event(), asyncio.Event()
+    side_effects: list[str] = []
+
+    class Slow(Tool):
+        name, description, read_only = "slow", "test", True
+        Input = _In
+
+        async def run(self, args: Any, ctx: Any) -> ToolResult:
+            side_effects.append("A")
+            started.set()
+            await release.wait()
+            return ToolResult("done")
+
+    class Effect(Tool):
+        name, description, read_only = "effect", "test", True
+        Input = _In
+
+        async def run(self, args: Any, ctx: Any) -> ToolResult:
+            side_effects.append("B")
+            return ToolResult("done")
+
+    rt_a = await make_runtime([[tool("slow")], [text("ok")]])
+    rt_b = await make_runtime([[tool("effect")], [text("ok")]])  # same state.db, its own connection
+    rt_a.registry.add(Slow())
+    rt_b.registry.add(Effect())
+    agent_a = rt_a.agent_for(rt_a.new_session())
+    turn = asyncio.create_task(collect_events(agent_a.run("go")))
+    await asyncio.wait_for(started.wait(), 10)
+    agent_b = rt_b.agent_for(rt_b.load_session(agent_a.session.id))
+    with pytest.raises(SessionBusy):
+        await collect_events(agent_b.run("me too"))
+    release.set()
+    await asyncio.wait_for(turn, 10)
+    assert side_effects == ["A"]  # B ran nothing
+    # after A's turn, B's copy is stale (A appended): it is told to resume rather than carry on
+    with pytest.raises(SessionConflict):
+        await collect_events(agent_b.run("me too"))
+    agent_b2 = rt_b.agent_for(rt_b.load_session(agent_a.session.id))
+    await collect_events(agent_b2.run("now"))
+    assert side_effects == ["A", "B"]
+
+
+async def collect_events(gen: Any) -> list[Any]:
+    return [ev async for ev in gen]
+
+
+# ----------------------------------------------------------------- hooks: strict answers
+
+
+@pytest.mark.parametrize(
+    "out",
+    [
+        '{"decision": "dney"}',  # unknown decision
+        "[1, 2]",  # JSON, not an object
+        "42",
+        '{"hookSpecificOutput": {"permissionDecision": "maybe"}}',
+    ],
+)
+def test_gate_hook_with_unreadable_answer_fails_closed(tmp_path: Path, out: str) -> None:
+    mgr = _failing_hook(tmp_path, f"print({out!r})\n", on_error="block")
+    res = asyncio.run(mgr.run("PreToolUse", {"tool_name": "bash", "tool_input": {}}, tool_name="bash"))
+    assert res.blocked, res
+    advisory = _failing_hook(tmp_path, f"print({out!r})\n")
+    res2 = asyncio.run(advisory.run("PreToolUse", {"tool_name": "bash", "tool_input": {}}, tool_name="bash"))
+    assert not res2.blocked and res2.failed and res2.warnings
+
+
+def test_claude_code_permission_decisions_are_understood(tmp_path: Path) -> None:
+    deny = '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "no"}}'
+    res = asyncio.run(
+        _failing_hook(tmp_path, f"print({deny!r})\n").run(
+            "PreToolUse", {"tool_name": "bash", "tool_input": {}}, tool_name="bash"
+        )
+    )
+    assert res.blocked and res.reason == "no"
+    allow = '{"hookSpecificOutput": {"permissionDecision": "allow"}}'
+    res = asyncio.run(
+        _failing_hook(tmp_path, f"print({allow!r})\n").run(
+            "PreToolUse", {"tool_name": "bash", "tool_input": {}}, tool_name="bash"
+        )
+    )
+    assert res.approve and not res.blocked and not res.failed
+    for quiet in ('{"decision": "ask"}', "{}", "plain text"):
+        res = asyncio.run(
+            _failing_hook(tmp_path, f"print({quiet!r})\n", on_error="block").run(
+                "PreToolUse", {"tool_name": "bash", "tool_input": {}}, tool_name="bash"
+            )
+        )
+        assert not res.blocked and not res.approve and not res.failed, quiet

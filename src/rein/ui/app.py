@@ -24,7 +24,7 @@ from rein.config import Settings
 from rein.core import events as E
 from rein.core.messages import Block, blocks, text_block
 from rein.core.permissions import ApprovalRequest, ApprovalResponse
-from rein.core.session import Session
+from rein.core.session import Session, SessionConflict
 from rein.models import get_model
 from rein.paths import display_path, expand_user, is_within
 from rein.providers import route
@@ -524,7 +524,11 @@ class ReinApp:
             with self.console.status("Saving memories…"):
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(self.rt.extract_memories(self.session), timeout=20)
-        self.rt.store.save_state(self.session)
+        try:
+            self.rt.store.save_state(self.session)
+        except SessionConflict as e:  # continued in another process meanwhile: don't overwrite it
+            self.console.print(Text(str(e), style="yellow"))
+            return
         self.console.print(
             Text(
                 f"Session {self.session.id} saved · resume with: rein --resume {self.session.id}", style="dim"

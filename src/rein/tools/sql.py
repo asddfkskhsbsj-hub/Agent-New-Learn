@@ -55,6 +55,14 @@ _DIALECTS = {
 # side-effecting functions in a SELECT, ...) the classification is all there is, so reads ask too
 # (an allow rule `sql_query(<connection>:read)` grants them).
 _ENFORCED_READ_ONLY = {"sqlite", "postgresql", "mysql", "mariadb"}
+
+
+def read_only_enforced(backend: str) -> bool:
+    """Whether a read on this backend runs where the database itself refuses writes (see run_sync).
+    The one policy for every entry point that runs SQL without asking: sql_query reads, sql_schema."""
+    return backend in _ENFORCED_READ_ONLY
+
+
 _READ_COMMANDS = {"EXPLAIN", "SHOW", "DESCRIBE", "DESC"}
 # PRAGMA foo(x) is sometimes a setter (journal_mode(WAL)); only introspection pragmas count as reads.
 _READ_PRAGMAS = {
@@ -318,6 +326,13 @@ class SqlManager:
                 out.append(
                     f"  INDEX {ix['name']} ({', '.join(str(c) for c in ix['column_names'])}){' UNIQUE' if ix.get('unique') else ''}"
                 )
+            if t not in all_tables and not read_only_enforced(eng.dialect.name):
+                # A view runs its defining query: on this backend that may read files (DuckDB's
+                # read_csv) or call side-effecting functions, and nothing in the database prevents it.
+                out.append(
+                    "  (no sample rows for a view on this backend: query it with sql_query, which asks first)"
+                )
+                continue
             try:
                 q = eng.dialect.identifier_preparer.quote(t)
                 sample = self.run_sync(
@@ -458,7 +473,7 @@ class SqlQuery(Tool):
                 backend = mgr.backend(name) if mgr is not None else ""
             except Exception:
                 backend = ""
-            if backend in _ENFORCED_READ_ONLY:
+            if read_only_enforced(backend):
                 return PermissionCheck(Decision.ALLOW, subjects=[f"{name}:read"], read_only=True)
             return PermissionCheck(
                 Decision.ASK,

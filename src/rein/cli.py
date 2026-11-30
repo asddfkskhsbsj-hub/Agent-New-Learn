@@ -228,8 +228,14 @@ def _ask_trust(root: Path) -> None:
     files = trust.untrusted_files(root)
     if not files or not sys.stdin.isatty():
         return
-    if trust.trust_state(root) == "changed":
+    state = trust.trust_state(root)
+    if state == "changed":
         print(f"This project's ({root}) rein configuration changed since you trusted it:")
+    elif state == "legacy":
+        print(
+            f"You trusted this project ({root}) before rein recorded what its configuration was.\n"
+            "Please confirm its current configuration once:"
+        )
     else:
         print(f"This project ({root}) has rein configuration of its own:")
     for f in files:

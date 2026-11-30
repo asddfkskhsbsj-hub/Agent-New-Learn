@@ -84,6 +84,13 @@ MIGRATIONS: list[str] = [
         INSERT INTO memories_fts(rowid, content, kind) VALUES (new.id, new.content, new.kind);
     END;
     """,
+    # v2: one writer per session at a time (a lease held for a whole agent turn) and a version
+    # number that makes state updates compare-and-swap.
+    """
+    ALTER TABLE sessions ADD COLUMN lease_owner TEXT;
+    ALTER TABLE sessions ADD COLUMN lease_until REAL;
+    ALTER TABLE sessions ADD COLUMN state_version INTEGER NOT NULL DEFAULT 0;
+    """,
 ]
 
 

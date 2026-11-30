@@ -65,7 +65,7 @@ from rein.core.messages import (
     user_message,
 )
 from rein.core.permissions import ApprovalRequest, ApprovalResponse, PermissionEngine
-from rein.core.session import Session, SessionStore
+from rein.core.session import LEASE_TTL_S, Session, SessionConflict, SessionStore
 from rein.llm.base import ContextOverflowError, ModelRequest, ModelResponse, Provider, ProviderError
 from rein.models import get_model, normalize_effort
 from rein.tools.base import FileTracker, Services, ToolContext, ToolRegistry
@@ -323,6 +323,33 @@ class Agent:
     # ------------------------------------------------------------------ run
 
     async def run(self, prompt: str | list[Block]) -> AsyncIterator[Event]:
+        """One user turn. The session's lease is held for all of it, so a second rein process on the
+        same session is refused before it runs anything (see :meth:`SessionStore.acquire`)."""
+        self.store.acquire(self.session)
+        heartbeat = asyncio.create_task(self._keep_lease())
+        try:
+            async for ev in self._run_turn(prompt):
+                yield ev
+        finally:
+            heartbeat.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await heartbeat
+            try:
+                self.store.release(self.session)
+            except Exception:  # (closing database, ...): the lease lapses by itself
+                log.warning("could not release the session lease", exc_info=True)
+
+    async def _keep_lease(self) -> None:
+        while True:
+            await asyncio.sleep(LEASE_TTL_S / 3)
+            try:
+                if not self.store.renew(self.session):
+                    log.warning("lost the lease on session %s", self.session.id)
+                    return  # (the next write then fails with a conflict)
+            except Exception:
+                log.warning("renewing the session lease failed", exc_info=True)
+
+    async def _run_turn(self, prompt: str | list[Block]) -> AsyncIterator[Event]:
         stats = _TurnStats(started=time.monotonic(), cost_start=self.session.totals().cost_usd)
         content = [text_block(prompt)] if isinstance(prompt, str) else list(prompt)
         text = assistant_text(content)
@@ -389,6 +416,8 @@ class Agent:
         except (asyncio.CancelledError, GeneratorExit):
             self._repair_after_interrupt()
             raise
+        except SessionConflict:
+            raise  # another process owns the session now: write nothing more to it
         except BaseException:
             # Unexpected failure: keep the transcript valid for the next turn, then surface it.
             self._answer_dangling("This tool call failed: the turn ended with an internal error.")

@@ -148,14 +148,58 @@ def _write_problem(p: Path) -> str | None:
     return None
 
 
+def _windows_owner_only(path: str) -> None:
+    """Give ``path`` a protected DACL: full control for the current user and SYSTEM, nothing inherited.
+
+    On Windows ``os.chmod`` only toggles the read-only flag, and a file otherwise inherits its folder's
+    ACL (outside the profile often ``Authenticated Users: Modify``). icacls and whoami are taken from
+    System32 by absolute path, never from PATH or the project. Raises OSError when it can't be done.
+    """
+    import subprocess
+
+    system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+    try:
+        who = subprocess.run(
+            [str(system32 / "whoami.exe"), "/user", "/fo", "csv", "/nh"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        sid = who.stdout.strip().rsplit(",", 1)[-1].strip().strip('"')
+        if not sid.startswith("S-1-"):
+            raise OSError(f"unexpected whoami output: {who.stdout[:100]!r}")
+        subprocess.run(
+            [
+                str(system32 / "icacls.exe"),
+                path,
+                "/inheritance:r",
+                "/grant:r",
+                f"*{sid}:(F)",
+                "*S-1-5-18:(F)",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+    except (subprocess.SubprocessError, FileNotFoundError) as e:
+        raise OSError(f"could not restrict {path} to its owner: {e}") from e
+
+
 def _atomic_write(p: Path, data: str | bytes) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
     # Existing files keep their mode; new ones get the usual 0666 & ~umask (mkstemp would make them 0600).
     # A new credentials file (.env, a key, credentials.json) is owner-only, as ssh and cloud CLIs expect.
-    mode = p.stat().st_mode if p.exists() else (0o600 if looks_secret(p) else 0o666) & ~_UMASK
+    secret = looks_secret(p)
+    mode = p.stat().st_mode if p.exists() else (0o600 if secret else 0o666) & ~_UMASK
     fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=f".{p.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as f:
+            if secret and os.name == "nt":
+                # Before any content is written; the replace below carries this DACL over to the file
+                # (which also keeps an existing credentials file from falling back to its folder's ACL).
+                _windows_owner_only(tmp)
             f.write(data.encode("utf-8") if isinstance(data, str) else data)
         if mode is not None:
             os.chmod(tmp, mode)

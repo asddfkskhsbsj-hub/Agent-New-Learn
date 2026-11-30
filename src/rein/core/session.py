@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import builtins
 import json
+import os
 import secrets
+import socket
 import sqlite3
 import time
 from dataclasses import dataclass, field
@@ -28,7 +30,29 @@ class SessionNotFound(LookupError):
 
 
 class SessionConflict(RuntimeError):
-    """Another rein process appended to this session since it was loaded here."""
+    """Another rein process changed this session since it was loaded here."""
+
+
+class SessionBusy(SessionConflict):
+    """Another rein process is running a turn in this session right now."""
+
+
+LEASE_TTL_S = 90.0  # a holder renews every LEASE_TTL_S / 3; a crashed holder's lease lapses after this
+
+
+def _owner_alive(owner: str) -> bool:
+    """False only when the owner is provably gone: a process of this machine that no longer exists."""
+    host, _, rest = owner.partition("|")
+    pid_text = rest.partition("|")[0]
+    if host != socket.gethostname() or not pid_text.isdigit() or os.name == "nt":
+        return True  # (Windows: os.kill would terminate the process; rely on the lease expiring)
+    try:
+        os.kill(int(pid_text), 0)
+    except ProcessLookupError:
+        return False
+    except OSError:  # EPERM: it exists, run by someone else
+        return True
+    return True
 
 
 def new_session_id() -> str:
@@ -48,6 +72,7 @@ class Session:
     system: list[Block] | None = None
     tools_json: str | None = None
     state: dict[str, Any] = field(default_factory=dict)
+    state_version: int = 0  # the stored version this copy of the state was read at (or last wrote)
 
     @property
     def active_from(self) -> int:
@@ -80,6 +105,61 @@ class SessionStore:
 
     def __init__(self, db: Database | None) -> None:
         self.db = db
+        # Identifies this store (this process) as a lease holder: host, pid and a random token.
+        self.owner = f"{socket.gethostname()}|{os.getpid()}|{secrets.token_hex(6)}"
+
+    # ---------------------------------------------------------------- the turn lease
+
+    def acquire(self, s: Session) -> None:
+        """Take the session's lease for one agent turn.
+
+        Raises :class:`SessionBusy` while another live process holds it, and :class:`SessionConflict`
+        when the stored session moved on since this copy was loaded (then nothing here may run on it).
+        """
+        if not self.db:
+            return
+        now = time.time()
+        with self.db.tx() as c:
+            row = c.execute(
+                "SELECT lease_owner, lease_until, state_version,"
+                " (SELECT COALESCE(MAX(seq), -1) FROM messages WHERE session_id=?) AS last"
+                " FROM sessions WHERE id=?",
+                (s.id, s.id),
+            ).fetchone()
+            if row is None:
+                return  # (a session that was never stored: nothing to coordinate)
+            owner, until = row["lease_owner"], row["lease_until"]
+            if owner and owner != self.owner and (until or 0) > now and _owner_alive(owner):
+                raise SessionBusy(
+                    f"Session {s.id} is in use by another rein process (a turn is running there). "
+                    "Wait for it to finish, or start a new session."
+                )
+            if row["last"] != len(s.messages) - 1 or row["state_version"] != s.state_version:
+                raise SessionConflict(
+                    f"Session {s.id} was continued in another rein process since it was opened here. "
+                    "Resume it again (rein -r) to see the latest state."
+                )
+            c.execute(
+                "UPDATE sessions SET lease_owner=?, lease_until=? WHERE id=?",
+                (self.owner, now + LEASE_TTL_S, s.id),
+            )
+
+    def renew(self, s: Session) -> bool:
+        """Extend a lease this store holds; False when it was lost (lapsed and taken over)."""
+        if not self.db:
+            return True
+        cur = self.db.execute(
+            "UPDATE sessions SET lease_until=? WHERE id=? AND lease_owner=?",
+            (time.time() + LEASE_TTL_S, s.id, self.owner),
+        )
+        return cur.rowcount > 0
+
+    def release(self, s: Session) -> None:
+        if self.db:
+            self.db.execute(
+                "UPDATE sessions SET lease_owner=NULL, lease_until=NULL WHERE id=? AND lease_owner=?",
+                (s.id, self.owner),
+            )
 
     def create(
         self, project: str, model: str, *, parent_id: str | None = None, title: str | None = None
@@ -129,6 +209,18 @@ class SessionStore:
                     ).fetchone()[0]
                     if last != seq - 1:
                         raise SessionConflict(s.id)
+                    # and no other live process may be in the middle of a turn
+                    lease = c.execute(
+                        "SELECT lease_owner, lease_until FROM sessions WHERE id=?", (s.id,)
+                    ).fetchone()
+                    if (
+                        lease is not None
+                        and lease["lease_owner"]
+                        and lease["lease_owner"] != self.owner
+                        and (lease["lease_until"] or 0) > now
+                        and _owner_alive(lease["lease_owner"])
+                    ):
+                        raise SessionConflict(s.id)
                     c.execute(
                         "INSERT INTO messages(session_id, seq, role, kind, content_json, created_at)"
                         " VALUES (?,?,?,?,?,?)",
@@ -144,10 +236,21 @@ class SessionStore:
                 ) from None
 
     def save_state(self, s: Session) -> None:
-        if self.db:
-            self.db.execute(
-                "UPDATE sessions SET state_json=?, model=?, updated_at=? WHERE id=?",
-                (json.dumps(s.state, ensure_ascii=False), s.model, time.time(), s.id),
+        """Write the session's state, compare-and-swap on its version: a copy that is behind what is
+        stored (another process saved since) raises :class:`SessionConflict` instead of overwriting."""
+        if not self.db:
+            return
+        cur = self.db.execute(
+            "UPDATE sessions SET state_json=?, model=?, updated_at=?, state_version=state_version+1"
+            " WHERE id=? AND state_version=?",
+            (json.dumps(s.state, ensure_ascii=False), s.model, time.time(), s.id, s.state_version),
+        )
+        if cur.rowcount > 0:
+            s.state_version += 1
+        elif self.db.one("SELECT 1 AS x FROM sessions WHERE id=?", (s.id,)) is not None:
+            raise SessionConflict(
+                f"Session {s.id} was saved by another rein process since it was opened here; "
+                "not overwriting its newer state. Resume it again (rein -r) to see it."
             )
 
     def freeze_prompt(self, s: Session, system: list[Block], tools: builtins.list[dict[str, Any]]) -> None:
@@ -175,6 +278,7 @@ class SessionStore:
             system=json.loads(row["system_json"]) if row["system_json"] else None,
             tools_json=row["tools_json"],
             state=json.loads(row["state_json"] or "{}"),
+            state_version=int(row["state_version"] or 0),
         )
         for m in self.db.query(
             "SELECT kind, content_json FROM messages WHERE session_id=? ORDER BY seq", (s.id,)

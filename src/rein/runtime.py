@@ -25,7 +25,7 @@ from rein.core.prompts import (
     build_system_prompt,
     git_summary,
 )
-from rein.core.session import Session, SessionNotFound, SessionStore
+from rein.core.session import Session, SessionConflict, SessionNotFound, SessionStore
 from rein.credentials import Credentials
 from rein.llm.anthropic_provider import server_tool_definitions
 from rein.llm.base import ModelRequest, Provider, complete
@@ -355,7 +355,10 @@ class Runtime:
         finally:
             self._extracting.discard(session.id)
         session.state["memory_cursor"] = max(end, int(session.state.get("memory_cursor", 0)))
-        self.store.save_state(session)
+        try:
+            self.store.save_state(session)
+        except SessionConflict as e:  # another process took the session over; its state wins
+            log.warning("%s", e)
         return changes
 
     async def _contextualize(self, doc: str, chunk: str) -> str:

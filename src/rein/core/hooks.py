@@ -3,10 +3,12 @@
 Semantics follow the widely used Claude Code hook contract so existing hook
 scripts port over: the event payload arrives as JSON on stdin; exit code 2
 blocks the action (stderr is the reason fed back to the model); exit code 0
-may print JSON ``{"decision": "block"|"approve", "reason": ..., "additional_context": ...}``
+may print JSON ``{"decision": "block"|"approve", "reason": ..., "additional_context": ...}`` (or Claude
+Code's ``{"hookSpecificOutput": {"permissionDecision": "deny"|"allow"|"ask", ...}}``)
 or, for prompt/session events, plain text that is added as context. Any other
 exit code is a non-blocking error, unless the hook sets ``on_error = "block"``: then a crash, a
-timeout or an unexpected exit code blocks the action (a security gate fails closed).
+timeout, an unexpected exit code or an answer that can't be read (invalid JSON, JSON that isn't an
+object, an unknown decision) blocks the action (a security gate fails closed).
 """
 
 from __future__ import annotations
@@ -169,16 +171,39 @@ class HookManager:
             if stdout.startswith("{"):  # meant as a decision, but unreadable
                 return HookResult(warnings=[f"hook printed invalid JSON: {stdout[:200]}"], failed=True)
         if isinstance(data, dict):
-            r = HookResult()
-            decision = str(data.get("decision", "")).lower()
-            if decision == "block":
-                r.blocked, r.reason = True, str(data.get("reason") or "blocked by hook")
-            elif decision == "approve":
-                r.approve = True
-            if ctx := data.get("additional_context") or data.get("additionalContext"):
-                r.context.append(str(ctx))
-            return r
+            return _decision(data)
+        if data is not None:  # JSON, but not an object: a list, a number, a quoted string
+            return HookResult(
+                warnings=[f"hook printed JSON that isn't an object: {stdout[:200]}"], failed=True
+            )
         return HookResult(context=[stdout] if event in _TEXT_CONTEXT_EVENTS else [])
+
+
+_BLOCK = {"block", "deny"}
+_APPROVE = {"approve", "allow"}
+
+
+def _decision(data: dict[str, Any]) -> HookResult:
+    """A hook's JSON answer. Both the legacy top-level ``decision`` (``block``/``approve``) and Claude
+    Code's ``hookSpecificOutput.permissionDecision`` (``deny``/``allow``/``ask``) are understood. A value
+    that is neither is a failed hook, not silence: a gate's "dney" must not let the call through."""
+    r = HookResult()
+    specific = data.get("hookSpecificOutput")
+    specific = specific if isinstance(specific, dict) else {}
+    raw = data.get("decision", specific.get("permissionDecision", ""))
+    decision = str(raw or "").strip().lower()
+    reason = data.get("reason") or specific.get("permissionDecisionReason")
+    if decision in _BLOCK:
+        r.blocked, r.reason = True, str(reason or "blocked by hook")
+    elif decision in _APPROVE:
+        r.approve = True
+    elif decision not in ("", "ask"):
+        r.failed = True
+        r.warnings.append(f"hook returned an unknown decision {raw!r}")
+    ctx = data.get("additional_context") or data.get("additionalContext") or specific.get("additionalContext")
+    if ctx:
+        r.context.append(str(ctx))
+    return r
 
 
 async def _kill_group(proc: asyncio.subprocess.Process) -> None:

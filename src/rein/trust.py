@@ -97,23 +97,20 @@ def _save(projects: dict[str, str | None]) -> None:
     tmp.replace(store)
 
 
-def trust_state(root: Path) -> Literal["trusted", "changed", "untrusted"]:
-    """``changed``: trusted once, but its configuration files differ from what was trusted."""
+def trust_state(root: Path) -> Literal["trusted", "changed", "legacy", "untrusted"]:
+    """``changed``: trusted once, but its configuration files differ from what was trusted.
+    ``legacy``: trusted by a rein that recorded only the path; what the files were then is unknown, so
+    the current ones are not taken as trusted until the user confirms them once (``rein trust``)."""
     key = _key(root)
     if key == _key(Path.home()):
         return "trusted"  # the home directory itself: its files are the user's own configuration
     projects = _load()
     if key not in projects:
         return "untrusted"
-    pinned, current = projects[key], fingerprint(root)
-    if pinned is None:  # trusted before content pinning existed: pin what is there now
-        projects[key] = current
-        try:
-            _save(projects)
-        except OSError:
-            log.warning("could not record the trust fingerprint for %s", root)
-        return "trusted"
-    return "trusted" if pinned == current else "changed"
+    pinned = projects[key]
+    if pinned is None:
+        return "legacy"
+    return "trusted" if pinned == fingerprint(root) else "changed"
 
 
 def is_trusted(root: Path) -> bool:

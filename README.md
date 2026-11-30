@@ -139,6 +139,20 @@ scrubbed from the environment of the bash tool (`shell.scrub_env`). Log lines ar
 the startup banner warn when a `.env` file is readable by other users or isn't git-ignored. rein's own
 `.gitignore` excludes `.env` and `.env.*`.
 
+**What child processes can see.** This is environment hygiene, not isolation: every child runs as you, so
+whatever your user account can read on disk (`~/.aws/credentials`, `~/.config/gh/hosts.yml`, an ssh key)
+an approved command can read too. What each kind of child inherits from rein's environment:
+
+| Child | Environment |
+|---|---|
+| `bash`, command auto-approved as read-only | yours, minus provider keys, minus every credential-like name (`*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*API_KEY*`, `*ACCESS_KEY*`, `*PRIVATE_KEY*`, `*CREDENTIAL*`, `SSH_AUTH_SOCK`, `KUBECONFIG`, ...), minus `shell.scrub_env_extra` |
+| `bash`, command you approved (or allowed by a rule) | yours, minus provider keys (`shell.scrub_env`) and `shell.scrub_env_extra`: other credentials stay, since `gh` or `aws` may need them |
+| hooks | yours, minus provider keys and `shell.scrub_env_extra` |
+| stdio MCP servers | only the MCP SDK's short list (`HOME`, `LOGNAME`, `PATH`, `SHELL`, `TERM`, `USER`; on Windows `APPDATA`, `USERPROFILE`, `PATH`, ...) plus the server's own `env` table |
+
+The name patterns are a heuristic: a credential in a variable called `FOO` passes. List such names in
+`shell.scrub_env_extra` (fnmatch patterns such as `"AWS_*"`).
+
 ### Project trust
 
 A repository can ship files that change what rein does by itself: `.rein/config.toml` (hooks, permission
@@ -226,7 +240,10 @@ hang. Exit code 0 means the turn ended normally.
 Every conversation is persisted. `rein -c` continues the latest session in the project, `rein -r <id>`
 resumes a specific one (a unique prefix or suffix of the id is enough), and `/resume` offers a picker. A
 resumed session keeps its model, effort and permission mode unless `-m`, `--effort` or `--permission-mode`
-is given on the command line.
+is given on the command line. One session runs one turn at a time: a turn holds a lease on it (renewed while
+it runs, released at its end, lapsing 90 s after a crash), so a second terminal on the same session is
+refused while a turn runs there, and one whose copy has fallen behind is told to resume it again rather
+than overwrite newer messages or state.
 
 ```bash
 rein sessions              # recent sessions for this project
@@ -333,9 +350,11 @@ expansion it can't evaluate means "ask". Every other part must be covered by a r
 outside the subset (`$(…)`, heredocs, comments, braces …) never matches a rule with a pattern, and dangerous
 patterns get a warning and no "always allow" offer.
 "Don't ask again" grants are saved per project (in a project you haven't trusted, for the session only).
-Hooks follow the Claude Code contract (JSON on stdin, exit 2 blocks with stderr as the reason) for
-`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse` and `Stop`; Python callables can be
-registered too.
+Hooks follow the Claude Code contract (JSON on stdin, exit 2 blocks with stderr as the reason, or a JSON
+`decision` / `hookSpecificOutput.permissionDecision`) for `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
+`PostToolUse` and `Stop`; Python callables can be registered too. A failing hook only warns, unless it sets
+`on_error = "block"`: then a `PreToolUse` or `UserPromptSubmit` hook that crashes, times out, exits with
+another code or answers something unreadable (invalid JSON, a non-object, an unknown decision) blocks.
 
 **Observability.** Every API call is logged with tokens, cache reads/writes, cost (per model, including
 fallback and compaction hops) and latency; `/cost` and `/context` read it. Logs go to
@@ -362,7 +381,8 @@ flags. The project's own files apply once the project is trusted ([Project trust
 | `sql.connections.<name>.url` | — | SQLAlchemy URL, `${VAR}` expanded; `read_only = true` by default |
 | `hooks` | `[]` | `[[hooks]]` tables: `event`, `matcher`, `command`, `timeout_s` |
 | `api.betas` | `true` | Master switch for Claude beta features (also `REIN_NO_BETAS=1`) |
-| `shell.scrub_env` | `true` | Remove provider API keys from the bash tool's environment |
+| `shell.scrub_env` | `true` | Remove provider API keys from the bash tool's and hooks' environment |
+| `shell.scrub_env_extra` | `[]` | More variable names (fnmatch patterns) to remove from commands and hooks |
 
 Project instructions are read from `AGENTS.md`, `REIN.md` or `CLAUDE.md` at the project root and from
 `~/.rein/AGENTS.md`. MCP servers come from `.mcp.json`, `.rein/mcp.json` or `~/.rein/mcp.json`
@@ -453,8 +473,13 @@ model and an async `run`) and registering them on `runtime.registry` before crea
   the Responses API would; that costs some quality and cached tokens on long tool loops.
 - DeepSeek's vision support isn't enabled by default (its image input format wasn't verified); set
   `[models."deepseek-flash"] vision = true` to try it.
-- No OS-level sandbox: run rein in a container or VM for untrusted work, as with any coding agent. The shell
-  classifier only decides which commands may skip the approval prompt; it is not a security boundary.
+- No OS-level sandbox: run rein in a container or VM for untrusted work, unattended runs or anything shared,
+  as with any coding agent. The shell classifier only decides which commands may skip the approval prompt;
+  it is not a security boundary, and an approved command runs with your user's privileges and credentials.
+- New credential files (`.env`, keys) are created owner-only: mode 0600 on POSIX, and on Windows a protected
+  DACL for your user and SYSTEM (set with `icacls`; the write fails if it can't be set).
+- Single-user by design: no tenant isolation, OAuth client for protected MCP servers, provenance tracking
+  of retrieved text, spend ceiling, dependency lockfile or task-level evaluation suite.
 - Windows runs natively, with two requirements: the `bash` tool uses **Git Bash** (install Git for Windows, or
   point `shell.shell` at a `bash.exe`), and `ripgrep` is recommended (the Python grep fallback is slower).
   The pseudo-terminal TUI test is skipped on Windows; the rest of the suite is platform-neutral. On a
