@@ -7,6 +7,7 @@ rein -c / rein -r [ID]        continue the latest / resume a session
 rein index [PATHS] [--force]  build or refresh the knowledge index
 rein keys [set|unset PROVIDER] show or store API keys (~/.rein/.env, mode 600)
 rein trust [--remove]         let this project's own config (hooks, MCP servers, .env...) take effect
+rein web [--port N]           the same agent in your browser (local page, private link)
 rein sessions | memory | doctor | config
 """
 
@@ -28,7 +29,7 @@ from rein.core.session import SessionNotFound
 from rein.llm.base import AuthError, Provider
 from rein.logging_setup import setup_logging
 
-SUBCOMMANDS = {"index", "sessions", "memory", "doctor", "config", "keys", "trust"}
+SUBCOMMANDS = {"index", "sessions", "memory", "doctor", "config", "keys", "trust"}  # (and "web")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -339,6 +340,40 @@ async def _interactive(a: argparse.Namespace) -> int:
         await rt.aclose()
 
 
+def _web_parser() -> argparse.ArgumentParser:
+    p = _parser()
+    p.prog = "rein web"
+    p.description = "Serve the agent as a local web page (loopback only, opened with a private link)."
+    p.add_argument("--port", type=int, default=0, help="Port to listen on (default: any free port).")
+    p.add_argument("--no-open", action="store_true", help="Print the link instead of opening a browser.")
+    return p
+
+
+async def _web(a: argparse.Namespace) -> int:
+    from rein.web import serve
+
+    _ask_trust(_project_root(a))
+    rt = await _runtime(a)
+    try:
+        kb = rt.services.knowledge
+        if kb is not None and rt.settings.rag.paths and kb.is_empty():
+            print("Indexing the knowledge base (first run)…", flush=True)
+            await kb.index()
+        session = _session(rt, a)
+        if kb is not None and rt.settings.rag.auto_index and rt.settings.rag.paths:
+            rt._spawn(kb.index())
+        resumed = bool(a.resume or a.cont)
+        return await serve(
+            rt,
+            session,
+            port=a.port,
+            open_browser=not a.no_open,
+            on_agent=(lambda agent: _apply_flags_on_resume(rt, agent, a)) if resumed else None,
+        )
+    finally:
+        await rt.aclose()
+
+
 async def _subcommand(argv: list[str]) -> int:
     cmd, rest = argv[0], argv[1:]
     a = _parser().parse_args([])
@@ -562,6 +597,16 @@ def _run(coro_fn: Any) -> int:
 def main(argv: list[str] | None = None) -> int:
     _configure_stdio()
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "web":
+        a = _web_parser().parse_args(argv[1:])
+        setup_logging(a.debug)
+        if a.headless or a.prompt or a.output_format != "text":
+            print("rein web: takes no prompt, -p or --output-format; type in the browser.", file=sys.stderr)
+            return 2
+        if not 0 <= a.port <= 65535:
+            print("rein web: --port must be 0-65535", file=sys.stderr)
+            return 2
+        return _run(lambda: _web(a))
     if argv and argv[0] in SUBCOMMANDS:
         setup_logging("--debug" in argv)
         args = [x for x in argv if x != "--debug"]

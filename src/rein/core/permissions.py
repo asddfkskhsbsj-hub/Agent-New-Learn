@@ -77,6 +77,19 @@ class ApprovalResponse:
     mode: PermissionMode | None = None  # plan approval may switch the mode
 
 
+def describe_rule(rule: str, persist: bool = True) -> str:
+    """What an "always allow" choice covers, e.g. "`npm test` commands in this project".
+
+    ``persist``: the grant is saved for the project; otherwise it lasts for this session."""
+    if rule == "mode:accept-edits":
+        return "edits for the rest of this session"
+    scope = "in this project" if persist else "for the rest of this session"
+    m = re.match(r"bash\((.*?)(:\*)?\)$", rule)
+    if m:
+        return f"`{m.group(1)}` commands {scope}"
+    return f"`{rule}` {scope}"
+
+
 _RULE = re.compile(r"^\s*([A-Za-z0-9_\-*?]+)\s*(?:\((.*)\))?\s*$", re.S)
 
 

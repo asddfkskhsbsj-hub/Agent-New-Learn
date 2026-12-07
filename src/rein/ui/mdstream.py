@@ -5,6 +5,11 @@ flicker once they outgrow the terminal. Instead, text is split at the last
 block boundary (a blank line outside a code fence): everything before it is
 complete Markdown, printed once and never touched again; only the block still
 being written lives in the live region.
+
+Each delta is scanned once: the stream remembers where its last complete line
+ended and whether a fence is open there, so a long answer costs O(n) overall.
+Only complete lines are judged, so a line that is still arriving (``"   "``
+before ``"- nested item"``) is never mistaken for a blank one.
 """
 
 from __future__ import annotations
@@ -17,18 +22,7 @@ from rich.text import Text
 
 from rein.ui.theme import BULLET
 
-
-def _split_point(text: str) -> int:
-    """Index after the last blank line that is outside a code fence (0 if none)."""
-    pos, cut, in_fence = 0, 0, False
-    for line in text.splitlines(keepends=True):
-        stripped = line.strip()
-        if stripped.startswith(("```", "~~~")):
-            in_fence = not in_fence
-        pos += len(line)
-        if not stripped and not in_fence:
-            cut = pos
-    return cut
+_FENCES = ("```", "~~~")
 
 
 class MarkdownStream:
@@ -39,9 +33,12 @@ class MarkdownStream:
         self.code_theme = code_theme
         self.bullet = bullet
         self.bullet_style = bullet_style
-        self.text = ""
-        self.printed = 0  # chars of self.text already printed permanently
+        self.tail = ""  # text not printed permanently yet
+        self._scan = 0  # offset in tail after the last complete line already judged
+        self._fence = False  # a code fence is open at _scan
         self._first = True
+        self._live_key: tuple[str, int, bool] | None = None
+        self._live: RenderableType | None = None
 
     def _row(self, md: str) -> Table:
         grid = Table.grid(padding=(0, 1), expand=False)
@@ -65,36 +62,48 @@ class MarkdownStream:
         self._first = False
 
     def append(self, delta: str) -> None:
-        self.text += delta
-        cut = _split_point(self.text)
-        if cut > self.printed:
-            # Advance the offset *before* printing: printing re-renders the live
+        self.tail += delta
+        text, pos, cut = self.tail, self._scan, 0
+        while (nl := text.find("\n", pos)) != -1:
+            stripped = text[pos:nl].strip()
+            if stripped.startswith(_FENCES):
+                self._fence = not self._fence
+            pos = nl + 1
+            if not stripped and not self._fence:
+                cut = pos
+        self._scan = pos
+        if cut:
+            # Cut the tail *before* printing: printing re-renders the live
             # region, which must not include the block being printed.
-            chunk, self.printed = self.text[self.printed : cut], cut
+            chunk, self.tail, self._scan = text[:cut], text[cut:], pos - cut
             self._emit(chunk)
 
     def live(self, max_lines: int = 12) -> RenderableType | None:
-        """The in-progress tail, cropped to the last ``max_lines`` source lines."""
-        tail = self.text[self.printed :]
-        if not tail.strip():
+        """The in-progress tail, cropped to the last ``max_lines`` source lines (cached while unchanged)."""
+        key = (self.tail, max_lines, self._first)
+        if key != self._live_key:
+            self._live_key, self._live = key, self._render_live(max_lines)
+        return self._live
+
+    def _render_live(self, max_lines: int) -> RenderableType | None:
+        if not self.tail.strip():
             return None
-        lines = tail.splitlines()
+        lines = self.tail.splitlines()
         if len(lines) > max_lines:
-            fence_open = sum(1 for ln in lines[:-max_lines] if ln.strip().startswith(("```", "~~~"))) % 2 == 1
+            fence_open = sum(1 for ln in lines[:-max_lines] if ln.strip().startswith(_FENCES)) % 2 == 1
             lines = (["```"] if fence_open else []) + lines[-max_lines:]
-        return (
-            Group(Text(""), self._row("\n".join(lines))) if not self._first else self._row("\n".join(lines))
-        )
+        row = self._row("\n".join(lines))
+        return row if self._first else Group(Text(""), row)
 
     def finish(self) -> None:
-        tail, self.printed = self.text[self.printed :], len(self.text)
+        tail, self.tail, self._scan, self._fence = self.tail, "", 0, False
         if tail.strip():
             self._emit(tail)
 
     def discard(self) -> None:
         """Drop the unprinted tail (a retry is about to re-stream the response)."""
-        self.text = self.text[: self.printed]
+        self.tail, self._scan, self._fence = "", 0, False
 
     @property
     def started(self) -> bool:
-        return bool(self.text.strip())
+        return not self._first or bool(self.tail.strip())
