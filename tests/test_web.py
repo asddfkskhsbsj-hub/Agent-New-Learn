@@ -23,7 +23,8 @@ class Client:
 
     def __init__(self, server: WebServer) -> None:
         self.port = server.port
-        self.cookie = f"rein_{server.port}={server.token}"
+        self.token = server.token
+        self.auth = f"Bearer {server.token}"
         self.origin = f"http://127.0.0.1:{server.port}"
 
     async def raw(
@@ -46,14 +47,19 @@ class Client:
     async def post(
         self, name: str, data: dict[str, Any] | None = None, **over: str
     ) -> tuple[int, dict[str, Any]]:
-        headers = {"Cookie": self.cookie, "Origin": self.origin, "Content-Type": "application/json", **over}
+        headers = {
+            "Authorization": self.auth,
+            "Origin": self.origin,
+            "Content-Type": "application/json",
+            **over,
+        }
         status, _, body = await self.raw("POST", f"/api/{name}", headers, json.dumps(data or {}).encode())
         return status, json.loads(body or b"{}")
 
     async def events(self, sink: list[dict[str, Any]]) -> None:
         r, w = await asyncio.open_connection("127.0.0.1", self.port)
         w.write(
-            f"GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nCookie: {self.cookie}\r\n\r\n".encode()
+            f"GET /api/events?token={self.token} HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n\r\n".encode()
         )
         await w.drain()
         try:
@@ -103,22 +109,23 @@ async def web(make_runtime: Any):
 # ---------------------------------------------------------------------------- request checks
 
 
-async def test_requests_need_the_token_cookie_this_host_and_this_origin(web: Any) -> None:
+async def test_requests_need_the_token_this_host_and_this_origin(web: Any) -> None:
     server, _, c, _ = await web([])
-    good = {"Cookie": c.cookie}
-    assert (await c.raw("GET", "/", {}))[0] == 401  # the locked page
-    assert (await c.raw("GET", "/?token=wrong", {}))[0] == 401
-    status, head, _ = await c.raw("GET", f"/?token={server.token}", {})
-    assert status == 303 and "HttpOnly; SameSite=Strict" in head and f"rein_{server.port}=" in head
-    assert (await c.raw("GET", "/", good))[0] == 200
+    good = {"Authorization": c.auth}
+    assert server.url.endswith(f"/#token={server.token}")  # a fragment: browsers never send it anywhere
+    status, head, page = await c.raw("GET", "/", {})
+    assert status == 200 and b"app.js" in page and "set-cookie" not in head.lower()  # nothing secret in it
     assert (await c.raw("GET", "/api/events", {}))[0] == 401
-    assert (await c.raw("GET", "/", {**good, "Host": f"evil.example:{server.port}"}))[
-        0
-    ] == 403  # DNS rebinding
+    assert (await c.raw("GET", "/api/events?token=wrong", {}))[0] == 401
+    assert (await c.post("ping", Authorization=f"Basic {server.token}"))[0] == 401
+    assert (await c.post("ping", Authorization="Bearer wrong"))[0] == 401
+    assert (await c.post("ping", Authorization=""))[0] == 401
+    assert (await c.post("ping"))[0] == 200
+    rebound = await c.raw("GET", "/", {**good, "Host": f"evil.example:{server.port}"})
+    assert rebound[0] == 403  # DNS rebinding
     assert (await c.post("mode", {"mode": "plan"}, Origin="http://evil.example"))[0] == 403
     assert (await c.post("mode", {"mode": "plan"}, Origin=""))[0] == 403
-    assert (await c.post("mode", {"mode": "plan"}, **{"Content-Type": "text/plain"}))[0] == 415  # form CSRF
-    assert (await c.post("mode", {"mode": "plan"}, Cookie=""))[0] == 401
+    assert (await c.post("mode", {"mode": "plan"}, **{"Content-Type": "text/plain"}))[0] == 415
     assert (await c.post("mode", {"mode": "yolo"}))[0] == 400
     assert (await c.raw("PUT", "/", good))[0] == 405
     assert (await c.raw("GET", "/../../etc/passwd", good))[0] == 404

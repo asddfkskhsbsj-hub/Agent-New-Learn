@@ -6,7 +6,7 @@ README's overview.
 ## 1. Layers
 
 ```text
-frontends      ui/ (interactive TUI) · cli.py (headless) · your code
+frontends      ui/ (interactive TUI) · web/ (browser, `rein web`) · cli.py (headless) · your code
                  │ consume an async iterator of typed events (core/events.py)
                  │ provide an approver callback for permission prompts
 core           Agent (loop) ── ContextManager ── ToolExecutor ── PermissionEngine ── HookManager
@@ -21,7 +21,10 @@ composition    runtime.py builds all of the above from config.py
 
 The core never prints and never reads the keyboard. Everything observable is an `Event`; the only
 two-way interaction (approval) is an injected `approver` coroutine. That is what makes the same loop
-usable from the TUI, from `rein -p`, from tests, and from other programs.
+usable from the TUI, from `rein -p`, from tests, and from other programs. The browser frontend (`web/`) is a second
+consumer of the same two seams: its controller forwards events to every open tab over Server-Sent Events
+and resolves approvals from a POST, and a tab that (re)connects gets the stored transcript replayed as the
+same events, so the page has one rendering path for live and past turns.
 
 ## 2. A turn, end to end
 

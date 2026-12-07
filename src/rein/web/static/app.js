@@ -302,6 +302,29 @@
   };
   const thread = $("thread"), scroller = $("scroll"), main = document.querySelector(".main"), input = $("input");
 
+  // The link rein prints carries the token in its fragment (never sent to a server). It is kept in
+  // localStorage, which is per origin, port included; a cookie would go to every localhost port.
+  const TOKEN = (() => {
+    const m = location.hash.match(/(?:^#|&)token=([A-Za-z0-9_-]+)/);
+    if (m) {
+      localStorage.setItem("rein-token", m[1]);
+      history.replaceState(null, "", location.pathname + location.search);
+    }
+    return localStorage.getItem("rein-token") || "";
+  })();
+
+  function locked() {
+    localStorage.removeItem("rein-token");
+    const box = el("main", "locked");
+    const mark = $("welcome").querySelector(".mark").cloneNode(true);
+    box.append(
+      mark,
+      el("p", "greeting", "Open the link rein printed"),
+      el("p", null, "This page controls an agent on your computer, so it opens only from the private link shown where you ran rein web. Links from an earlier run stop working when rein restarts."),
+    );
+    document.body.replaceChildren(box);
+  }
+
   function follow() {
     if (S.stick) scroller.scrollTop = scroller.scrollHeight;
     $("jump").hidden = S.stick || scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 40;
@@ -345,8 +368,8 @@
     read_file: ["file", "Read", "file", "files"],
     write_file: ["edit", "Edited", "file", "files"],
     edit_file: ["edit", "Edited", "file", "files"],
-    glob: ["search", "Searched", "time", "times"],
-    grep: ["search", "Searched", "time", "times"],
+    glob: ["search", "Searched for", "pattern", "patterns"],
+    grep: ["search", "Searched for", "pattern", "patterns"],
     sql_query: ["db", "Ran", "query", "queries"],
     sql_schema: ["db", "Inspected", "schema", "schemas"],
     knowledge_search: ["book", "Searched the knowledge base", "", ""],
@@ -551,7 +574,7 @@
     S.asks.set(ev.id, card);
     S.pending = ev.id;
     input.placeholder = ev.kind === "plan" ? "What should change in the plan?" : "Tell rein what to do instead…";
-    if (!S.replaying) actions.firstElementChild.focus({ preventScroll: true });
+    if (!S.replaying) announce(`rein needs your approval: ${ev.title}`);
   }
 
   function approvalDone(ev) {
@@ -748,6 +771,7 @@
         }
         t.el.append(fold("sources", `Sources · ${t.sources.size}`, "book", ol));
       }
+      if (!ev.replay) announce("rein finished its reply");
       if (!ev.replay && (ev.seconds >= 30 || ev.tool_calls >= 8)) {
         const cost = S.state?.priced ? ` · $${ev.cost_usd.toFixed(3)}` : "";
         t.el.append(el("div", "footnote", `Worked for ${fmtSecs(ev.seconds)} · ${ev.tool_calls} tool calls${cost}`));
@@ -810,6 +834,11 @@
     $("tasks-list").replaceChildren(...todos.map((t) => el("li", t.status || "pending", t.content || "")));
   }
 
+  function announce(text) {
+    $("live").textContent = "";
+    requestAnimationFrame(() => ($("live").textContent = text));
+  }
+
   let toastTimer = 0;
   function toast(text) {
     const t = $("toast");
@@ -819,15 +848,14 @@
     toastTimer = setTimeout(() => (t.hidden = true), 3200);
   }
 
-  async function api(name, body) {
+  async function api(name, body, quiet) {
     try {
       const r = await fetch(`/api/${name}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKEN}` },
         body: JSON.stringify(body || {}),
-        credentials: "same-origin",
       });
-      if (r.status === 401) { location.reload(); return false; }
+      if (r.status === 401) { locked(); return false; }
       if (!r.ok) {
         const data = await r.json().catch(() => ({}));
         toast(data.error || `Request failed (${r.status})`);
@@ -835,7 +863,7 @@
       }
       return true;
     } catch {
-      toast("rein isn't reachable: is `rein web` still running?");
+      if (!quiet) toast("rein isn't reachable: is `rein web` still running?");
       return false;
     }
   }
@@ -940,7 +968,9 @@
     if (e.key === "Escape") {
       if (!pop.hidden) return closePop();
       if (app.classList.contains("drawer")) return closeDrawer();
-      if (S.state?.busy && !S.pending) { e.preventDefault(); api("interrupt"); }
+      if (e.isComposing) return;
+      if (S.pending) { e.preventDefault(); answer(S.pending, "deny"); }
+      else if (S.state?.busy) { e.preventDefault(); api("interrupt"); }
     } else if (e.key === "." && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
       toggleSide();
@@ -959,20 +989,27 @@
   // ------------------------------------------------------------------ connection
 
   function connect() {
-    const es = new EventSource("/api/events");
+    const es = new EventSource(`/api/events?token=${encodeURIComponent(TOKEN)}`);
     es.onopen = () => ($("conn").hidden = true);
     es.onmessage = (m) => {
       try { handle(JSON.parse(m.data)); } catch (err) { console.error("rein: bad event", err); }
     };
     es.onerror = () => {
       $("conn").hidden = false;
-      if (es.readyState === EventSource.CLOSED) setTimeout(() => location.reload(), 2000);
+      if (es.readyState !== EventSource.CLOSED) return; // the browser retries by itself
+      // Refused outright: a stale token (ping gets the 401 and locks), or rein stopped (keep trying).
+      setTimeout(async () => {
+        if (await api("ping", {}, true)) connect();
+        else if (document.getElementById("thread")) setTimeout(connect, 3000);
+      }, 1500);
     };
   }
 
   input.value = sessionStorage.getItem("rein-draft") || "";
   autosize();
   setEmpty(true);
-  connect();
-  input.focus();
+  if (TOKEN) {
+    connect();
+    input.focus();
+  } else locked();
 }

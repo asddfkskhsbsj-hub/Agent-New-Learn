@@ -224,6 +224,3 @@ class ToolRegistry:
         # Deterministic order: the tool list renders first in the prompt, so any
         # reordering would invalidate the whole prompt cache.
         return [self._tools[n].definition() for n in self.names()]
-
-    def subset(self, predicate: Callable[[Tool], bool]) -> ToolRegistry:
-        return ToolRegistry([t for t in self if predicate(t)])

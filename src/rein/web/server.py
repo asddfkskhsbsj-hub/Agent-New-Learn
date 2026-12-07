@@ -4,10 +4,11 @@ The page can make the agent run commands, so every request is checked before rou
 
 * it listens on loopback only, and the ``Host`` header must name that address and port (a DNS
   rebinding page can reach 127.0.0.1, but only under its own host name);
-* the URL rein prints carries a per-run token; the page exchanges it for an HttpOnly, SameSite=Strict
-  cookie whose name includes the port (cookies are shared across ports), and every API call needs it;
-* a POST also needs an ``Origin`` of this server and a JSON content type, which a cross-site form
-  cannot send;
+* the URL rein prints carries a per-run token in its fragment, which browsers never send anywhere;
+  the page keeps it in localStorage (isolated per origin, port included) and sends it as a bearer
+  header (the event stream, which can't set headers, as a query parameter). Not a cookie: browsers
+  send localhost cookies to every port, so any other local server the browser visits would get it;
+* a POST also needs an ``Origin`` of this server and a JSON content type;
 * responses carry a strict Content-Security-Policy, and the page builds the DOM from text, never HTML.
 """
 
@@ -19,7 +20,7 @@ import hmac
 import json
 import logging
 import secrets
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from importlib import resources
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -39,7 +40,7 @@ STATIC = {
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/favicon.svg": ("favicon.svg", "image/svg+xml"),
-}
+}  # (no secrets in these: the page asks for the token before it shows anything)
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
     "font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
@@ -73,7 +74,6 @@ class Request:
     query: dict[str, list[str]]
     headers: dict[str, str]
     body: bytes = b""
-    cookies: dict[str, str] = field(default_factory=dict)
 
     def json(self) -> dict[str, Any]:
         if not self.headers.get("content-type", "").lower().startswith("application/json"):
@@ -103,13 +103,9 @@ class WebServer:
         self.streams: set[asyncio.Task[Any]] = set()
 
     @property
-    def cookie(self) -> str:
-        return f"rein_{self.port}"
-
-    @property
     def url(self) -> str:
         host = f"[{self.host}]" if ":" in self.host else self.host
-        return f"http://{host}:{self.port}/?token={self.token}"
+        return f"http://{host}:{self.port}/#token={self.token}"
 
     def allowed_hosts(self) -> set[str]:
         hosts = {f"localhost:{self.port}"}
@@ -185,17 +181,15 @@ class WebServer:
             raise HttpError(413)
         body = await asyncio.wait_for(reader.readexactly(length), HEAD_TIMEOUT_S) if length else b""
         url = urlsplit(target)
-        cookies = {}
-        for part in headers.get("cookie", "").split(";"):
-            k, sep, v = part.strip().partition("=")
-            if sep:
-                cookies[k] = v
-        return Request(method.upper(), url.path, parse_qs(url.query), headers, body, cookies)
+        return Request(method.upper(), url.path, parse_qs(url.query), headers, body)
 
     # ------------------------------------------------------------------ routing
 
     def _authorized(self, req: Request) -> bool:
-        return hmac.compare_digest(req.cookies.get(self.cookie, ""), self.token)
+        scheme, _, token = req.headers.get("authorization", "").partition(" ")
+        if scheme.lower() != "bearer":
+            token = (req.query.get("token") or [""])[0] if req.path == "/api/events" else ""
+        return hmac.compare_digest(token.strip().encode(), self.token.encode())
 
     async def _dispatch(self, req: Request, w: asyncio.StreamWriter) -> None:
         if req.headers.get("host", "").lower() not in self.allowed_hosts():
@@ -206,25 +200,7 @@ class WebServer:
             origin = req.headers.get("origin", "")
             if origin.removeprefix("http://").lower() not in self.allowed_hosts():
                 raise HttpError(403, "cross-origin request refused")
-        if req.method == "GET" and req.path == "/" and "token" in req.query:
-            token = req.query["token"][0]
-            if not hmac.compare_digest(token, self.token):
-                raise HttpError(401, "This link is from another rein run: use the URL rein printed.")
-            await self._send(
-                w,
-                303,
-                b"",
-                "text/plain",
-                {
-                    "Location": "/",
-                    "Set-Cookie": f"{self.cookie}={self.token}; HttpOnly; SameSite=Strict; Path=/",
-                },
-            )
-            return
         if req.method == "GET" and req.path in STATIC:
-            if req.path == "/" and not self._authorized(req):
-                await self._send(w, 401, _static("locked.html"), "text/html; charset=utf-8")
-                return
             name, ctype = STATIC[req.path]
             await self._send(w, 200, _static(name), ctype)
             return
@@ -249,7 +225,9 @@ class WebServer:
             return v
 
         try:
-            if name == "prompt":
+            if name == "ping":
+                pass  # lets the page tell a stale token (401) from a server that is gone
+            elif name == "prompt":
                 await c.prompt(text("text"))
             elif name == "interrupt":
                 c.interrupt()

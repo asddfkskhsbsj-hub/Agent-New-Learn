@@ -27,7 +27,7 @@ _FENCES = ("```", "~~~")
 
 class MarkdownStream:
     def __init__(
-        self, console: Console, code_theme: str = "monokai", bullet: str = BULLET, bullet_style: str = "white"
+        self, console: Console, code_theme: str = "monokai", bullet: str = BULLET, bullet_style: str = ""
     ) -> None:
         self.console = console
         self.code_theme = code_theme

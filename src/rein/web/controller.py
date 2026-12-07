@@ -71,10 +71,9 @@ class WebController:
         self.turn_from = 0  # messages before the running turn (stored by then, replayed by the log)
         self.approvals: dict[str, asyncio.Future[ApprovalResponse]] = {}
         self.interrupted = False
-        self.notes: list[dict[str, Any]] = [
-            {"type": "Notice", "level": "warning", "text": w} for w in self.warnings()
-        ]
+        self.notes: list[dict[str, Any]] = []
         self.use_session(session or rt.new_session())
+        self.notes = [{"type": "Notice", "level": "warning", "text": w} for w in self.warnings()]
 
     # ------------------------------------------------------------------ tabs
 
@@ -140,7 +139,7 @@ class WebController:
     def warnings(self) -> list[str]:
         out = []
         with contextlib.suppress(Exception):  # a broken key store must not keep the page from loading
-            out += self.rt.key_warnings(self.rt.settings.model.name)
+            out += self.rt.key_warnings(self.session.model)
         if self.rt.ignored_config:
             out.append("Ignoring this project's own rein config until you trust it (`rein trust`).")
         return out
@@ -148,11 +147,8 @@ class WebController:
     # ------------------------------------------------------------------ sessions
 
     def use_session(self, session: Session) -> None:
-        old = self.__dict__.get("agent")
-        if old is not None:
-            old.detach()  # the old agent must not save later mode changes into its session
         self.session = session
-        self.agent = self.rt.agent_for(session, approver=self.approve)
+        self.agent = self.rt.agent_for(session, approver=self.approve, replacing=self.__dict__.get("agent"))
         self.turn_log, self.turn_from = [], 0
         for tab in list(self.tabs):
             tab.send(self.hello())
@@ -264,8 +260,12 @@ class WebController:
     async def _consume(self, events: AsyncIterator[E.Event], user_turn: bool) -> None:
         try:
             async with contextlib.aclosing(events) as evs:  # type: ignore[type-var]
+                first = True
                 async for ev in evs:
                     self.broadcast(E.event_to_json(ev))
+                    if first:  # the prompt is stored (and titles the chat) by now: list it
+                        first = False
+                        self.push_state()
         except asyncio.CancelledError:
             if not self.interrupted:
                 raise

@@ -273,7 +273,13 @@ class Runtime:
             raise SessionNotFound("no previous session in this project")
         return self.store.load(sid)
 
-    def agent_for(self, session: Session, approver: Approver | None = None) -> Agent:
+    def agent_for(
+        self, session: Session, approver: Approver | None = None, *, replacing: Agent | None = None
+    ) -> Agent:
+        """The agent for ``session``. ``replacing``: the frontend's previous agent, which must stop
+        saving mode changes into its own session."""
+        if replacing is not None:
+            replacing.detach()
         mem = self.services.memory
         recall = self._recall_for(session) if mem is not None and self.settings.memory.auto_recall else None
         return Agent(

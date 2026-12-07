@@ -20,7 +20,7 @@ from prompt_toolkit.styles import Style
 
 from rein.paths import rein_home
 from rein.tools.walk import walk_files
-from rein.ui.theme import ACCENT, MODE_LABEL
+from rein.ui.theme import ACCENT, BLUE, MODE_LABEL, RED, VIOLET
 
 if TYPE_CHECKING:
     from rein.ui.app import ReinApp
@@ -28,15 +28,15 @@ if TYPE_CHECKING:
 
 _STYLE = Style.from_dict(
     {
-        "rule": "#4a4a4a",
-        "status": "#8a8a8a",
+        "rule": "#5a5853",
+        "status": "#8f8b82",
         "prompt": f"{ACCENT} bold",
-        "toolbar.mode.plan": "#5fafff",
-        "toolbar.mode.accept-edits": "#af87ff",
-        "toolbar.mode.bypass": "#d70000 bold",
-        "toolbar.warn": "#ff8700",
+        "toolbar.mode.plan": BLUE,
+        "toolbar.mode.accept-edits": VIOLET,
+        "toolbar.mode.bypass": f"{RED} bold",
+        "toolbar.warn": "#d39a3a",
         "completion-menu.completion": "bg:#262626 #d0d0d0",
-        "completion-menu.completion.current": f"bg:{ACCENT} #000000",
+        "completion-menu.completion.current": f"bg:{ACCENT} #141413",
         "completion-menu.meta.completion": "bg:#262626 #808080",
         "completion-menu.meta.completion.current": f"bg:{ACCENT} #303030",
         "auto-suggestion": "#5f5f5f",

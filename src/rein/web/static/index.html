@@ -46,7 +46,7 @@
         <svg class="mark big" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="9.5" r="5.2"/><path d="M8.3 13.4 4.6 20.5M15.7 13.4l3.7 7.1"/></svg>
         <p class="greeting" id="greeting">What are we working on?</p>
       </section>
-      <div class="thread" id="thread" aria-live="polite"></div>
+      <div class="thread" id="thread"></div>
     </div>
     <button class="jump" id="jump" type="button" hidden aria-label="Scroll to latest">
       <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4.5v11m-4.5-4.5L10 15.5l4.5-4.5"/></svg>
@@ -83,5 +83,6 @@
   </main>
 </div>
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+<p class="sr" id="live" aria-live="polite"></p>
 </body>
 </html>

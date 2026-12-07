@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import importlib
 import logging
-import random
 import sys
 import threading
 import time
@@ -37,7 +36,10 @@ from rein.llm.base import (
     ModelResponse,
     ProviderError,
     StreamEvent,
+    Switches,
     TokenUsage,
+    backoff_delay,
+    parse_retry_after,
 )
 from rein.models import ModelSpec, get_model, normalize_effort
 
@@ -82,7 +84,7 @@ BETA_MESSAGE_EFFORT = "mid-conversation-output-config-2026-07-01"
 
 
 @dataclass
-class Features:
+class Features(Switches):
     """Per-process feature switches; each one can be disabled at most once."""
 
     fallbacks: bool = True
@@ -101,13 +103,6 @@ class Features:
     effort: bool = True
     strip_thinking: bool = False  # emergency recovery after a prefix-check 400
     disabled: dict[str, str] = field(default_factory=dict)
-
-    def disable(self, name: str, reason: str) -> bool:
-        if not getattr(self, name, False):
-            return False
-        setattr(self, name, False)
-        self.disabled[name] = reason
-        return True
 
 
 # Substrings of a 400 message that identify a feature we actually sent. Only
@@ -170,20 +165,6 @@ def _error_type(body: object) -> str | None:
     return None
 
 
-def _retry_after(e: Exception) -> float | None:
-    resp = getattr(e, "response", None)
-    if resp is None:
-        return None
-    try:
-        if ms := resp.headers.get("retry-after-ms"):
-            return float(ms) / 1000
-        if s := resp.headers.get("retry-after"):
-            return float(s)
-    except ValueError:
-        return None
-    return None
-
-
 def classify_error(e: Exception) -> tuple[bool, str]:
     """(retryable, short reason)."""
     anthropic = _sdk()
@@ -208,12 +189,6 @@ def classify_error(e: Exception) -> tuple[bool, str]:
     if isinstance(e, anthropic.APIConnectionError):  # includes APITimeoutError
         return True, "connection error"
     return False, type(e).__name__
-
-
-def _backoff(attempt: int, retry_after: float | None) -> float:
-    if retry_after is not None:
-        return min(max(retry_after, 0.5), 120.0)
-    return min(60.0, 2 ** (attempt - 1)) * (0.75 + random.random() * 0.5)
 
 
 def _dump(obj: Any) -> dict[str, Any]:
@@ -539,7 +514,9 @@ class AnthropicProvider:
                         f"{reason}: {detail}", retryable=retryable, status=getattr(e, "status_code", None)
                     ) from e
                 attempt += 1
-                delay = _backoff(attempt, _retry_after(e))
+                delay = backoff_delay(
+                    attempt, parse_retry_after(getattr(getattr(e, "response", None), "headers", None))
+                )
                 log.warning("retrying (%s) in %.1fs, attempt %d", reason, delay, attempt)
                 if emitted:
                     yield StreamEvent("reset", text=reason)

@@ -47,7 +47,6 @@ class ReinApp:
         self.commands: dict[str, Command] = all_commands(rt.root)
         self.renderer: TurnRenderer | None = None
         self.watcher: KeyWatcher | None = None
-        self.last_usage: E.Usage | None = None
         self.prefill = ""
         self.use_session(session or rt.new_session())
         self.prompt = PromptUI(self)
@@ -55,12 +54,8 @@ class ReinApp:
     # ------------------------------------------------------------------ session
 
     def use_session(self, session: Session) -> None:
-        old = self.__dict__.get("agent")
-        if old is not None:
-            old.detach()  # the old agent must not save later mode changes into its session
         self.session = session
-        self.agent = self.rt.agent_for(session, approver=self.approve)
-        self.last_usage = None
+        self.agent = self.rt.agent_for(session, approver=self.approve, replacing=self.__dict__.get("agent"))
 
     def new_session(self) -> None:
         self.use_session(self.rt.new_session(self.session.model if hasattr(self, "session") else None))
@@ -126,7 +121,7 @@ class ReinApp:
     # ------------------------------------------------------------------ turns
 
     def echo_user(self, text: str) -> None:
-        body = Text("> ", style="muted") + Text(text)
+        body = Text.assemble(("> ", "muted"), text)  # (Text + Text would make all of it muted)
         self.console.print(Padding(body, (0, 1), style="user", expand=True))
 
     async def submit(self, text: str, *, display: bool = True, check_mentions: bool = False) -> None:
@@ -159,8 +154,6 @@ class ReinApp:
             async with contextlib.aclosing(events) as evs:  # type: ignore[type-var]
                 async for ev in evs:
                     r.handle(ev)
-                    if isinstance(ev, E.Usage):
-                        self.last_usage = ev
 
         task = asyncio.create_task(consume())
 
@@ -415,7 +408,7 @@ class ReinApp:
         try:
             self.rt.store.save_state(self.session)
         except SessionConflict as e:  # continued in another process meanwhile: don't overwrite it
-            self.console.print(Text(str(e), style="yellow"))
+            self.console.print(Text(str(e), style="warn"))
             return
         self.console.print(
             Text(
