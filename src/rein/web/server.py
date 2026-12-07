@@ -39,6 +39,7 @@ STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/md.js": ("md.js", "text/javascript; charset=utf-8"),
     "/favicon.svg": ("favicon.svg", "image/svg+xml"),
 }  # (no secrets in these: the page asks for the token before it shows anything)
 CSP = (
@@ -227,6 +228,8 @@ class WebServer:
         try:
             if name == "ping":
                 pass  # lets the page tell a stale token (401) from a server that is gone
+            elif name == "history":
+                return c.history(text("session", 64), data.get("before"))
             elif name == "prompt":
                 await c.prompt(text("text"))
             elif name == "interrupt":

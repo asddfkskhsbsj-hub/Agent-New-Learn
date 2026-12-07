@@ -12,6 +12,7 @@ import pytest
 
 from rein.core.messages import validate_history
 from rein.core.permissions import describe_rule
+from rein.core.session import SessionNotFound
 from rein.llm.fake import FakeProvider, FakeTurn, text, tool
 from rein.web import controller as web_controller
 from rein.web.controller import Tab, WebController, transcript_events
@@ -295,3 +296,83 @@ def test_rein_web_rejects_headless_flags() -> None:
 
     assert main(["web", "-p", "hi"]) == 2
     assert main(["web", "--port", "70000"]) == 2
+
+
+# ---------------------------------------------------------------------------- paged replay
+
+
+def _long_session(rt: Any, turns: int) -> Any:
+    s = rt.new_session()
+    for i in range(turns):
+        rt.store.append(s, {"role": "user", "content": [{"type": "text", "text": f"turn {i}"}]})
+        rt.store.append(s, {"role": "assistant", "content": [{"type": "text", "text": f"answer {i}"}]})
+    return s
+
+
+def _users(evs: list[dict[str, Any]]) -> list[str]:
+    return [e["text"] for e in evs if e["type"] == "User"]
+
+
+async def test_replay_pages_back_through_the_whole_transcript_without_gaps(make_runtime: Any) -> None:
+    rt = await make_runtime()
+    s = _long_session(rt, 45)
+    ctl = WebController(rt, s)
+    hello = ctl.hello()
+    assert _users(hello["events"]) == [f"turn {i}" for i in range(25, 45)]  # the last PAGE_TURNS turns
+    pages, before = [hello["events"]], hello["before"]
+    while before:
+        page = ctl.history(s.id, before)
+        assert page["before"] < before
+        pages.insert(0, page["events"])
+        before = page["before"]
+    assert len(pages) == 3
+    assert [t for p in pages for t in _users(p)] == [f"turn {i}" for i in range(45)]  # all, once, in order
+    assert all(p[-1]["type"] == "TurnEnded" for p in pages)  # each page closes its last turn
+    assert len(s.messages) == 90  # nothing was dropped to make the pages
+
+
+async def test_history_takes_only_this_chats_turn_starts(make_runtime: Any) -> None:
+    rt = await make_runtime()
+    s = _long_session(rt, 25)
+    ctl = WebController(rt, s)
+    before = ctl.hello()["before"]
+    assert before == 10  # turn 5 starts at message 10
+    for bad in (11, before - 1, -1, True, "10", None, 10**9):  # an answer, not a turn start, or junk
+        with pytest.raises(ValueError):
+            ctl.history(s.id, bad)
+    with pytest.raises(SessionNotFound):
+        ctl.history("some-other-chat", before)
+
+
+async def test_history_over_http(web: Any) -> None:
+    _, ctl, c, _ = await web([])
+    for i in range(23):
+        ctl.rt.store.append(ctl.session, {"role": "user", "content": [{"type": "text", "text": f"q{i}"}]})
+        ctl.rt.store.append(ctl.session, {"role": "assistant", "content": [{"type": "text", "text": "a"}]})
+    before = ctl.hello()["before"]
+    status, page = await c.post("history", {"session": ctl.session.id, "before": before})
+    assert status == 200 and page["before"] == 0 and _users(page["events"]) == ["q0", "q1", "q2"]
+    assert (await c.post("history", {"session": ctl.session.id, "before": 3}))[0] == 400
+
+
+async def test_the_running_turns_log_keeps_one_event_per_run_of_text(make_runtime: Any) -> None:
+    rt = await make_runtime()
+    ctl = WebController(rt)
+    tab = ctl.connect()
+    ctl.task = asyncio.get_running_loop().create_future()  # type: ignore[assignment]  # a turn is running
+    try:
+        for ch in "streamed":
+            ctl.broadcast({"type": "TextDelta", "text": ch})
+        ctl.broadcast({"type": "ToolCallStreaming", "id": "t", "name": "bash"})
+        ctl.broadcast({"type": "TextDelta", "text": "!"})
+        assert ctl.turn_log == [
+            {"type": "TextDelta", "text": "streamed"},
+            {"type": "ToolCallStreaming", "id": "t", "name": "bash"},
+            {"type": "TextDelta", "text": "!"},
+        ]
+        sent = [tab.queue.get_nowait() for _ in range(tab.queue.qsize())][1:]  # (after the Hello)
+        assert [e["text"] for e in sent if e and e["type"] == "TextDelta"] == [*"streamed", "!"]  # untouched
+    finally:
+        assert ctl.task is not None
+        ctl.task.cancel()
+        ctl.task = None

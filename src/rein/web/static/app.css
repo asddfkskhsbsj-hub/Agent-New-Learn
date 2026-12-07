@@ -88,6 +88,9 @@ code, pre, kbd { font-family: var(--mono); font-size: 0.86em; }
 
 /* ---------------------------------------------------------------- messages */
 
+.earlier { display: block; margin: 8px auto 0; padding: 6px 14px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); font-size: 13px; }
+.earlier:hover { color: var(--ink); background: var(--sand); }
+.earlier:disabled { opacity: 0.5; cursor: progress; }
 .turn { display: flex; flex-direction: column; gap: 10px; margin-top: 24px; }
 .user { align-self: flex-end; max-width: min(85%, 38rem); padding: 10px 16px; border-radius: 16px; background: var(--sand); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 15px; }
 .notes { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; align-self: flex-end; }

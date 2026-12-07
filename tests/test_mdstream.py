@@ -52,11 +52,51 @@ def test_half_received_indentation_is_not_a_blank_line() -> None:
     assert emitted == ["1. item\n   - nested\n\n"]
 
 
+def test_the_other_fence_character_inside_a_block_is_content() -> None:
+    doc = "```md\nExample:\n~~~\n\nstill code\n```\n\nafter\n\n"
+    emitted, _ = _stream(list(doc))
+    assert emitted == ["```md\nExample:\n~~~\n\nstill code\n```\n\n", "after\n\n"]
+    emitted, _ = _stream(list("~~~\n```\n\nstill code\n~~~\n\n"))
+    assert emitted == ["~~~\n```\n\nstill code\n~~~\n\n"]
+
+
+def test_only_a_bare_fence_at_least_as_long_closes_it() -> None:
+    doc = "````\n```\n\ninner fence is content\n```python\n````\n\nafter\n\n"
+    emitted, _ = _stream(list(doc))
+    assert emitted == ["````\n```\n\ninner fence is content\n```python\n````\n\n", "after\n\n"]
+    longer = "```\ncode\n\n`````\n\nafter\n\n"  # a longer bare run closes too
+    assert _stream(list(longer))[0] == ["```\ncode\n\n`````\n\n", "after\n\n"]
+
+
+def test_fence_after_follows_commonmark() -> None:
+    from rein.ui.mdstream import fence_after
+
+    assert fence_after(None, "```python") == "```"
+    assert fence_after(None, "  ~~~~ text") == "~~~~"
+    assert fence_after(None, "``` a`b") is None  # a backtick opener's info string can't hold a backtick
+    assert fence_after(None, "``not a fence") is None
+    assert fence_after("```", "~~~") == "```"  # the other character is content
+    assert fence_after("````", "```") == "````"  # shorter: content
+    assert fence_after("```", "``` python") == "```"  # an info string: content, not a close
+    assert fence_after("```", "  ````  ") is None
+
+
+def test_the_live_crop_reopens_the_fence_it_cut_with_the_same_delimiter() -> None:
+    md = MarkdownStream(Console(file=io.StringIO(), width=80))
+    md.append("~~~~\n```\n" + "".join(f"line {i}\n" for i in range(30)))
+    assert md.live_source(5) == "~~~~\n" + "\n".join(f"line {i}" for i in range(25, 30))
+    md.append("~~~~\n" + "".join(f"after {i}\n" for i in range(10)))  # closed above the crop now
+    assert md.live_source(5) == "\n".join(f"after {i}" for i in range(5, 10))
+    out = io.StringIO()
+    Console(file=out, width=80).print(md.live(5))
+    assert "after 9" in out.getvalue()
+
+
 def test_discard_drops_the_tail_and_resets_fence_state() -> None:
     md = MarkdownStream(Console(file=io.StringIO(), width=80))
     md.append("done\n\n```\nopen fence")
     md.discard()
-    assert md.tail == "" and not md._fence
+    assert md.tail == "" and md._fence is None
     md.append("fresh\n\n")
     assert md.tail == ""  # the blank line cut normally: no stale open fence
 

@@ -33,6 +33,7 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")
 MODES = ("default", "accept-edits", "plan", "bypass")
 _SESSION_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 MAX_QUEUE = 20_000  # events buffered for one tab; a tab that falls this far behind is dropped
+PAGE_TURNS = 20  # turns sent when a tab connects; earlier ones are fetched a page at a time
 # Wrappers rein itself puts around text in user turns; anything else is what the user typed.
 _WRAPPED = re.compile(
     r"^<(system-reminder|file|directory|stdin|user-shell-command|recalled-memories|hook-context|"
@@ -88,19 +89,40 @@ class WebController:
 
     def broadcast(self, ev: dict[str, Any]) -> None:
         if self.busy and ev["type"] != "State":
-            self.turn_log.append(ev)
+            log = self.turn_log
+            if ev["type"] == "TextDelta" and log and log[-1]["type"] == "TextDelta":
+                # One event per run of text, not per token. A new dict: the old one may still be queued.
+                log[-1] = {"type": "TextDelta", "text": log[-1]["text"] + ev["text"]}
+            else:
+                log.append(ev)
         for tab in list(self.tabs):
             if not tab.send(ev):
                 self.tabs.discard(tab)
 
     def hello(self) -> dict[str, Any]:
+        """Everything a tab needs: state, the last PAGE_TURNS stored turns, the running turn so far.
+
+        ``before`` is the message index the replay starts at (0: nothing earlier); ``history`` pages
+        back from it."""
         upto = self.turn_from if self.busy else len(self.session.messages)
+        start = page_start(self.session, upto)
         return {
             "type": "Hello",
             "state": self.state(),
             "models": sorted(CATALOG),
-            "events": [*self.notes, *transcript_events(self.session, self.rt, upto), *self.turn_log],
+            "before": start,
+            "events": [*self.notes, *transcript_events(self.session, self.rt, start, upto), *self.turn_log],
         }
+
+    def history(self, session_id: str, before: Any) -> dict[str, Any]:
+        """The page of stored turns that ends at message index ``before`` (a turn start this session
+        sent). Turns are appended, never edited, so each page ends exactly where the previous began."""
+        if session_id != self.session.id:
+            raise SessionNotFound("that chat is no longer open here; reload the page")
+        if isinstance(before, bool) or not isinstance(before, int) or before not in turn_starts(self.session):
+            raise ValueError("before must be a turn start this chat sent")
+        start = page_start(self.session, before)
+        return {"events": transcript_events(self.session, self.rt, start, before), "before": start}
 
     # ------------------------------------------------------------------ state
 
@@ -351,16 +373,42 @@ class WebController:
 # ---------------------------------------------------------------------------- replay
 
 
-def transcript_events(session: Session, rt: Runtime, upto: int | None = None) -> list[dict[str, Any]]:
-    """The stored transcript as the events a live turn would have sent (text, tools, thinking)."""
+def _typed(m: dict[str, Any]) -> list[str]:
+    """What the user typed in a stored user message (rein's own wrapped additions left out)."""
+    return [b["text"] for b in blocks(m) if b.get("type") == "text" and not _WRAPPED.match(b["text"])]
+
+
+def turn_starts(session: Session, upto: int | None = None) -> list[int]:
+    """Indexes of the messages that start a turn: a user message with typed text."""
+    end = len(session.messages) if upto is None else upto
+    return [
+        i
+        for i, (m, kind) in enumerate(zip(session.messages[:end], session.kinds, strict=False))
+        if m.get("role") == "user" and kind == "message" and _typed(m)
+    ]
+
+
+def page_start(session: Session, end: int, turns: int = PAGE_TURNS) -> int:
+    """Where the page of the ``turns`` turns before message index ``end`` starts (0: the beginning)."""
+    starts = turn_starts(session, end)
+    return starts[-turns] if len(starts) > turns else 0
+
+
+def transcript_events(
+    session: Session, rt: Runtime, start: int = 0, upto: int | None = None
+) -> list[dict[str, Any]]:
+    """Messages ``start:upto`` as the events a live turn would have sent (text, tools, thinking).
+
+    ``start`` should be a turn start, so that no tool call is cut off from its result."""
     out: list[dict[str, Any]] = []
     results: dict[str, dict[str, Any]] = {}
-    msgs = session.messages[: len(session.messages) if upto is None else upto]
+    end = len(session.messages) if upto is None else upto
+    msgs, kinds = session.messages[start:end], session.kinds[start:end]
     for m in msgs:  # tool results first, so each call can be shown with its outcome
         for b in blocks(m):
             if b.get("type") == "tool_result":
                 results[str(b.get("tool_use_id"))] = b
-    for m, kind in zip(msgs, session.kinds, strict=False):
+    for m, kind in zip(msgs, kinds, strict=False):
         role = m.get("role")
         if kind in ("compaction", "summary"):
             out.append({"type": "Compacted"})
@@ -368,9 +416,7 @@ def transcript_events(session: Session, rt: Runtime, upto: int | None = None) ->
         if role == "system" or kind == "meta":
             continue
         if role == "user":
-            typed = [
-                b["text"] for b in blocks(m) if b.get("type") == "text" and not _WRAPPED.match(b["text"])
-            ]
+            typed = _typed(m) if kind == "message" else []
             attached = sum(
                 1
                 for b in blocks(m)

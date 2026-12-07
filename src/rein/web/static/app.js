@@ -51,228 +51,8 @@
   const fmtSecs = (s) => (s >= 60 ? `${Math.floor(s / 60)}m ${Math.floor(s % 60)}s` : `${Math.max(0, Math.round(s))}s`);
   const fmtTokens = (n) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n));
 
-  // ------------------------------------------------------------------ markdown (safe DOM)
+  const { md, Prose, codeBlock, safeUrl, link } = window.reinMarkdown;
 
-  const RE = {
-    fence: /^ {0,3}(`{3,}|~{3,})[ \t]*([^\s`]*)/,
-    hr: /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/,
-    head: /^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/,
-    quote: /^ {0,3}>[ ]?/,
-    item: /^( *)([-*+]|\d{1,9}[.)])(?:[ \t]+|$)/,
-    sep: /^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/,
-  };
-  const indentOf = (l) => l.length - l.trimStart().length;
-  const isBlank = (l) => !l.trim();
-  const startsBlock = (l) => RE.fence.test(l) || RE.hr.test(l) || RE.head.test(l) || RE.quote.test(l) || RE.item.test(l);
-
-  function md(src, tight) {
-    const frag = document.createDocumentFragment();
-    const lines = src.replace(/\r\n?/g, "\n").split("\n");
-    let i = 0;
-    while (i < lines.length) {
-      const line = lines[i];
-      let m;
-      if (isBlank(line)) { i++; continue; }
-      if ((m = line.match(RE.fence))) {
-        const ch = m[1][0], close = new RegExp(`^ {0,3}${ch === "`" ? "`" : "~"}{${m[1].length},}[ \\t]*$`);
-        const body = [];
-        for (i++; i < lines.length && !close.test(lines[i]); i++) body.push(lines[i]);
-        i++;
-        frag.append(codeBlock(body.join("\n"), m[2] || ""));
-      } else if ((m = line.match(RE.head))) {
-        frag.append(inline(m[2], el(`h${m[1].length}`)));
-        i++;
-      } else if (RE.hr.test(line)) {
-        frag.append(el("hr"));
-        i++;
-      } else if (line.includes("|") && i + 1 < lines.length && RE.sep.test(lines[i + 1]) && lines[i + 1].includes("-")) {
-        i = table(lines, i, frag);
-      } else if (RE.quote.test(line)) {
-        const body = [];
-        while (i < lines.length && !isBlank(lines[i]) && (RE.quote.test(lines[i]) || !startsBlock(lines[i]))) {
-          body.push(lines[i].replace(RE.quote, ""));
-          i++;
-        }
-        const q = el("blockquote");
-        q.append(md(body.join("\n")));
-        frag.append(q);
-      } else if (RE.item.test(line)) {
-        i = list(lines, i, frag);
-      } else {
-        const body = [line];
-        for (i++; i < lines.length && !isBlank(lines[i]) && !startsBlock(lines[i]); i++) body.push(lines[i]);
-        if (tight) frag.append(inline(body.join("\n"), document.createDocumentFragment()));
-        else frag.append(inline(body.join("\n"), el("p")));
-      }
-    }
-    return frag;
-  }
-
-  function list(lines, i, frag) {
-    const first = lines[i].match(RE.item);
-    const base = first[1].length, ordered = /\d/.test(first[2]);
-    const out = el(ordered ? "ol" : "ul");
-    if (ordered && parseInt(first[2], 10) !== 1) out.start = parseInt(first[2], 10);
-    const items = [];
-    let loose = false;
-    while (i < lines.length) {
-      const m = lines[i].match(RE.item);
-      if (!m || m[1].length < base || m[1].length > base + 3 || /\d/.test(m[2]) !== ordered) break;
-      const offset = Math.min(m[0].length, base + 4);
-      const body = [lines[i].slice(m[0].length)];
-      let j = i + 1;
-      for (; j < lines.length; j++) {
-        const l = lines[j];
-        if (isBlank(l)) {
-          const next = lines.slice(j + 1).find((x) => !isBlank(x));
-          if (next === undefined || indentOf(next) <= base) break;
-          body.push("");
-          continue;
-        }
-        if (indentOf(l) > base) body.push(l.slice(Math.min(indentOf(l), offset)));
-        else if (!startsBlock(l) && !isBlank(lines[j - 1])) body.push(l); // lazy continuation
-        else break;
-      }
-      items.push(body);
-      i = j;
-      if (i < lines.length && isBlank(lines[i])) {
-        const k = lines.slice(i).findIndex((x) => !isBlank(x));
-        const next = k < 0 ? undefined : lines[i + k];
-        const nm = next && next.match(RE.item);
-        if (nm && nm[1].length >= base && nm[1].length <= base + 3 && /\d/.test(nm[2]) === ordered) {
-          loose = true;
-          i += k;
-        }
-      }
-    }
-    for (const body of items) {
-      if (body.slice(0, -1).some(isBlank)) loose = true;
-      const li = el("li");
-      li.append(md(body.join("\n"), !loose));
-      out.append(li);
-    }
-    frag.append(out);
-    return i;
-  }
-
-  function table(lines, i, frag) {
-    const cells = (l) => l.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "").split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
-    const head = cells(lines[i]);
-    const align = cells(lines[i + 1]).map((c) => (c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : ""));
-    const wrap = el("div", "table"), t = el("table"), thead = el("thead"), tr = el("tr"), tbody = el("tbody");
-    head.forEach((c, k) => { const th = inline(c, el("th")); if (align[k]) th.style.textAlign = align[k]; tr.append(th); });
-    thead.append(tr);
-    for (i += 2; i < lines.length && lines[i].includes("|") && !isBlank(lines[i]); i++) {
-      const row = el("tr"), vals = cells(lines[i]);
-      head.forEach((_, k) => { const td = inline(vals[k] || "", el("td")); if (align[k]) td.style.textAlign = align[k]; row.append(td); });
-      tbody.append(row);
-    }
-    t.append(thead, tbody);
-    wrap.append(t);
-    frag.append(wrap);
-    return i;
-  }
-
-  function codeBlock(code, lang) {
-    const box = el("div", "code"), head = el("div", "code-head"), pre = el("pre"), c = el("code", null, code);
-    const copy = el("button", "copy", "Copy");
-    copy.type = "button";
-    copy.addEventListener("click", () => {
-      navigator.clipboard?.writeText(code).then(
-        () => { copy.textContent = "Copied"; setTimeout(() => (copy.textContent = "Copy"), 1400); },
-        () => toast("Couldn't copy: select the text instead"),
-      );
-    });
-    head.append(el("span", null, lang || "text"), copy);
-    pre.append(c);
-    box.append(head, pre);
-    return box;
-  }
-
-  const INLINE = /\\([\\`*_{}[\]()#+\-.!|~>])|(`+)([^`]|[\s\S]*?[^`])\2(?!`)|!?\[([^\]\n]+)\]\(<?([^)\s>]+)>?(?:[ \t]+"[^"\n]*")?\)|(https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"\]*_])|(\*\*|__)(?=\S)([\s\S]*?\S)\7|~~(?=\S)([\s\S]*?\S)~~|(\*|_)(?=[^\s*_])([\s\S]*?[^\s\\])\10|( {2,}|\\)\n/g;
-
-  function safeUrl(u) {
-    try {
-      const url = new URL(u);
-      return ["http:", "https:", "mailto:"].includes(url.protocol) ? url.href : null;
-    } catch {
-      return null;
-    }
-  }
-
-  function link(href, text) {
-    const a = el("a");
-    a.href = href;
-    a.target = "_blank";
-    a.rel = "noopener noreferrer";
-    return typeof text === "string" ? inline(text, a, true) : a;
-  }
-
-  function inline(text, into, noLinks) {
-    const re = new RegExp(INLINE.source, "g");
-    let last = 0, m;
-    const push = (s) => s && into.append(document.createTextNode(s));
-    while ((m = re.exec(text))) {
-      const word = /\w/;
-      if (m[10] === "_" && (word.test(text[m.index - 1] || "") || word.test(text[re.lastIndex] || ""))) {
-        re.lastIndex = m.index + 1; // snake_case, not emphasis
-        continue;
-      }
-      if (m[7] === "__" && word.test(text[m.index - 1] || "")) { re.lastIndex = m.index + 2; continue; }
-      push(text.slice(last, m.index));
-      last = re.lastIndex;
-      if (m[1] !== undefined) push(m[1]);
-      else if (m[2] !== undefined) into.append(el("code", null, m[3].replace(/^ (.*) $/, "$1")));
-      else if (m[4] !== undefined) {
-        const href = !noLinks && !m[0].startsWith("!") && safeUrl(m[5]);
-        if (href) into.append(link(href, m[4]));
-        else push(m[0].startsWith("!") ? `[image: ${m[4]}]` : m[4]);
-      } else if (m[6] !== undefined) {
-        const href = !noLinks && safeUrl(m[6]);
-        if (href) { const a = link(href); a.textContent = m[6]; into.append(a); } else push(m[6]);
-      } else if (m[7] !== undefined) into.append(inline(m[8], el("strong"), noLinks));
-      else if (m[9] !== undefined) into.append(inline(m[9], el("del"), noLinks));
-      else if (m[10] !== undefined) into.append(inline(m[11], el("em"), noLinks));
-      else into.append(el("br"));
-    }
-    push(text.slice(last));
-    return into;
-  }
-
-  // A streamed text block: finished Markdown blocks (cut at a blank line outside a fence) are rendered
-  // once; only the unfinished tail is re-rendered, at most once per frame. finish() renders it whole.
-  class Prose {
-    constructor(parent) {
-      this.el = el("div", "prose streaming");
-      this.tail = el("div");
-      this.tail.style.display = "contents";
-      this.el.append(this.tail);
-      parent.append(this.el);
-      Object.assign(this, { text: "", done: 0, scan: 0, fence: false, cut: 0 });
-    }
-    append(t) {
-      this.text += t;
-      for (let nl; (nl = this.text.indexOf("\n", this.scan)) !== -1; ) {
-        const line = this.text.slice(this.scan, nl).trim();
-        if (/^(`{3,}|~{3,})/.test(line)) this.fence = !this.fence;
-        this.scan = nl + 1;
-        if (!line && !this.fence) this.cut = this.scan;
-      }
-      schedule(this);
-    }
-    render() {
-      if (this.cut > this.done) {
-        this.tail.before(md(this.text.slice(this.done, this.cut)));
-        this.done = this.cut;
-      }
-      this.tail.replaceChildren(md(this.text.slice(this.done)));
-    }
-    finish() {
-      dirty.delete(this);
-      this.el.classList.remove("streaming");
-      this.el.replaceChildren(md(this.text));
-    }
-  }
   const dirty = new Set();
   let frame = 0;
   function schedule(p) {
@@ -295,12 +75,15 @@
     asks: new Map(), // id -> card
     pending: null, // newest unanswered approval id
     replaying: false,
+    root: null, // where events add to: the thread, or a page of earlier turns being built
+    before: 0, // message index the shown transcript starts at (0: nothing earlier)
     stick: true,
     activity: "",
     history: [],
     hpos: -1,
   };
   const thread = $("thread"), scroller = $("scroll"), main = document.querySelector(".main"), input = $("input");
+  S.root = thread;
 
   // The link rein prints carries the token in its fragment (never sent to a server). It is kept in
   // localStorage, which is per origin, port included; a cookie would go to every localhost port.
@@ -333,7 +116,7 @@
   function ensureTurn() {
     if (!S.turn) {
       const t = el("section", "turn");
-      thread.append(t);
+      S.root.append(t);
       S.turn = { el: t, prose: null, group: null, working: null, sources: new Map(), started: Date.now() };
       setEmpty(false);
     }
@@ -341,7 +124,7 @@
   }
 
   function closeProse() {
-    if (S.turn?.prose) { S.turn.prose.finish(); S.turn.prose = null; }
+    if (S.turn?.prose) { dirty.delete(S.turn.prose); S.turn.prose.finish(); S.turn.prose = null; }
   }
   function closeGroup() {
     if (S.turn?.group) { S.turn.group.node.open = false; S.turn.group = null; }
@@ -609,6 +392,8 @@
       for (const d of dirty) d.render();
       dirty.clear();
       if (ev.state.busy) showWorking();
+      S.before = ev.before || 0;
+      showEarlierRow();
       setEmpty(!thread.childElementCount);
       S.stick = true;
       requestAnimationFrame(follow);
@@ -659,7 +444,7 @@
       const t = ensureTurn();
       if (!t.prose) {
         closeGroup();
-        t.prose = new Prose(t.el);
+        t.prose = new Prose(t.el, schedule);
         if (t.working) t.el.append(t.working);
       }
       t.prose.append(ev.text);
@@ -724,7 +509,7 @@
     Notice(ev) {
       const n = el("div", `notice ${ev.level}`, ev.text);
       if (S.turn) put(n);
-      else { thread.append(n); setEmpty(false); }
+      else { S.root.append(n); setEmpty(false); }
     },
     StreamReset(ev) {
       const t = S.turn;
@@ -736,7 +521,7 @@
       S.activity = "";
       if (ev.ok) put(el("div", "divider", `Conversation compacted · ${fmtTokens(ev.tokens_before)} tokens → ${fmtTokens(Math.round(ev.summary_chars / 4))}`));
     },
-    Compacted() { closeProse(); closeGroup(); S.turn = null; thread.append(el("div", "divider", "Conversation compacted")); },
+    Compacted() { closeProse(); closeGroup(); S.turn = null; S.root.append(el("div", "divider", "Conversation compacted")); },
     TodosUpdated(ev) { renderTasks(ev.todos || []); },
     ModeChanged(ev) {
       if (S.state) { S.state.mode = ev.mode; H.State(S.state); }
@@ -784,6 +569,46 @@
     const fn = H[ev.type];
     if (fn) fn(ev);
     if (!S.replaying) follow();
+  }
+
+  // ------------------------------------------------------------------ earlier turns
+
+  // The transcript arrives a page of turns at a time, newest first. A page is rendered by the same
+  // handlers into a detached box, then put above what is shown, keeping the reader's place.
+  function showEarlierRow() {
+    let row = $("earlier");
+    if (!S.before) return row?.remove();
+    if (!row) {
+      row = el("button", "earlier", "Show earlier messages");
+      row.id = "earlier";
+      row.type = "button";
+      row.addEventListener("click", loadEarlier);
+    }
+    thread.prepend(row);
+  }
+
+  async function loadEarlier() {
+    const row = $("earlier");
+    if (!row || row.disabled) return;
+    row.disabled = true;
+    const session = S.state.session;
+    const data = await api("history", { session, before: S.before });
+    row.disabled = false;
+    if (!data || !Array.isArray(data.events) || session !== S.state?.session) return;
+    const page = document.createDocumentFragment();
+    const saved = { root: S.root, turn: S.turn };
+    Object.assign(S, { root: page, turn: null, replaying: true });
+    try {
+      for (const e of data.events) handle(e);
+      closeProse();
+    } finally {
+      Object.assign(S, saved, { replaying: false });
+    }
+    const height = scroller.scrollHeight;
+    row.after(page);
+    scroller.scrollTop += scroller.scrollHeight - height; // stay on what you were reading
+    S.before = data.before;
+    showEarlierRow();
   }
 
   // ------------------------------------------------------------------ chrome
@@ -861,7 +686,7 @@
         toast(data.error || `Request failed (${r.status})`);
         return false;
       }
-      return true;
+      return (await r.json().catch(() => null)) || true;
     } catch {
       if (!quiet) toast("rein isn't reachable: is `rein web` still running?");
       return false;

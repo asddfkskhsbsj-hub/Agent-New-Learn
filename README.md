@@ -250,7 +250,8 @@ is open denies with your words as the instruction (Esc denies too). Plans from p
 accepting edits** / **Start, asking for each edit** / **Keep planning**. The sidebar lists this project's
 chats; the box below the reply shows the permission mode (click or Shift+Tab to cycle), and the model and
 effort (click to change); Esc stops a turn. Every open tab shows the same conversation, and a tab that
-reconnects gets the whole transcript back, including a turn still running. Light and dark follow the
+reconnects gets it back, including a turn still running: the last 20 turns at once, earlier ones a page
+at a time with **Show earlier messages** (the whole transcript stays stored; nothing is dropped). Light and dark follow the
 system; it works down to phone width. In the box, `/new`, `/compact`, `/model`, `/effort` and `/mode`
 work; the other commands, `!shell` and `#memory` are in the terminal UI.
 
@@ -260,6 +261,11 @@ and sends it with every request. A request also has to name this server as its H
 its Origin (other sites), and the page renders everything the model writes as text, under a strict
 Content-Security-Policy. Treat the link like a password, and restart rein to revoke it. There are no
 new dependencies: the server is the standard library's asyncio, the page plain HTML, CSS and JavaScript.
+
+The page's own tests drive it in Chromium (`tests/test_web_browser.py`, a separate CI job): install
+`pip install -e ".[dev,browser]"` and `python -m playwright install chromium`, then run
+`REIN_BROWSER_TESTS=1 pytest tests/test_web_browser.py` (set `REIN_CHROMIUM` to use a Chromium you
+already have).
 
 ### Sessions and other subcommands
 

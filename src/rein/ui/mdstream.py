@@ -14,6 +14,8 @@ before ``"- nested item"``) is never mistaken for a blank one.
 
 from __future__ import annotations
 
+import re
+
 from rich.console import Console, Group, RenderableType
 from rich.markdown import Markdown
 from rich.segment import Segment, Segments
@@ -22,7 +24,23 @@ from rich.text import Text
 
 from rein.ui.theme import BULLET
 
-_FENCES = ("```", "~~~")
+_OPENER = re.compile(r"(`{3,}|~{3,})(.*)$")
+
+
+def fence_after(fence: str | None, line: str) -> str | None:
+    """The code fence open after ``line`` (its delimiter, e.g. "````"), given the one open before it.
+
+    CommonMark's rule: three or more backticks or tildes open a fence (a backtick opener's info string
+    can't contain a backtick), and only a bare run of the *same* character, at least as long, closes it.
+    Anything else inside, such as a literal ``~~~`` line in a backtick block, is content. Lines are
+    stripped, so fences indented inside list items count too.
+    """
+    s = line.strip()
+    if fence is None:
+        m = _OPENER.match(s)
+        return m[1] if m and not (m[1][0] == "`" and "`" in m[2]) else None
+    closes = len(s) >= len(fence) and s == fence[0] * len(s)
+    return None if closes else fence
 
 
 class MarkdownStream:
@@ -35,7 +53,7 @@ class MarkdownStream:
         self.bullet_style = bullet_style
         self.tail = ""  # text not printed permanently yet
         self._scan = 0  # offset in tail after the last complete line already judged
-        self._fence = False  # a code fence is open at _scan
+        self._fence: str | None = None  # the code fence open at _scan, if any
         self._first = True
         self._live_key: tuple[str, int, bool] | None = None
         self._live: RenderableType | None = None
@@ -65,11 +83,10 @@ class MarkdownStream:
         self.tail += delta
         text, pos, cut = self.tail, self._scan, 0
         while (nl := text.find("\n", pos)) != -1:
-            stripped = text[pos:nl].strip()
-            if stripped.startswith(_FENCES):
-                self._fence = not self._fence
+            line = text[pos:nl]
+            self._fence = fence_after(self._fence, line)
             pos = nl + 1
-            if not stripped and not self._fence:
+            if self._fence is None and not line.strip():
                 cut = pos
         self._scan = pos
         if cut:
@@ -88,21 +105,27 @@ class MarkdownStream:
     def _render_live(self, max_lines: int) -> RenderableType | None:
         if not self.tail.strip():
             return None
-        lines = self.tail.splitlines()
-        if len(lines) > max_lines:
-            fence_open = sum(1 for ln in lines[:-max_lines] if ln.strip().startswith(_FENCES)) % 2 == 1
-            lines = (["```"] if fence_open else []) + lines[-max_lines:]
-        row = self._row("\n".join(lines))
+        row = self._row(self.live_source(max_lines))
         return row if self._first else Group(Text(""), row)
 
+    def live_source(self, max_lines: int) -> str:
+        """The last ``max_lines`` lines of the tail; a fence open where they start is reopened."""
+        lines = self.tail.splitlines()
+        if len(lines) > max_lines:
+            fence: str | None = None
+            for ln in lines[:-max_lines]:
+                fence = fence_after(fence, ln)
+            lines = ([fence] if fence else []) + lines[-max_lines:]
+        return "\n".join(lines)
+
     def finish(self) -> None:
-        tail, self.tail, self._scan, self._fence = self.tail, "", 0, False
+        tail, self.tail, self._scan, self._fence = self.tail, "", 0, None
         if tail.strip():
             self._emit(tail)
 
     def discard(self) -> None:
         """Drop the unprinted tail (a retry is about to re-stream the response)."""
-        self.tail, self._scan, self._fence = "", 0, False
+        self.tail, self._scan, self._fence = "", 0, None
 
     @property
     def started(self) -> bool:
