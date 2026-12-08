@@ -68,7 +68,7 @@ async def test_library_lists_one_folder_and_flags_ignored_and_secret_entries(
 async def test_file_reads_refuse_secrets_binaries_and_paths_outside(
     bench: Any, project: Path, tmp_path: Path
 ) -> None:
-    (project / "notes.md").write_text("hello\n")
+    (project / "notes.md").write_bytes(b"hello\n")  # exact bytes on every platform
     (project / ".env").write_text("TOKEN=abc\n")
     (project / "blob.bin").write_bytes(b"\x00\x01\x02" * 100)
     (project / "big.txt").write_text("x" * (panels.MAX_FILE + 10))

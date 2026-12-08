@@ -34,7 +34,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, Field
 
 from rein.core.permissions import Decision, PermissionCheck
-from rein.paths import display_path, expand_user, is_within
+from rein.paths import display_path, is_within
 from rein.procutil import group_kwargs, kill_tree, scrub_env, which
 from rein.providers import all_key_envs
 from rein.tools.base import Tool, ToolContext, ToolResult, error
@@ -512,8 +512,12 @@ class LogSearch(Tool):
         except ValueError as e:
             return PermissionCheck(Decision.DENY, reason=str(e))
         pack = ctx.services.pack
-        dirs = pack.spec.log_dirs if pack is not None else []
-        log_dirs = [d for d in (expand_user(x) for x in dirs) if d is not None]
+        log_dirs = []
+        for raw in pack.spec.log_dirs if pack is not None else []:
+            # Resolved as the target is: on Windows a drive-less "/var/log" belongs to the project's drive,
+            # not to whatever drive the process happens to run from.
+            with contextlib.suppress(ValueError):
+                log_dirs.append(ctx.resolve(raw))
         roots = [*workspace_roots(ctx.root, ctx.settings), *log_dirs]
         secret = ctx.settings.permissions.protect_secrets and looks_secret(p)
         if not secret and any(is_within(p, r) for r in roots):
