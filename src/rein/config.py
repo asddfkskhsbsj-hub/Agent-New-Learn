@@ -383,6 +383,30 @@ def persist_allow_rule(project_root: Path, rule: str) -> None:
         trust.repin(project_root)  # rein's own write doesn't withdraw the trust the user gave
 
 
+def granted_rules(project_root: Path) -> list[str]:
+    """The "always allow" grants saved for this project (``.rein/permissions.local.json``)."""
+    return list(_granted_permissions(project_root).get("permissions", {}).get("allow", []))
+
+
+def revoke_allow_rule(project_root: Path, rule: str) -> bool:
+    """Remove a saved grant; False when it wasn't one (rules from config files are edited there)."""
+    from rein import trust
+
+    current = granted_rules(project_root)
+    if rule not in current:
+        return False
+    was_trusted = trust.real_is_trusted(project_root)
+    f = _grants_file(project_root)
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(
+        json.dumps({"allow": [r for r in current if r != rule]}, indent=2) + "\n", encoding="utf-8"
+    )
+    tmp.replace(f)
+    if was_trusted:
+        trust.repin(project_root)  # rein's own write doesn't withdraw the trust the user gave
+    return True
+
+
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
 

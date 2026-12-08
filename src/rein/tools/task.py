@@ -36,6 +36,10 @@ class SubagentRunner:
     async def run(self, prompt: str, description: str, ctx: ToolContext) -> tuple[str, dict[str, Any]]:
         async with self._sem:
             agent = self.factory(ctx.session)
+            ctx.session.state.setdefault("subagents", {})[agent.session.id] = {
+                "description": description,
+                "call_id": ctx.tool_use_id,
+            }
             ctx.emit(SubagentStarted(ctx.tool_use_id, description, agent.session.id))
             final, stats = "", {"iterations": 0, "tool_calls": 0, "cost": 0.0, "stop": "unknown"}
             try:

@@ -370,12 +370,24 @@ async def _web(a: argparse.Namespace) -> int:
         if kb is not None and rt.settings.rag.auto_index and rt.settings.rag.paths:
             rt._spawn(kb.index())
         resumed = bool(a.resume or a.cont)
+
+        async def open_project(path: Path) -> Any:
+            from rein.runtime import Runtime
+
+            # Other folders, and this one rebuilt after a pack or trust change: your per-project pack
+            # choice applies there, so --pack (meant for the folder rein web started in) doesn't.
+            overrides = {k: v for k, v in _overrides(a).items() if k != "pack"}
+            return await Runtime.create(
+                cwd=path, overrides=overrides, provider=_test_provider(), start_mcp=not a.no_mcp
+            )
+
         return await serve(
             rt,
             session,
             port=a.port,
             open_browser=not a.no_open,
             on_agent=(lambda agent: _apply_flags_on_resume(rt, agent, a)) if resumed else None,
+            factory=open_project,
         )
     finally:
         await rt.aclose()
