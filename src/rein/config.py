@@ -244,6 +244,10 @@ class Settings(_Model):
     mcp: McpConfig = Field(default_factory=McpConfig)
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
     models: dict[str, ModelOverride] = Field(default_factory=dict)
+    # The domain pack (rein.packs) new sessions use: "ops", "finance", "healthcare" or one of your own.
+    pack: str | None = None
+    # Redaction kinds applied to tool results and attachments, on top of the pack's (rein.redact.KINDS).
+    redact: list[str] = Field(default_factory=list)
 
 
 class ConfigError(Exception):
@@ -255,6 +259,7 @@ _ACCUMULATE = {
     ("permissions", "deny"),
     ("permissions", "additional_dirs"),
     ("hooks",),
+    ("redact",),
 }
 
 
@@ -298,6 +303,8 @@ def _env_layer(env: Lookup) -> dict[str, Any]:
         layer.setdefault("model", {})["effort"] = e
     if pm := env("REIN_PERMISSION_MODE"):
         layer.setdefault("permissions", {})["mode"] = pm
+    if pk := env("REIN_PACK"):
+        layer["pack"] = pk
     if (nb := env("REIN_NO_BETAS")) is not None and nb.strip().lower() not in _FALSY:
         layer.setdefault("api", {})["betas"] = False
     return layer

@@ -44,7 +44,7 @@ class ReinApp:
         self.rt = rt
         self.console = console or Console(theme=THEME, highlight=False, soft_wrap=False)
         self.verbose = rt.settings.ui.verbose
-        self.commands: dict[str, Command] = all_commands(rt.root)
+        self.commands: dict[str, Command] = all_commands(rt.root, rt.pack)
         self.renderer: TurnRenderer | None = None
         self.watcher: KeyWatcher | None = None
         self.prefill = ""
@@ -141,6 +141,7 @@ class ReinApp:
             settings=self.rt.settings,
             files=self.agent.files,
             checked=checked,
+            redactor=self.rt.attachment_redactor,
         )
         for n in notes:
             self.console.print(Text(f"  {ELBOW}  {n.text}", style="dim" if n.level == "ok" else "warn"))

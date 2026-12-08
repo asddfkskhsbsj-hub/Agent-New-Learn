@@ -1,0 +1,38 @@
+name = "ops"
+title = "Ops troubleshooting"
+description = "Investigate production problems with read-only probes, log clustering, an incident board, runbooks and a postmortem at the end."
+tools = ["probe", "log_search", "incident", "runbook"]
+redact = ["secrets", "assignments"]  # logs and environment dumps leak tokens
+redact_attachments = true
+log_dirs = ["/var/log"]
+starters = [
+  "Checkout requests started failing with 502s about 20 minutes ago. Find out why.",
+  "The disk on this host is filling up. What is using the space and is it growing?",
+  "The api service keeps restarting. Investigate and tell me the root cause.",
+]
+
+[permissions]
+# Changes still ask before they run; these never run from here at all.
+deny = [
+  "bash(mkfs:*)",
+  "bash(shutdown:*)",
+  "bash(reboot:*)",
+  "bash(poweroff:*)",
+  "bash(kubectl delete namespace:*)",
+  "bash(kubectl delete ns:*)",
+]
+
+[[prompts]]
+name = "triage"
+description = "Start an investigation: open the incident, gather evidence, rank hypotheses"
+file = "prompts/triage.md"
+
+[[prompts]]
+name = "postmortem"
+description = "Resolve the incident and write the postmortem"
+file = "prompts/postmortem.md"
+
+[[prompts]]
+name = "health"
+description = "Quick health check of this host and its services"
+file = "prompts/health.md"

@@ -81,6 +81,7 @@ class Services:
     memory: Any = None
     mcp: Any = None
     subagents: Any = None  # SubagentRunner
+    pack: Any = None  # the active domain pack (rein.packs.Pack), if any
 
 
 @dataclass

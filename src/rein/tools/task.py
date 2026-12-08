@@ -15,7 +15,14 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from rein.core.events import Notice, SubagentEvent, ToolCallFinished, ToolCallReady, TurnEnded
+from rein.core.events import (
+    Notice,
+    SubagentEvent,
+    SubagentStarted,
+    ToolCallFinished,
+    ToolCallReady,
+    TurnEnded,
+)
 from rein.tools.base import Tool, ToolContext, ToolResult, error
 
 _FORWARD = (ToolCallReady, ToolCallFinished, Notice, TurnEnded)
@@ -29,6 +36,7 @@ class SubagentRunner:
     async def run(self, prompt: str, description: str, ctx: ToolContext) -> tuple[str, dict[str, Any]]:
         async with self._sem:
             agent = self.factory(ctx.session)
+            ctx.emit(SubagentStarted(ctx.tool_use_id, description, agent.session.id))
             final, stats = "", {"iterations": 0, "tool_calls": 0, "cost": 0.0, "stop": "unknown"}
             try:
                 async for ev in agent.run(prompt):

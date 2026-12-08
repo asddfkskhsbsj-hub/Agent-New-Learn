@@ -54,6 +54,11 @@ def _parser() -> argparse.ArgumentParser:
         "provider/model for OpenRouter, Ollama and [providers.*] endpoints (default: model.name).",
     )
     p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
+    p.add_argument(
+        "--pack",
+        metavar="NAME",
+        help='Domain pack for this run: ops, finance, healthcare, one of yours, or "none".',
+    )
     p.add_argument("--permission-mode", choices=["default", "accept-edits", "plan", "bypass"])
     p.add_argument(
         "--allow", action="append", default=[], metavar="RULE", help='Allow rule, e.g. "bash(npm test:*)".'
@@ -73,6 +78,8 @@ def _overrides(a: argparse.Namespace) -> dict[str, Any]:
         o.setdefault("model", {})["name"] = a.model
     if a.effort:
         o.setdefault("model", {})["effort"] = a.effort
+    if a.pack:
+        o["pack"] = a.pack
     if a.permission_mode:
         o.setdefault("permissions", {})["mode"] = a.permission_mode
     if a.allow:

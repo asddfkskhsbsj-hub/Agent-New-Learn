@@ -235,7 +235,7 @@ def test_r3_project_template_mentions_attach_only_readable_project_files(
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))  # what Path.home() reads on Windows
     fake: Any = types.SimpleNamespace(
-        rt=types.SimpleNamespace(root=proj, settings=Settings()),
+        rt=types.SimpleNamespace(root=proj, settings=Settings(), attachment_redactor=None),
         agent=types.SimpleNamespace(shared={"cwd": proj}, files=FileTracker()),
         console=types.SimpleNamespace(print=lambda *a, **k: None),
     )

@@ -252,6 +252,7 @@ class WebController:
             cwd=self.agent.shared.get("cwd", self.rt.root),
             settings=self.rt.settings,
             files=self.agent.files,
+            redactor=self.rt.attachment_redactor,
         )
         self._start(
             self.agent.run(content), {"type": "User", "text": text, "notes": [asdict(n) for n in notes]}, True

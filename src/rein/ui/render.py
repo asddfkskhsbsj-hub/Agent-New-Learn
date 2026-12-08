@@ -261,6 +261,21 @@ class TurnRenderer:
                 )
             )
 
+    def on_IncidentUpdated(self, ev: E.IncidentUpdated) -> None:
+        inc = ev.incident
+        if not inc:
+            return
+        self.flush_text()
+        hyps = inc.get("hypotheses", [])
+        tally = ", ".join(f"H{h['id']} {h['status']}" for h in hyps[-4:])
+        self.print(
+            Text(f"     ◆ {inc.get('id')} ", style="accent")
+            + Text(f"[{inc.get('severity')}, {inc.get('status')}] ", style="bold")
+            + Text(
+                f"{len(inc.get('evidence', []))} evidence" + (f" · {tally}" if tally else ""), style="muted"
+            )
+        )
+
     def on_TodosUpdated(self, ev: E.TodosUpdated) -> None:
         self.flush_text()
         for t in ev.todos:

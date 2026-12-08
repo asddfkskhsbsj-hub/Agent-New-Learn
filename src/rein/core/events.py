@@ -161,6 +161,22 @@ class SubagentEvent(Event):
 
 
 @dataclass(slots=True)
+class SubagentStarted(Event):
+    """A sub-agent began working for the ``task`` call ``parent_id``, in session ``session_id``."""
+
+    parent_id: str
+    description: str
+    session_id: str
+
+
+@dataclass(slots=True)
+class IncidentUpdated(Event):
+    """The incident board changed (ops pack): the whole board, so a frontend can redraw it."""
+
+    incident: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
 class TurnEnded(Event):
     stop_reason: str
     text: str

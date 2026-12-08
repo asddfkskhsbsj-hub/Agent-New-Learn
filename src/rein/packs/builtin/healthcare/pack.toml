@@ -1,0 +1,23 @@
+name = "healthcare"
+title = "Healthcare data"
+description = "Work with clinical and patient data under minimum-necessary rules: SSNs, record numbers, birth dates, phone numbers, emails and credentials are redacted before anything reaches the model."
+tools = ["runbook"]
+redact = ["ssn", "email", "phone", "secrets", "assignments"]
+redact_attachments = true
+starters = [
+  "Summarise the discharge notes in this folder by diagnosis, without identifying patients.",
+  "Check this export for fields that could identify a patient before it is shared.",
+]
+
+[[redact_patterns]]
+name = "mrn"
+regex = '(?i)\b(?:MRN|medical record (?:number|no\.?))[:#\s]*[A-Z0-9-]{5,15}\b'
+
+[[redact_patterns]]
+name = "dob"
+regex = '(?i)\b(?:DOB|date of birth|birth ?date)[:\s]+\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}\b'
+
+[[prompts]]
+name = "deidentify"
+description = "Check data for identifiers before sharing"
+file = "prompts/deidentify.md"
