@@ -42,6 +42,7 @@ from rein.tools.walk import looks_secret
 
 PROBE_TIMEOUT_S = 20.0
 MAX_OUTPUT = 60_000
+HTTP_BODY_MAX = 16_384  # bytes of a response body the http probe reads before closing the connection
 UNIT = re.compile(
     r"^[A-Za-z0-9@._:-]{1,200}$"
 )  # systemd units, containers (a leading dash is refused: _param)
@@ -142,7 +143,10 @@ def _loopback(host: str) -> bool:
 def _host_of(args: ProbeInput) -> str:
     t = (args.target or "").strip()
     if args.probe == "http":
-        return urlsplit(t).hostname or ""
+        try:
+            return urlsplit(t).hostname or ""
+        except ValueError:  # e.g. http://[::1]@evil/: not a host anyone can name, so not loopback
+            return ""
     if args.probe == "tcp":
         return t.rsplit(":", 1)[0].strip("[]")
     return t
@@ -181,9 +185,9 @@ def plan_probe(args: ProbeInput) -> _Run:
             ["docker", "ps", "-a", "--format", "table {{.Names}}\t{{.Status}}\t{{.Image}}\t{{.Ports}}"]
         )
     if p == "docker_logs":
-        since, _ = _since(args.since)
+        _, secs = _since(args.since)  # docker and kubectl take Go durations, which have no "d"
         name = _param(args.target, UNIT, "a container name")
-        return _Run(["docker", "logs", "--timestamps", "--tail", n, "--since", since, "--", name])
+        return _Run(["docker", "logs", "--timestamps", "--tail", n, "--since", f"{secs}s", "--", name])
     if p in ("k8s_pods", "k8s_events"):
         ns = (
             ["-n", _param(args.namespace, K8S_NAME, "a namespace")]
@@ -198,7 +202,7 @@ def plan_probe(args: ProbeInput) -> _Run:
         namespace = _param(args.namespace or "default", K8S_NAME, "a namespace")
         return _Run(["kubectl", "describe", "pod", pod, "-n", namespace])
     if p == "k8s_logs":
-        since, _ = _since(args.since)
+        _, secs = _since(args.since)
         pod = _param(args.target, K8S_NAME, "a pod name")
         namespace = _param(args.namespace or "default", K8S_NAME, "a namespace")
         argv = [
@@ -208,7 +212,7 @@ def plan_probe(args: ProbeInput) -> _Run:
             "-n",
             namespace,
             f"--tail={n}",
-            f"--since={since}",
+            f"--since={secs}s",
             "--timestamps",
             "--all-containers",
         ]
@@ -388,15 +392,25 @@ async def _http(target: str | None) -> str:
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ValueError("http needs an http:// or https:// URL")
     t0 = time.monotonic()
+    data = b""
     try:
-        async with httpx2.AsyncClient(timeout=10, follow_redirects=False) as client:
-            r = await client.get(url, headers={"User-Agent": "rein-probe"})
+        async with (
+            httpx2.AsyncClient(timeout=10, follow_redirects=False) as client,
+            client.stream("GET", url, headers={"User-Agent": "rein-probe"}) as r,
+        ):
+            async for chunk in r.aiter_bytes():  # only the start of the body is read: a hard byte cap
+                data += chunk
+                if len(data) >= HTTP_BODY_MAX:
+                    break
     except httpx2.HTTPError as e:
         return f"GET {url}: failed ({type(e).__name__}: {e}) after {(time.monotonic() - t0) * 1000:.0f} ms"
     ms = (time.monotonic() - t0) * 1000
     keep = ("content-type", "content-length", "server", "location", "cache-control", "retry-after", "date")
     headers = "\n".join(f"  {k}: {v}" for k, v in r.headers.items() if k.lower() in keep)
-    body = r.text[:2000]
+    try:
+        body = data[:HTTP_BODY_MAX].decode(r.encoding or "utf-8", "replace")[:2000]
+    except LookupError:  # a charset Python doesn't know
+        body = data[:HTTP_BODY_MAX].decode("utf-8", "replace")[:2000]
     return f"GET {url}\nstatus: {r.status_code} {r.reason_phrase}  ({ms:.0f} ms)\nheaders:\n{headers}\nbody (start):\n{body}"
 
 
@@ -427,6 +441,7 @@ _NORMALIZE = [
     (re.compile(r"\d+(?:\.\d+)?"), "#"),
 ]
 READ_TAIL = 20 * 1024 * 1024  # bytes read from the end of each file
+GZ_MAX = 512 * 1024 * 1024  # stop inflating a .gz past this (its tail is then the tail of what was read)
 
 
 def _parse_ts(line: str, year: int) -> float | None:
@@ -504,13 +519,11 @@ class LogSearch(Tool):
     def _target(self, args: LogSearchInput, ctx: ToolContext) -> Path:
         return ctx.resolve(args.path)
 
-    def permission(self, args: LogSearchInput, ctx: ToolContext) -> PermissionCheck:
+    @staticmethod
+    def _roots(ctx: ToolContext) -> list[Path]:
+        """Where logs may be read without asking: the workspace and the pack's log directories."""
         from rein.tools.fs import workspace_roots
 
-        try:
-            p = self._target(args, ctx)
-        except ValueError as e:
-            return PermissionCheck(Decision.DENY, reason=str(e))
         pack = ctx.services.pack
         log_dirs = []
         for raw in pack.spec.log_dirs if pack is not None else []:
@@ -518,9 +531,15 @@ class LogSearch(Tool):
             # not to whatever drive the process happens to run from.
             with contextlib.suppress(ValueError):
                 log_dirs.append(ctx.resolve(raw))
-        roots = [*workspace_roots(ctx.root, ctx.settings), *log_dirs]
+        return [*workspace_roots(ctx.root, ctx.settings), *log_dirs]
+
+    def permission(self, args: LogSearchInput, ctx: ToolContext) -> PermissionCheck:
+        try:
+            p = self._target(args, ctx)  # resolved: a symlink is judged by where it points
+        except ValueError as e:
+            return PermissionCheck(Decision.DENY, reason=str(e))
         secret = ctx.settings.permissions.protect_secrets and looks_secret(p)
-        if not secret and any(is_within(p, r) for r in roots):
+        if not secret and any(is_within(p, r) for r in self._roots(ctx)):
             return PermissionCheck(Decision.ALLOW, subjects=[str(p)], read_only=True)
         return PermissionCheck(
             Decision.ASK,
@@ -542,11 +561,18 @@ class LogSearch(Tool):
             return error(f"log_search: {e}", summary="invalid parameters")
         target = self._target(args, ctx)
         if target.is_dir():
-            files = sorted(
-                (f for f in target.iterdir() if f.is_file() and not looks_secret(f)),
-                key=lambda f: f.stat().st_mtime,
-                reverse=True,
-            )[:40]
+            # The directory was approved, not whatever its entries link to: each file is judged by its
+            # real path, so a link that leaves the allowed roots or names a secret file is skipped.
+            allowed = [target, *self._roots(ctx)]
+            picked: list[Path] = []
+            for f in target.iterdir():
+                real = f.resolve()
+                if not real.is_file() or looks_secret(f) or looks_secret(real):
+                    continue
+                if f.is_symlink() and not any(is_within(real, r) for r in allowed):
+                    continue
+                picked.append(real)
+            files = sorted(picked, key=lambda f: f.stat().st_mtime, reverse=True)[:40]
         elif target.is_file():
             files = [target]
         else:
@@ -633,7 +659,9 @@ def _tail_lines(path: Path) -> list[str]:
         chunks: deque[bytes] = deque()
         held = 0
         with gzip.open(path, "rb") as g:
-            while chunk := g.read(1 << 20):
+            inflated = 0
+            while inflated < GZ_MAX and (chunk := g.read(1 << 20)):  # a gzip bomb costs bounded time
+                inflated += len(chunk)
                 chunks.append(chunk)
                 held += len(chunk)
                 while held - len(chunks[0]) >= READ_TAIL:  # keep only what the tail needs

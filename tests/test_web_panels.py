@@ -26,9 +26,13 @@ from .test_web import Client, until
 async def bench(project: Path) -> Any:
     made: list[Runtime] = []
 
-    async def factory(path: Path, script: list[Any] | None = None) -> Runtime:
+    async def factory(path: Path, pack: str | None = None) -> Runtime:
         rt = await Runtime.create(
-            cwd=path, provider=FakeProvider(script or []), persist=True, start_mcp=False
+            cwd=path,
+            overrides={"pack": pack} if pack else None,
+            provider=FakeProvider([]),
+            persist=True,
+            start_mcp=False,
         )
         made.append(rt)
         return rt
@@ -255,7 +259,7 @@ async def test_projects_switch_rebuild_on_pack_change_and_need_confirmation_to_t
     assert tab in bench.active.tabs and tab not in first.tabs
     assert {p["path"] for p in bench.projects_state()} == {str(project.resolve()), str(other.resolve())}
     with pytest.raises(ValueError):
-        bench.remove(str(other))  # the active one
+        await bench.remove(str(other))  # the active one
     await bench.open(str(project))
     assert bench.active is first  # reused, not rebuilt
     await bench.set_pack("finance")
@@ -265,7 +269,7 @@ async def test_projects_switch_rebuild_on_pack_change_and_need_confirmation_to_t
     assert projects.get(project).pack == "finance"
     with pytest.raises(ValueError):
         await bench.set_pack("nope")
-    bench.remove(str(other))
+    await bench.remove(str(other))
     assert {p["path"] for p in bench.projects_state()} == {str(project.resolve())}
     with pytest.raises(ValueError):
         await bench.open(str(tmp_path / "missing"))
@@ -274,8 +278,9 @@ async def test_projects_switch_rebuild_on_pack_change_and_need_confirmation_to_t
 async def test_project_routes_over_http(project: Path, tmp_path: Path) -> None:
     from rein.web.server import WebServer
 
-    async def factory(path: Path) -> Runtime:
-        return await Runtime.create(cwd=path, provider=FakeProvider([]), start_mcp=False)
+    async def factory(path: Path, pack: str | None = None) -> Runtime:
+        over = {"pack": pack} if pack else None
+        return await Runtime.create(cwd=path, overrides=over, provider=FakeProvider([]), start_mcp=False)
 
     rt = await factory(project)
     b = Workbench(WebController(rt), factory)

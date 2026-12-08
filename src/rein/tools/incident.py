@@ -12,6 +12,7 @@ It changes nothing outside rein, so it needs no approval.
 from __future__ import annotations
 
 import re
+import secrets
 import time
 from datetime import datetime
 from pathlib import Path
@@ -128,9 +129,16 @@ class Incident(Tool):
                 return error(f"{inc['id']} is still open: update or resolve it first.\n\n{board_text(inc)}")
             if not args.title:
                 return error("open needs a title.")
+            kept = ""
+            if inc is not None and not inc.get("exported"):  # a resolved board is never dropped unsaved
+                kept = f" (the postmortem of {inc['id']} was saved to {_rel(export_postmortem(ctx.root, inc), ctx.root)})"
             ts = _now()
             inc = {
-                "id": "INC-" + datetime.fromtimestamp(ts).strftime("%Y%m%d-%H%M%S"),
+                # the random part keeps two chats' incidents opened in the same second apart
+                "id": "INC-"
+                + datetime.fromtimestamp(ts).strftime("%Y%m%d-%H%M%S")
+                + "-"
+                + secrets.token_hex(2),
                 "title": args.title.strip()[:200],
                 "severity": args.severity or "sev3",
                 "status": "investigating",
@@ -147,7 +155,7 @@ class Incident(Tool):
                 "follow_ups": [],
             }
             st["incident"] = inc
-            return self._done(ctx, inc, f"Opened {inc['id']}")
+            return self._done(ctx, inc, f"Opened {inc['id']}{kept}")
         if inc is None:
             return error("There is no incident yet: open one first (action=open, title, severity, impact).")
         ts = _now()
@@ -231,8 +239,7 @@ class Incident(Tool):
             )
             return self._done(ctx, inc, f"Resolved {inc['id']}")
         if args.action == "export":
-            path = export_postmortem(ctx.root, inc)
-            rel = path.relative_to(ctx.root).as_posix()
+            rel = _rel(export_postmortem(ctx.root, inc), ctx.root)
             return ToolResult(
                 f"Postmortem written to {rel}.", summary=rel, preview=render_postmortem(inc)[:3000]
             )
@@ -304,7 +311,15 @@ def export_postmortem(root: Path, inc: dict[str, Any]) -> Path:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(render_postmortem(inc), encoding="utf-8")
     tmp.replace(path)
+    inc["exported"] = path.name
     return path
+
+
+def _rel(path: Path, root: Path) -> str:
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return str(path)
 
 
 # ---------------------------------------------------------------------------- runbooks

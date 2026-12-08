@@ -17,7 +17,8 @@ from rein.tools.base import FileTracker
 from rein.tools.fs import IMAGE_TYPES, workspace_roots
 from rein.tools.walk import looks_secret
 
-MENTION = re.compile(r"(?:^|(?<=\s))@([^\s]+)")
+# @path, or @"a path with spaces" (what the web UI inserts for such a file)
+MENTION = re.compile(r"(?:^|(?<=\s))@(?:\"([^\"\n]{1,1000})\"|([^\s]+))")
 MAX_BYTES = 400_000  # enough for the 100,000 characters attached, in any encoding
 MAX_CHARS = 100_000
 
@@ -49,12 +50,17 @@ def expand_mentions(
     notes: list[Note] = []
     roots = workspace_roots(root, settings)
     for m in MENTION.finditer(text):
-        raw = m.group(1).rstrip(".,;:!?)")
+        raw = m.group(1) if m.group(1) is not None else m.group(2).rstrip(".,;:!?)")
         try:
             block, note = _attach(raw, root, cwd, settings, files, roots, checked)
         except (OSError, RuntimeError, ValueError) as e:  # unreadable, name too long, symlink loop...
             block, note = None, Note("warn", f"not attached: {raw} ({type(e).__name__})")
-        if block is not None and redactor is not None and block.get("type") == "text":
+        if block is not None and redactor is not None and (kind := redactor.withholds(block)) is not None:
+            block, note = (
+                None,
+                Note("warn", f"not attached: {raw} (the pack withholds {kind}s from the model)"),
+            )
+        elif block is not None and redactor is not None and block.get("type") == "text":
             cleaned, counts = redactor.text(block["text"])
             if counts:
                 block = {**block, "text": cleaned}

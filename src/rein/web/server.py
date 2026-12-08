@@ -288,7 +288,7 @@ class WebServer:
             elif name == "project/open":
                 await b.open(text("path", 1000))
             elif name == "project/remove":
-                b.remove(text("path", 1000))
+                await b.remove(text("path", 1000))
             elif name == "project/rename":
                 b.rename(text("path", 1000), text("name", 80))
             elif name == "project/pack":

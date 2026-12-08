@@ -371,12 +371,15 @@ async def _web(a: argparse.Namespace) -> int:
             rt._spawn(kb.index())
         resumed = bool(a.resume or a.cont)
 
-        async def open_project(path: Path) -> Any:
+        async def open_project(path: Path, pack: str | None = None) -> Any:
             from rein.runtime import Runtime
 
             # Other folders, and this one rebuilt after a pack or trust change: your per-project pack
-            # choice applies there, so --pack (meant for the folder rein web started in) doesn't.
+            # choice applies there, so --pack (meant for the folder rein web started in) doesn't. `pack`
+            # is the workbench's own override (a safe rebuild with no pack after revoking trust).
             overrides = {k: v for k, v in _overrides(a).items() if k != "pack"}
+            if pack is not None:
+                overrides["pack"] = pack
             return await Runtime.create(
                 cwd=path, overrides=overrides, provider=_test_provider(), start_mcp=not a.no_mcp
             )

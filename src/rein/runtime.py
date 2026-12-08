@@ -138,7 +138,9 @@ class Runtime:
         rt.redactor = Redactor(
             [*settings.redact, *(pack.spec.redact if pack else [])],
             [(x.name, x.regex) for x in pack.spec.redact_patterns] if pack else [],
+            withhold_images=pack is not None and pack.spec.images == "withhold",
         )
+        rt.services.redactor = rt.redactor if rt.redactor else None
         rt.audit = AuditLog(db, str(root))
         rt.ignored_config = [] if trusted else trust.project_files(root)
         rt.git = await asyncio.to_thread(git_summary, root)  # (git can be slow: not on the event loop)
@@ -556,10 +558,22 @@ def _choose_pack(
     """The pack for this run: ``--pack`` first, then your choice for this project (made in rein web and
     kept in ~/.rein/projects.json), then ``pack =`` in the configuration or REIN_PACK."""
     name = (overrides or {}).get("pack")
+    source = "--pack"
     if name is None:
         chosen = projects.get(root)
-        name = chosen.pack if chosen is not None and chosen.pack is not None else settings.pack
+        if chosen is not None and chosen.pack is not None:
+            name, source = chosen.pack, "registry"
+        else:
+            name, source = settings.pack, "config"
     try:
         return resolve_pack(name, root, trusted=trusted)
     except ValueError as e:
-        raise ConfigError(str(e)) from e
+        # No silent fallback: running without the redaction and deny rules of a pack you chose is worse
+        # than not starting. Say how to choose again instead.
+        hint = {
+            "registry": "it was chosen for this folder in rein web: pick another in Plugins, or start with "
+            "--pack none",
+            "config": "set by `pack` in a config file or REIN_PACK",
+            "--pack": "check the name with `rein --pack none` and /pack",
+        }[source]
+        raise ConfigError(f"{e}; {hint}") from e

@@ -4,21 +4,31 @@ A project is a folder on this machine; its chats, memories, knowledge base and a
 the folder. The registry (``~/.rein/projects.json``) lists the folders ``rein web`` can switch between,
 with a display name and the domain pack you chose. It lives in your home directory, not in the folder:
 a repository can't add itself or change your choice of pack.
+
+Several rein processes may share the file, so every change is a read-modify-write under a lock file,
+and a file that doesn't parse is set aside (``projects.json.bad-<time>``) rather than overwritten.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
+import logging
 import os
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
 from rein.paths import rein_home
 
+log = logging.getLogger(__name__)
 _lock = threading.Lock()
 _UNSET: object = object()
+LOCK_WAIT = 5.0  # seconds to wait for another process's write
+LOCK_STALE = 30.0  # a lock file older than this was left by a crashed process
 
 
 @dataclass
@@ -38,12 +48,14 @@ def _key(path: Path | str) -> str:
     return str(Path(path).expanduser().resolve())
 
 
-def load() -> list[Project]:
-    f = registry_file()
+def _num(value: Any) -> float:
     try:
-        raw = json.loads(f.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _parse(raw: Any) -> list[Project]:
     out: list[Project] = []
     for item in raw.get("projects", []) if isinstance(raw, dict) else []:
         if isinstance(item, dict) and isinstance(item.get("path"), str):
@@ -52,17 +64,69 @@ def load() -> list[Project]:
                     path=item["path"],
                     name=str(item.get("name") or Path(item["path"]).name),
                     pack=item.get("pack") if isinstance(item.get("pack"), str) else None,
-                    added=float(item.get("added") or 0),
-                    opened=float(item.get("opened") or 0),
+                    added=_num(item.get("added")),
+                    opened=_num(item.get("opened")),
                 )
             )
     return out
 
 
-def _save(projects: list[Project]) -> None:
+def _read() -> tuple[list[Project], bool]:
+    """The registry, and whether the file (if any) could be read as one."""
+    f = registry_file()
+    try:
+        text = f.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return [], True
+    except OSError:
+        return [], False
+    try:
+        raw = json.loads(text)
+    except ValueError:
+        return [], False
+    return _parse(raw), isinstance(raw, dict)
+
+
+def load() -> list[Project]:
+    return _read()[0]
+
+
+@contextlib.contextmanager
+def _locked() -> Iterator[list[Project]]:
+    """The registry for a change: this thread and other rein processes wait their turn."""
     f = registry_file()
     f.parent.mkdir(parents=True, exist_ok=True)
-    tmp = f.with_name(f".projects.{os.getpid()}.tmp")
+    lock = f.with_name(".projects.lock")
+    with _lock:
+        deadline = time.monotonic() + LOCK_WAIT
+        while True:
+            try:
+                os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+                break
+            except FileExistsError:
+                with contextlib.suppress(OSError):
+                    if time.time() - lock.stat().st_mtime > LOCK_STALE:
+                        lock.unlink()
+                        continue
+                if time.monotonic() > deadline:
+                    raise OSError("another rein is updating the project list; try again") from None
+                time.sleep(0.05)
+        try:
+            projects, ok = _read()
+            if not ok and f.exists():  # keep what can't be read instead of overwriting it
+                backup = f.with_name(f"projects.json.bad-{int(time.time())}")
+                with contextlib.suppress(OSError):
+                    f.replace(backup)
+                    log.warning("%s could not be read; moved it to %s", f, backup)
+            yield projects
+        finally:
+            with contextlib.suppress(OSError):
+                lock.unlink()
+
+
+def _save(projects: list[Project]) -> None:
+    f = registry_file()
+    tmp = f.with_name(f".projects.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps({"projects": [asdict(p) for p in projects]}, indent=2) + "\n", encoding="utf-8")
     tmp.replace(f)
 
@@ -80,8 +144,7 @@ def register(path: Path | str, name: str | None = None) -> Project:
     if not p.is_dir():
         raise ValueError(f"{p} is not a folder")
     key = _key(p)
-    with _lock:
-        projects = load()
+    with _locked() as projects:
         found = next((x for x in projects if x.path == key), None)
         now = time.time()
         if found is None:
@@ -97,8 +160,7 @@ def register(path: Path | str, name: str | None = None) -> Project:
 def update(path: Path | str, *, name: str | None = None, pack: str | object | None = _UNSET) -> Project:
     """Rename, or set the pack (None: no choice; "none": no pack). Raises KeyError if unregistered."""
     key = _key(path)
-    with _lock:
-        projects = load()
+    with _locked() as projects:
         found = next((x for x in projects if x.path == key), None)
         if found is None:
             raise KeyError(f"{key} is not a registered project")
@@ -115,8 +177,7 @@ def update(path: Path | str, *, name: str | None = None, pack: str | object | No
 def remove(path: Path | str) -> bool:
     """Forget a folder (its chats and files are untouched)."""
     key = _key(path)
-    with _lock:
-        projects = load()
+    with _locked() as projects:
         kept = [p for p in projects if p.path != key]
         if len(kept) == len(projects):
             return False

@@ -34,7 +34,7 @@ import shlex
 import tempfile
 import time
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 from pydantic import BaseModel, Field
 
@@ -240,6 +240,22 @@ class Bash(Tool):
         return ToolResult("\n".join(parts), is_error=timed_out, summary=summary, preview="\n".join(last[-5:]))
 
 
+def _redact_file(path: Path, redactor: Any) -> None:
+    """Rewrite a saved log with its sensitive values redacted, a megabyte of whole lines at a time."""
+    tmp = path.with_name(path.name + ".redacting")
+    try:
+        with path.open("rb") as src, tmp.open("wb") as dst:
+            while block := src.read(1 << 20):
+                block += src.readline()  # end on a line boundary
+                dst.write(redactor.text(block.decode("utf-8", "replace"))[0].encode("utf-8"))
+        tmp.replace(path)
+    except OSError:  # can't rewrite it: don't leave the original readable through tools either
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        with contextlib.suppress(OSError):
+            path.unlink()
+
+
 class _Capture:
     """Keep the first and last chunks of output; spill everything to a log when large."""
 
@@ -281,8 +297,14 @@ class _Capture:
                 recent = (self.tail[-1] if self.tail else bytes(self.head)).decode(errors="replace")
                 last = [ln for ln in recent.splitlines() if ln.strip()]
                 if last:
-                    self.ctx.emit(ToolProgress(self.ctx.tool_use_id, last[-1][:200]))
+                    line = last[-1][:200]
+                    if (r := self.ctx.services.redactor) is not None:  # the live line is shown in the UI
+                        line = r.text(line)[0]
+                    self.ctx.emit(ToolProgress(self.ctx.tool_use_id, line))
         self.close()
+        if self.log_path is not None and (r := self.ctx.services.redactor) is not None:
+            # The full log is read back by tools (and shown in rein web): keep it redacted on disk too.
+            await asyncio.to_thread(_redact_file, self.log_path, r)
 
     def close(self) -> None:
         if self._log is not None:

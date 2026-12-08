@@ -309,9 +309,9 @@ rein web --pack ops        # the same in the browser (each other project keeps i
 
 | Pack | For | Adds |
 |---|---|---|
-| `ops` | Production troubleshooting and on-call | `probe`, `log_search`, `incident`, `runbook` tools; 6 runbooks (disk full, service down, HTTP 5xx, crash-looping pods, CPU/memory, TLS/DNS); `/triage`, `/postmortem`, `/health`; denies `mkfs`, `shutdown`, `reboot`, `kubectl delete namespace`; redacts secrets |
-| `finance` | Reconciliations and variance analysis | Redacts card numbers (Luhn-checked), IBANs (mod-97), SSNs and secrets; a month-end runbook; `/reconcile`, `/variance` |
-| `healthcare` | Working with clinical and patient data | Redacts SSNs, emails, phone numbers, record numbers and dates of birth; a de-identification runbook; `/deidentify` |
+| `ops` | Production troubleshooting and on-call | `probe`, `log_search`, `incident`, `runbook` tools; 6 runbooks (disk full, service down, HTTP 5xx, crash-looping pods, CPU/memory, TLS/DNS); `/triage`, `/postmortem`, `/health`; refuses common spellings of `mkfs`, `shutdown`/`reboot`/`poweroff` and `kubectl delete namespace` (best-effort prefix rules, not a sandbox); redacts secrets |
+| `finance` | Reconciliations and variance analysis | Redacts card numbers (brand prefix, length and Luhn checked), IBANs (mod-97), SSNs and secrets; withholds images; a month-end runbook; `/reconcile`, `/variance` |
+| `healthcare` | Working with clinical and patient data | Redacts SSNs, emails, phone numbers, record numbers and dates of birth; withholds images; a de-identification runbook; `/deidentify` |
 
 **The ops pack.** `probe` runs a fixed catalogue of read-only diagnostics (`overview`, `disk`, `memory`,
 `processes`, `ports`, systemd `failed_units`, `service` and `journal`, `docker_ps` and `docker_logs`,
@@ -327,15 +327,21 @@ check the runbooks, gather evidence before acting, propose the smallest reversib
 rollback, and confirm the fix.
 
 **Redaction.** The pack's `redact` kinds, plus any in the `redact` setting, are applied to every tool
-result before it enters the transcript and to files attached with `@`; the result line says what was
-redacted (`· redacted 2 card`). Kinds: `card`, `iban`, `ssn`, `email`, `phone`, `secrets` (API
-keys, tokens, private keys) and `assignments` (`password=...`, `"api_key": "..."`). Packs can add their own
-patterns. It is pattern matching, a safety net rather than a guarantee: data the patterns don't recognize
-gets through.
+result before it enters the transcript, to what the UI shows of it, to the audit trail, and to files
+attached with `@`; the result line says what was redacted (`· redacted 2 card`). Kinds: `card` (a card
+brand's prefix and length plus the Luhn digit), `iban` (mod-97), `ssn`, `email`, `phone`, `secrets` (API
+keys and tokens of common services, private keys also when cut off, passwords in URLs, `Bearer` tokens,
+`--password` values) and `assignments` (`password=...`, `PGPASSWORD=...`, `"api_key": "..."`; values that
+look like code, such as `api_key=None` or `password = os.environ.get(...)`, are left alone so source files
+stay intact). Packs can add their own patterns, and `images = "withhold"` (the finance and healthcare packs)
+keeps images and PDFs from the model, since patterns can't check them. Every detector runs in linear time
+(the tests time each one on hostile input). It is pattern matching, a safety net rather than a guarantee:
+data the patterns don't recognize gets through, and a 16-digit identifier that looks like a card number is
+redacted.
 
 **Audit trail.** Every tool call is recorded in the session database with how it was authorized
 (allowed by rule or classifier, approved once or always, denied by you or by a rule, blocked) and how it
-ended, with its input redacted. `/audit` shows the session's trail in the terminal; the web panel shows a
+ended (also when you interrupt it), with its label and input redacted value by value. `/audit` shows the session's trail in the terminal; the web panel shows a
 chat's or the whole project's.
 
 **Your own packs** go in `~/.rein/packs/<name>/` and override a built-in of the same name; a trusted
@@ -347,7 +353,7 @@ title = "Payments support"
 description = "Investigate failed payments."
 tools = ["log_search", "incident", "runbook"]   # any of probe, log_search, incident, runbook
 redact = ["card", "secrets"]
-redact_patterns = [{ name = "merchant id", regex = "MID-[0-9]{8}" }]
+redact_patterns = [{ name = "merchant-id", regex = "MID-(?P<v>[0-9]{8})" }]  # group v: what to replace
 log_dirs = ["/var/log/payments"]        # log_search reads here without asking
 starters = ["Why did payments to ACME fail this morning?"]
 
@@ -361,7 +367,9 @@ file = "prompts/refund.md"              # $ARGUMENTS is replaced with what follo
 ```
 
 with `instructions.md` next to it and runbooks as Markdown files in `runbooks/` (optional front matter gives
-`title:` and `triggers:`; otherwise the first line is the title). A malformed pack stops rein with the reason rather than starting without it.
+`title:` and `triggers:`; otherwise the first line is the title; symlinks are skipped). A project's own
+`.rein/runbooks/` are read once the project is trusted. A malformed or missing pack stops rein with the
+reason and how to choose another, rather than starting without its redaction and rules.
 
 ### Sessions and other subcommands
 
@@ -611,7 +619,10 @@ model and an async `run`) and registering them on `runtime.registry` before crea
 - The domain packs are working examples, not certified tooling: the finance and healthcare packs do not make
   rein compliant with PCI DSS, HIPAA or anything else, and redaction is pattern matching that can miss
   data it doesn't recognize. The ops pack's probes call the usual system tools (`df`, `ss`, `systemctl`,
-  `journalctl`, `docker`, `kubectl`, ...) and say so when one isn't installed.
+  `journalctl`, `docker`, `kubectl`, ...) and say so when one isn't installed. Probes of loopback addresses
+  run without asking, so the agent can query local admin endpoints (`kubectl proxy`, a Docker TCP socket)
+  if they are open. `log_search` runs the model's regular expression in a worker thread; Python can't
+  interrupt a pathological one, so an interrupt returns at once but that thread may keep working.
 - Single-user by design: no accounts, billing, tenant isolation, OAuth client for protected MCP servers, provenance tracking
   of retrieved text, spend ceiling, dependency lockfile or task-level evaluation suite.
 - Windows runs natively, with two requirements: the `bash` tool uses **Git Bash** (install Git for Windows, or

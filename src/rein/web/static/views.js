@@ -164,7 +164,7 @@
     target.replaceChildren(
       h("div", { class: "preview-head" },
         h("p", { class: "preview-path", title: item.path }, item.path),
-        button([icon("plus"), "Attach to chat"], () => { R.insert(`@${item.path}`); showChat(); }, "btn outline small")),
+        button([icon("plus"), "Attach to chat"], () => { R.insert(/\s/.test(item.path) ? `@"${item.path}"` : `@${item.path}`); showChat(); }, "btn outline small")),
       body,
     );
     api("file", { path: item.path }).then((f) => {

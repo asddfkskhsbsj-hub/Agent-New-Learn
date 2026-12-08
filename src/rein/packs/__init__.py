@@ -83,6 +83,9 @@ class PackSpec(_Strict):
     redact: list[str] = Field(default_factory=list)  # built-in kinds, see rein.redact.KINDS
     redact_patterns: list[RedactPattern] = Field(default_factory=list)
     redact_attachments: bool = True  # @-attached files too, not only tool results
+    # Images and PDFs can't be checked by text patterns: "withhold" keeps them from the model (tool results
+    # and attachments), for packs whose data must not leave the machine unredacted.
+    images: Literal["send", "withhold"] = "send"
     log_dirs: list[str] = Field(default_factory=list)  # searched by log_search without asking
     prompts: list[PackPrompt] = Field(default_factory=list)
     starters: list[str] = Field(default_factory=list)  # suggestions shown on a new chat
@@ -155,6 +158,21 @@ def _read(path: Path) -> str:
         return ""
 
 
+def _runbook_files(directory: Path) -> list[Path]:
+    """The ``*.md`` files directly in ``directory``: regular files only, never symlinks.
+
+    Project runbooks are read whether or not the project is trusted (they are documentation), and git
+    stores symlinks, so a cloned repository could otherwise point ``deploy.md`` at ``~/.ssh/id_ed25519``
+    and have its first line put in the system prompt."""
+    if not directory.is_dir() or directory.is_symlink():
+        return []
+    out = []
+    for f in sorted(directory.glob("*.md"))[:200]:
+        if not f.is_symlink() and f.is_file() and f.resolve().parent == directory.resolve():
+            out.append(f)
+    return out
+
+
 def parse_runbook(path: Path, source: str) -> Runbook | None:
     """A Markdown runbook; optional front matter gives ``title:`` and ``triggers:`` (comma-separated)."""
     text = _read(path)
@@ -197,11 +215,9 @@ def load_pack(directory: Path, origin: Origin) -> Pack:
     if unknown:
         raise ValueError(f"unknown redaction kinds {unknown}; known: {', '.join(sorted(KINDS))}")
     pack = Pack(spec, directory, origin, instructions=_read(directory / "instructions.md").strip())
-    rb_dir = directory / "runbooks"
-    if rb_dir.is_dir():
-        for f in sorted(rb_dir.glob("*.md"))[:200]:
-            if (rb := parse_runbook(f, f"{spec.name} pack")) is not None:
-                pack.runbooks.append(rb)
+    for f in _runbook_files(directory / "runbooks"):
+        if (rb := parse_runbook(f, f"{spec.name} pack")) is not None:
+            pack.runbooks.append(rb)
     return pack
 
 
@@ -249,12 +265,16 @@ def resolve_pack(name: str | None, root: Path | None, *, trusted: bool) -> Pack 
 
 
 def project_runbooks(root: Path) -> list[Runbook]:
-    """A project's own runbooks (``.rein/runbooks/*.md``): documentation, read on request."""
-    d = root / ".rein" / "runbooks"
-    if not d.is_dir():
+    """A trusted project's own runbooks (``.rein/runbooks/*.md``), read on request.
+
+    Their titles go into the system prompt and their text to the model when asked for, so an untrusted
+    repository gets no say in either (like its config, they apply once you trust the project)."""
+    from rein import trust  # (no import cycle at module load)
+
+    if not trust.is_trusted(root):
         return []
     out = []
-    for f in sorted(d.glob("*.md"))[:200]:
+    for f in _runbook_files(root / ".rein" / "runbooks"):
         if (rb := parse_runbook(f, "project")) is not None:
             out.append(rb)
     return out

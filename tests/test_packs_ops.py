@@ -99,7 +99,7 @@ async def test_runtime_wires_the_pack_into_tools_prompt_and_permissions(make_run
     assert {"probe", "log_search", "incident", "runbook"} <= names
     prompt = rt.system_prompt("claude-opus-5-5")[1]["text"]
     assert '<domain-pack name="ops"' in prompt and "disk-full" in prompt
-    assert "bash(mkfs:*)" in rt.permissions.rules_summary()["deny"]
+    assert "bash(mkfs*)" in rt.permissions.rules_summary()["deny"]
     assert rt.redactor.names == ["secrets", "assignments"]
     sub = rt._build_subagent(rt.new_session())
     assert {"probe", "log_search", "runbook"} <= set(

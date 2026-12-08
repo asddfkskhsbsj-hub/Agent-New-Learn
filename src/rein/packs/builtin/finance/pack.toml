@@ -1,9 +1,10 @@
 name = "finance"
 title = "Finance analysis"
-description = "Financial analysis with cited figures and shown calculations; card numbers, IBANs, SSNs and credentials are redacted before anything reaches the model."
+description = "Financial analysis with cited figures and shown calculations; card numbers, IBANs, SSNs and keys in tool results and attachments are redacted by pattern, and images are withheld."
 tools = ["runbook"]
 redact = ["card", "iban", "ssn", "secrets", "assignments"]
 redact_attachments = true
+images = "withhold"  # text patterns can't check a scan or a screenshot
 starters = [
   "Reconcile the bank export against the ledger for last month and list every difference.",
   "Explain the variance between budget and actuals by cost center, largest first.",

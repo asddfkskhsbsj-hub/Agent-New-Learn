@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import time
+from collections import Counter
 from collections.abc import Callable
 from typing import Any
 
@@ -94,8 +95,9 @@ class ToolExecutor:
             name = call.get("name", "")
             log.exception("tool call %s failed outside the tool", name)
             res = error(f"Tool {name} could not be run: {type(e).__name__}: {e}")
-            return self._finish(
-                call["id"], name, res, emit, 0.0, audit=("invalid", "harness error", None, {})
+            raw = call.get("input", {})
+            return await self._finish(
+                call["id"], name, res, emit, 0.0, audit=("invalid", "harness error", None, raw)
             )
 
     async def _run_one(self, call: Block, emit: Callable[[Event], None]) -> Block:
@@ -104,7 +106,9 @@ class ToolExecutor:
         if tool is None:
             emit(ToolCallReady(call_id, name, f"{name}(…)", raw if isinstance(raw, dict) else {}))
             res = error(f"Unknown tool {name!r}. Available tools: {', '.join(self.tools.names())}.")
-            return self._finish(call_id, name, res, emit, 0.0, audit=("invalid", "unknown tool", None, raw))
+            return await self._finish(
+                call_id, name, res, emit, 0.0, audit=("invalid", "unknown tool", None, raw)
+            )
         try:
             args = tool.validate(raw)
         except (ValidationError, ValueError, TypeError) as e:
@@ -117,19 +121,24 @@ class ToolExecutor:
                 f"{problem}\nReceived input: {received}\nFix the input and call again.",
                 summary="invalid input",
             )
-            return self._finish(call_id, name, res, emit, 0.0, audit=("invalid", "invalid input", None, raw))
+            return await self._finish(
+                call_id, name, res, emit, 0.0, audit=("invalid", "invalid input", None, raw)
+            )
 
         label = tool.label(args)
         emit(ToolCallReady(call_id, name, label, args.model_dump(mode="json", exclude_none=True)))
         ctx = self.make_ctx(call_id)
         denial, decision, reason = await self._authorize(tool, args, ctx, call_id, raw)
         if denial is not None:
-            return self._finish(call_id, name, denial, emit, 0.0, audit=(decision, reason, label, raw))
+            return await self._finish(call_id, name, denial, emit, 0.0, audit=(decision, reason, label, raw))
 
         t0 = time.monotonic()
         try:
             res = await tool.run(args, ctx)
-        except asyncio.CancelledError:
+        except asyncio.CancelledError:  # interrupted after it started: it may have had effects, so record it
+            self._record(
+                call_id, name, decision, reason, label, raw, True, "interrupted", time.monotonic() - t0, ""
+            )
             raise
         except Exception as e:  # tools must never crash the loop
             log.exception("tool %s crashed", name)
@@ -155,7 +164,7 @@ class ToolExecutor:
                 isinstance(b, dict) and b.get("type") == "search_result" for b in res.content
             ):
                 res.content = [*res.content, {"type": "text", "text": feedback}]  # search results stay pure
-        return self._finish(call_id, name, res, emit, elapsed, audit=(decision, reason, label, raw))
+        return await self._finish(call_id, name, res, emit, elapsed, audit=(decision, reason, label, raw))
 
     async def _authorize(
         self, tool: Tool, args: Any, ctx: ToolContext, call_id: str, raw: Any
@@ -213,7 +222,7 @@ class ToolExecutor:
             return None, "approved_always", check.suggest
         return None, "approved", ""
 
-    def _finish(
+    async def _finish(
         self,
         call_id: str,
         name: str,
@@ -226,7 +235,24 @@ class ToolExecutor:
         content = res.content
         redacted = ""
         if self.redactor is not None:  # before spilling: the saved full output is redacted too
-            content, counts = self.redactor.content(content)
+            if _size(content) > 65_536:  # ~0.4 s/MB: a big result is redacted off the event loop
+                try:
+                    content, counts = await asyncio.to_thread(self.redactor.content, content)
+                except asyncio.CancelledError:
+                    if audit is not None:
+                        decision, reason, label, raw = audit
+                        self._record(
+                            call_id, name, decision, reason, label, raw, True, "interrupted", elapsed, ""
+                        )
+                    raise
+            else:
+                content, counts = self.redactor.content(content)
+            # what the UI shows of the result is redacted like what the model gets
+            res.preview, c_preview = self.redactor.text(res.preview) if res.preview else ("", Counter())
+            if res.display is not None:
+                res.display, c_display = self.redactor.value(res.display)
+                c_preview += c_display
+            counts += Counter({k: v for k, v in c_preview.items() if k not in counts})
             if counts:
                 redacted = describe(counts)
                 res.summary = f"{res.summary or ('error' if res.is_error else 'done')} · redacted {redacted}"
@@ -245,33 +271,50 @@ class ToolExecutor:
                 elapsed,
             )
         )
-        if self.audit is not None and audit is not None:
+        if audit is not None:
             decision, reason, label, raw = audit
-            entry_input = raw if isinstance(raw, dict) else {"input": raw}
-            if self.redactor is not None:  # (a command can carry a token too)
-                text, _ = self.redactor.text(json.dumps(entry_input, ensure_ascii=False, default=str))
-                try:
-                    entry_input = json.loads(text)
-                except ValueError:
-                    entry_input = {"redacted": text}
-            try:
-                self.audit(
-                    {
-                        "call_id": call_id,
-                        "tool": name,
-                        "label": label,
-                        "input": entry_input,
-                        "decision": decision,
-                        "reason": reason,
-                        "is_error": res.is_error,
-                        "summary": res.summary,
-                        "seconds": elapsed,
-                        "redacted": redacted,
-                    }
-                )
-            except Exception:  # the audit must never break a tool round
-                log.exception("could not write the audit record for %s", name)
+            self._record(
+                call_id, name, decision, reason, label, raw, res.is_error, res.summary, elapsed, redacted
+            )
         return tool_result_block(call_id, content, is_error=res.is_error)
+
+    def _record(
+        self,
+        call_id: str,
+        name: str,
+        decision: str,
+        reason: str,
+        label: str | None,
+        raw: Any,
+        is_error: bool,
+        summary: str,
+        elapsed: float,
+        redacted: str,
+    ) -> None:
+        """One audit row; the input and label are redacted value by value (a command can carry a token)."""
+        if self.audit is None:
+            return
+        entry_input = raw if isinstance(raw, dict) else {"input": raw}
+        if self.redactor is not None:
+            entry_input, _ = self.redactor.value(entry_input)
+            label = self.redactor.text(label)[0] if label else label
+        try:
+            self.audit(
+                {
+                    "call_id": call_id,
+                    "tool": name,
+                    "label": label,
+                    "input": entry_input,
+                    "decision": decision,
+                    "reason": reason,
+                    "is_error": is_error,
+                    "summary": summary,
+                    "seconds": elapsed,
+                    "redacted": redacted,
+                }
+            )
+        except Exception:  # the audit must never break a tool round
+            log.exception("could not write the audit record for %s", name)
 
     def _bound_blocks(self, call_id: str, name: str, content: list[Block]) -> list[Block]:
         """Multi-block results (MCP, images) get the same text budget as plain ones."""
@@ -301,3 +344,10 @@ def _as_text(content: str | list[Block]) -> str:
     if isinstance(content, str):
         return content
     return "\n".join(b.get("text", "") for b in content if isinstance(b, dict))
+
+
+def _size(content: str | list[Block]) -> int:
+    """Characters of text in a result (what redaction has to scan)."""
+    if isinstance(content, str):
+        return len(content)
+    return sum(len(b.get("text", "")) for b in content if isinstance(b, dict))

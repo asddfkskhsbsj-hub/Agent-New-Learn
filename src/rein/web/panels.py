@@ -180,6 +180,8 @@ def artifacts(ctl: WebController) -> dict[str, Any]:
     found: dict[str, dict[str, Any]] = {}
 
     def add(p: Path, kind: str, origin: str) -> None:
+        if not is_within(p, root.resolve()):
+            return  # a link out of the project: not shown (and not readable through read_file either)
         try:
             st = p.stat()
         except OSError:
@@ -423,7 +425,11 @@ def revoke(ctl: WebController, rule: str) -> dict[str, Any]:
     if not revoke_allow_rule(ctl.rt.root, rule):
         raise ValueError("only rules you granted with 'Always allow' can be removed here")
     perms = ctl.rt.permissions
-    perms.allow = [r for r in perms.allow if r.raw != rule]
+    # One copy only: the grant. The same rule written in a config file is a separate source and stays.
+    for i in range(len(perms.allow) - 1, -1, -1):
+        if perms.allow[i].raw == rule:
+            del perms.allow[i]
+            break
     return {"revoked": rule}
 
 

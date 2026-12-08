@@ -86,8 +86,11 @@ class Served:
         self.bench: Workbench | None = None
         if self.opts["projects"]:  # several folders, as `rein web` serves them
 
-            async def factory(path: Path) -> Runtime:
-                return await Runtime.create(cwd=path, provider=FakeProvider([]), start_mcp=False)
+            async def factory(path: Path, pack: str | None = None) -> Runtime:
+                over = {"pack": pack} if pack else None
+                return await Runtime.create(
+                    cwd=path, overrides=over, provider=FakeProvider([]), start_mcp=False
+                )
 
             self.bench = Workbench(self.ctl, factory)
         self.server = WebServer(self.bench or self.ctl)
@@ -412,6 +415,10 @@ def test_slash_palette_filters_and_inserts(page: Any, serve: Any) -> None:
     page.wait_for_selector("#slash:not([hidden])")
     names = page.locator("#slash .slash-name").all_inner_texts()
     assert "/compact" in names and "/triage" in names  # rein's own and the pack's
+    page.fill("#input", "/mode")
+    page.wait_for_function(
+        "() => document.querySelector('#slash .slash-item.on .slash-name')?.textContent === '/mode'"
+    )
     page.fill("#input", "/tri")
     page.wait_for_function("() => document.querySelectorAll('#slash .slash-name').length === 1")
     page.press("#input", "Tab")

@@ -721,13 +721,18 @@
     { name: "effort", description: "Set the effort [low … max]", origin: "rein" },
     { name: "mode", description: "Set the permission mode [default, accept-edits, plan, bypass]", origin: "rein" },
   ];
-  const slash = { items: [], index: 0 };
+  const slash = { items: [], index: 0, q: null };
   function updateSlash() {
     const box = $("slash");
     const m = input.value.match(/^\/([\w-]*)$/);
-    if (!m) { box.hidden = true; slash.items = []; return; }
+    if (!m) { box.hidden = true; slash.items = []; slash.q = null; return; }
     const q = m[1].toLowerCase();
-    slash.items = [...(S.templates || []), ...BUILTIN_COMMANDS].filter((c) => c.name.startsWith(q)).slice(0, 8);
+    if (q !== slash.q) { slash.q = q; slash.index = 0; } // a new query starts at its best match
+    // an exact name first (/mode must not pick /model), then the rest in order
+    slash.items = [...(S.templates || []), ...BUILTIN_COMMANDS]
+      .filter((c) => c.name.startsWith(q))
+      .sort((a, b) => (b.name === q) - (a.name === q))
+      .slice(0, 8);
     slash.index = Math.min(slash.index, Math.max(0, slash.items.length - 1));
     box.hidden = !slash.items.length;
     box.replaceChildren(...slash.items.map((c, i) => {
@@ -838,7 +843,11 @@
         updateSlash();
         return;
       }
-      if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey && !e.isComposing) {
+      const typed = slash.items[slash.index] && input.value === `/${slash.items[slash.index].name}`;
+      if (e.key === "Enter" && typed && !e.shiftKey && !e.isComposing) {
+        $("slash").hidden = true; // the whole command is typed: Enter sends it (falls through to submit)
+        slash.items = [];
+      } else if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
         pickSlash(slash.index);
         return;

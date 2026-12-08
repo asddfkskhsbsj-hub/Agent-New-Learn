@@ -12,14 +12,19 @@ starters = [
 ]
 
 [permissions]
-# Changes still ask before they run; these never run from here at all.
+# Anything that isn't read-only asks before it runs. On top of that, these spellings of the most destructive
+# commands are refused outright, even in bypass mode. Rules match command prefixes, so this is a best-effort
+# list (e.g. `kubectl -n x delete namespace y` is not covered): it is not a sandbox, and bypass mode doesn't
+# belong on a production host.
 deny = [
-  "bash(mkfs:*)",
-  "bash(shutdown:*)",
-  "bash(reboot:*)",
-  "bash(poweroff:*)",
-  "bash(kubectl delete namespace:*)",
-  "bash(kubectl delete ns:*)",
+  "bash(mkfs*)", "bash(sudo mkfs*)", "bash(/sbin/mkfs*)", "bash(/usr/sbin/mkfs*)",
+  "bash(shutdown:*)", "bash(reboot:*)", "bash(poweroff:*)", "bash(halt:*)",
+  "bash(sudo shutdown:*)", "bash(sudo reboot:*)", "bash(sudo poweroff:*)", "bash(sudo halt:*)",
+  "bash(/sbin/shutdown:*)", "bash(/sbin/reboot:*)", "bash(/sbin/poweroff:*)", "bash(/sbin/halt:*)",
+  "bash(/usr/sbin/shutdown:*)", "bash(/usr/sbin/reboot:*)", "bash(/usr/sbin/poweroff:*)",
+  "bash(systemctl reboot:*)", "bash(systemctl poweroff:*)", "bash(systemctl halt:*)",
+  "bash(sudo systemctl reboot:*)", "bash(sudo systemctl poweroff:*)", "bash(sudo systemctl halt:*)",
+  "bash(kubectl delete namespace*)", "bash(kubectl delete ns:*)", "bash(kubectl delete ns/*)",
 ]
 
 [[prompts]]
