@@ -260,6 +260,8 @@ async def test_projects_switch_rebuild_on_pack_change_and_need_confirmation_to_t
     assert bench.active is first  # reused, not rebuilt
     await bench.set_pack("finance")
     assert bench.active is not first and bench.active.rt.pack.name == "finance"
+    shown = {p["path"]: p for p in bench.projects_state()}[str(project.resolve())]
+    assert shown["pack"] == "finance" and shown["running_pack"] == "finance"  # what the cards show
     assert projects.get(project).pack == "finance"
     with pytest.raises(ValueError):
         await bench.set_pack("nope")

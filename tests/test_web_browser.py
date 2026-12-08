@@ -1,4 +1,5 @@
-"""rein web in a real browser: connecting, approvals, a dropped stream, paged replay, streaming.
+"""rein web in a real browser: connecting, approvals, a dropped stream, paged replay, streaming, and the
+workbench around the chat (views, the activity panel, settings, the slash palette, projects).
 
 Chromium drives the page through Playwright while the server runs on its own event-loop thread with a
 scripted model. These run when REIN_BROWSER_TESTS=1 (CI's browser job): `pip install -e ".[dev,browser]"`,
@@ -21,6 +22,7 @@ from rein.llm.fake import FakeProvider, text, tool
 from rein.runtime import Runtime
 from rein.web.controller import WebController
 from rein.web.server import WebServer
+from rein.web.workbench import Workbench
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("REIN_BROWSER_TESTS") != "1", reason="browser tests run with REIN_BROWSER_TESTS=1"
@@ -32,8 +34,17 @@ class Served:
     """rein web on a thread of its own, so the test's synchronous browser calls can wait on it."""
 
     def __init__(
-        self, project: Path, script: list[Any], *, turns: int = 0, chunk: int = 16, delay: float = 0.0
+        self,
+        project: Path,
+        script: list[Any],
+        *,
+        turns: int = 0,
+        chunk: int = 16,
+        delay: float = 0.0,
+        pack: str | None = None,
+        projects: bool = False,
     ):
+        self.opts: dict[str, Any] = {"pack": pack, "projects": projects}
         self.loop = asyncio.new_event_loop()
         started = threading.Event()
         self.error: BaseException | None = None
@@ -57,7 +68,10 @@ class Served:
 
     async def _start(self, project: Path, script: list[Any], turns: int, chunk: int, delay: float) -> None:
         provider = FakeProvider(script, chunk=chunk, delay=delay)
-        self.rt = await Runtime.create(cwd=project, provider=provider, persist=True, start_mcp=False)
+        overrides = {"pack": self.opts["pack"]} if self.opts["pack"] else None
+        self.rt = await Runtime.create(
+            cwd=project, overrides=overrides, provider=provider, persist=True, start_mcp=False
+        )
         session = None
         if turns:
             session = self.rt.new_session()
@@ -69,7 +83,14 @@ class Served:
                     session, {"role": "assistant", "content": [{"type": "text", "text": f"answer {i}"}]}
                 )
         self.ctl = WebController(self.rt, session)
-        self.server = WebServer(self.ctl)
+        self.bench: Workbench | None = None
+        if self.opts["projects"]:  # several folders, as `rein web` serves them
+
+            async def factory(path: Path) -> Runtime:
+                return await Runtime.create(cwd=path, provider=FakeProvider([]), start_mcp=False)
+
+            self.bench = Workbench(self.ctl, factory)
+        self.server = WebServer(self.bench or self.ctl)
         await self.server.start()
         self.url = self.server.url
 
@@ -84,6 +105,8 @@ class Served:
     def close(self) -> None:
         async def stop() -> None:
             await self.server.aclose()
+            if self.bench is not None:
+                await self.bench.aclose()
             await self.ctl.aclose()
             await self.rt.aclose()
 
@@ -254,3 +277,162 @@ def test_a_huge_open_code_block_costs_what_arrives(page: Any, serve: Any) -> Non
     assert ms >= 0, "the code box lost text"
     # ~25 ms here; re-parsing the open tail on each render (the earlier way) took ~25,000 ms.
     assert ms < 2000, f"20,000 renders of a growing 1 MB code block took {ms:.0f} ms"
+
+
+# ---------------------------------------------------------------------------- the workbench
+
+
+def open_panel(page: Any, tab: str) -> None:
+    if page.locator(".app.with-panel").count() == 0:
+        page.click("#panel-toggle")
+    page.click(f'.panel-tabs .tab:has-text("{tab}")')
+
+
+def test_ops_incident_board_and_a_subagents_transcript(page: Any, serve: Any) -> None:
+    s = serve(
+        [
+            [text("Opening it."), tool("incident", action="open", title="API down", severity="sev1")],
+            [tool("task", description="scan the logs", prompt="Look for errors in the logs.")],
+            [text("Nothing odd in the logs.")],  # the sub-agent's answer
+            [text("Done looking.")],
+        ],
+        pack="ops",
+    )
+    page.goto(s.url)
+    page.wait_for_selector("#starters button")  # the pack's starters on an empty chat
+    send(page, "the api is down")
+    page.wait_for_selector("text=Done looking.")
+    idle(page)
+    page.wait_for_selector("#incident-chip:not([hidden])")
+    assert "SEV1" in page.inner_text("#incident-chip").upper()
+    open_panel(page, "Incident")
+    page.wait_for_selector('.panel-body >> text="API down"')
+    open_panel(page, "Agents")
+    page.click('.panel-body .list-row:has-text("scan the logs")')
+    page.wait_for_selector(".panel-body >> text=Nothing odd in the logs.")
+    page.click('.panel-body >> text="All sub-agents"')
+    page.wait_for_selector('.panel-body .list-row:has-text("scan the logs")')
+    # the chat's own link to the transcript opens the same view
+    page.evaluate("document.querySelector('.sub-open').click()")
+    page.wait_for_selector(".panel-body >> text=Nothing odd in the logs.")
+    open_panel(page, "Audit")
+    page.wait_for_selector(".panel-body .audit-row")
+    audit = page.inner_text(".panel-body")
+    assert "incident(open" in audit and "task(" in audit  # both calls recorded with their decision
+
+
+def test_panel_tabs_show_context_changes_and_environment(page: Any, serve: Any, project: Path) -> None:
+    (project / "notes.txt").write_text("alpha\n")
+    s = serve(
+        [
+            [tool("read_file", path="notes.txt")],
+            [tool("edit_file", path="notes.txt", old_string="alpha", new_string="beta")],
+            [text("Edited.")],
+        ]
+    )
+    page.goto(s.url)
+    send(page, "change it")
+    page.wait_for_selector(".ask .btn.primary")
+    page.click(".ask .btn.primary")
+    page.wait_for_selector("text=Edited.")
+    idle(page)
+    open_panel(page, "Context")
+    page.wait_for_selector(".panel-body .meter-head")
+    assert "tokens" in page.inner_text(".panel-body .meter-head")
+    open_panel(page, "Changes")
+    page.wait_for_selector(".panel-body >> text=notes.txt")
+    diff = page.inner_text(".panel-body").replace(" ", "")
+    assert "-alpha" in diff and "+beta" in diff
+    open_panel(page, "Environment")
+    page.wait_for_selector('.panel-body button:has-text("Trust this project")')
+    assert str(project.resolve()) in page.inner_text(".panel-body")
+    assert page.locator('.panel-tabs .tab:has-text("Incident")').count() == 0  # no ops pack here
+
+
+def test_views_library_artifacts_projects_and_plugins(page: Any, serve: Any, project: Path) -> None:
+    (project / "config").mkdir()
+    (project / "config" / "app.toml").write_text('name = "shop"\n')
+    (project / ".env").write_text("A=1\n")
+    s = serve([])
+    page.goto(s.url)
+    page.wait_for_selector("#model-btn span")
+    page.click('.side-nav [data-view="library"]')
+    page.click('.split-list .list-row:has-text("config")')
+    page.click('.split-list .list-row:has-text("app.toml")')
+    page.wait_for_selector('.split-preview >> text=name = "shop"')
+    assert page.locator("#chat").is_hidden()
+    page.click('.side-nav [data-view="library"]')
+    secret = page.locator('.split-list .list-row:has-text(".env")')
+    assert secret.is_disabled()  # listed, never previewed or attached
+    page.click('.side-nav [data-view="artifacts"]')
+    page.wait_for_selector('.view-label:has-text("Artifacts")')
+    page.click('.side-nav [data-view="projects"]')
+    page.wait_for_selector(f'.project-card:has-text("{project.name}")')
+    page.click('.side-nav [data-view="plugins"]')
+    for title in ("Ops troubleshooting", "Finance analysis", "Healthcare data", "No domain pack"):
+        page.wait_for_selector(f'.pack-card:has-text("{title}")')
+    page.click("#new-chat")
+    page.wait_for_selector("#chat:not([hidden])")
+
+
+def test_settings_save_instructions_memory_and_mode(page: Any, serve: Any, rein_home: Path) -> None:
+    s = serve([])
+    page.goto(s.url)
+    page.wait_for_selector("#model-btn span")
+    page.click("#settings-btn")
+    page.wait_for_selector("dialog#settings[open]")
+    page.click('dialog#settings .seg button:has-text("Dark")')
+    assert page.evaluate("document.documentElement.dataset.theme") == "dark"
+    page.click('#settings-nav button:has-text("Instructions")')
+    page.fill("dialog#settings textarea", "Answer in British English.")
+    page.click('dialog#settings button:has-text("Save")')
+    page.wait_for_selector("#toast:has-text('Saved')")
+    assert (rein_home / "AGENTS.md").read_text().strip() == "Answer in British English."
+    page.click('#settings-nav button:has-text("Memory")')
+    page.fill('dialog#settings input[aria-label="New memory"]', "The staging database is db-stg-2.")
+    page.click('dialog#settings button:has-text("Remember")')
+    row = 'dialog#settings .kv-row:has-text("db-stg-2")'
+    page.wait_for_selector(row)
+    page.click(f'{row} button[aria-label="Forget this memory"]')
+    page.wait_for_selector(row, state="detached")
+    page.click('#settings-nav button:has-text("Usage")')
+    page.wait_for_selector("dialog#settings >> text=Model calls")
+    page.click('#settings-nav button:has-text("Permissions")')
+    page.click('dialog#settings .seg button:has-text("Plan only")')
+    page.wait_for_selector('#mode[data-mode="plan"]')
+    page.keyboard.press("Escape")
+    page.wait_for_selector("dialog#settings", state="hidden")
+
+
+def test_slash_palette_filters_and_inserts(page: Any, serve: Any) -> None:
+    s = serve([], pack="ops")
+    page.goto(s.url)
+    page.wait_for_selector("#model-btn span")
+    page.fill("#input", "/")
+    page.wait_for_selector("#slash:not([hidden])")
+    names = page.locator("#slash .slash-name").all_inner_texts()
+    assert "/compact" in names and "/triage" in names  # rein's own and the pack's
+    page.fill("#input", "/tri")
+    page.wait_for_function("() => document.querySelectorAll('#slash .slash-name').length === 1")
+    page.press("#input", "Tab")
+    assert page.input_value("#input").startswith("/triage")
+    page.fill("#input", "/")
+    page.wait_for_selector("#slash:not([hidden])")
+    page.press("#input", "Escape")
+    page.wait_for_selector("#slash", state="hidden")
+
+
+def test_switching_projects_moves_the_page(page: Any, serve: Any, project: Path, tmp_path: Path) -> None:
+    other = tmp_path / "other"
+    (other / ".git").mkdir(parents=True)
+    s = serve([], projects=True)
+    page.goto(s.url)
+    page.wait_for_selector("#model-btn span")
+    page.click("#project-btn")
+    page.fill("#project-menu input", str(other))
+    page.click('#project-menu button:has-text("Add")')
+    page.wait_for_selector('#project-name:text-is("other")')
+    page.click('.side-nav [data-view="projects"]')
+    page.wait_for_selector('.project-card.on:has-text("other")')
+    page.click(f'.project-card:has-text("{project.name}") button:has-text("Open")')
+    page.wait_for_selector(f'#project-name:text-is("{project.name}")')

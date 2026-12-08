@@ -68,11 +68,13 @@ class Workbench:
         out = []
         for p in listed:
             c = self.controllers.get(p.path)
+            running = c.rt.pack.spec.name if c is not None and c.rt.pack is not None else None
             out.append(
                 {
                     "path": p.path,
                     "name": p.name,
                     "pack": p.pack,
+                    "running_pack": running if c is not None else p.pack,
                     "active": p.path == active,
                     "open": c is not None,
                     "busy": bool(c and c.busy),

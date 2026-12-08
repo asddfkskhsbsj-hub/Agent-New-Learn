@@ -420,3 +420,59 @@ The UI is an inline REPL, so the terminal's scrollback remains the transcript.
   in `ProviderRouter.backend`; `FakeProvider` is a complete small example.
 - **Models**: `[models."<id>"]` adds or corrects catalog entries (limits, prices, vision) without code.
 - **Frontends**: iterate `agent.run(...)` and pass an approver; `cli._headless` is the minimal example.
+
+## 16. Domain packs, redaction and the audit trail
+
+A domain pack (`rein/packs/`) is data, not code: `pack.toml` (validated by `PackSpec`, unknown keys
+rejected), `instructions.md`, `runbooks/*.md` and `prompts/*.md`. `runtime._choose_pack` picks one per
+runtime: `--pack`, then the web project list (`projects.py`), then `pack` in the config or `REIN_PACK`.
+Search order is `~/.rein/packs`, then the built-ins, then a trusted project's `.rein/packs`, and the first
+hit wins, so a repository can add a pack but never swap out one you rely on. A pack that doesn't load is a
+`ConfigError` at startup: running without the redaction or deny rules you asked for would be worse than not
+running.
+
+What a pack contributes enters at the same seams as everything else, which keeps the transcript
+invariants (§3) intact:
+
+- its instructions and runbook index go into `PromptContext.extra` as a `<domain-pack>` block, for the main
+  agent and sub-agents, so they are part of the frozen system prompt. A pack change therefore applies to
+  new sessions only; the web UI rebuilds the project's runtime (only while it is idle) and says so;
+- its tool families are registered in `_build_registry` like any tool; `probe` runs a fixed catalogue of
+  argv lists (validated parameters, `which()` excluding the project directory, a scrubbed environment, a
+  timeout and an output cap) and never a shell;
+- its permission rules are merged into the configured ones (deny still wins);
+- its `redact` kinds and patterns build a `Redactor` (`rein/redact.py`).
+
+The redactor runs in `ToolExecutor._finish`, after a tool has produced its result and before the result
+is spilled to disk or appended, so neither the model, the stored transcript nor a spill file sees the
+original. `@` attachments go through the same redactor. Detectors with a check (card numbers: Luhn; IBANs:
+mod 97; SSNs: impossible numbers excluded) keep false positives down, and every pattern is linear in the
+input (about 0.2 s per MB), so a huge log can't stall a turn.
+
+The audit trail (`core/audit.py`, table `audit_log` from migration v3) gets one row per tool call from the
+same `_finish`: the authorization decision and its reason (allowed by a rule or the classifier, approved
+once or always, denied by the user or a rule, blocked, invalid input), the outcome, a one-line summary,
+and the input after redaction, truncated past 4,000 characters. Writing it is best-effort (a failure is
+logged and the call's result is unaffected): it is an operator's record, not a security boundary.
+
+The incident board lives in `session.state["incident"]` (persisted with the session, outside the
+transcript); the `incident` tool changes it and emits `IncidentUpdated`, which frontends render. Its export
+is a Markdown postmortem under `.rein/incidents/`.
+
+## 17. The web workbench
+
+`rein web` serves a `Workbench`: one `WebController` (and `Runtime`) per open project, one of them
+active. Tabs (SSE streams) belong to the active controller and move with it on a switch, and each gets a
+fresh `Hello`, so a page never mixes two projects. A turn keeps running in a project you switch away from;
+its approvals wait in that controller until you come back. Runtimes the workbench opened close with it.
+
+The views and the activity panel are read-only projections (`web/panels.py`) of state that already
+exists: the session transcript (changes are diffs recomputed from `edit_file` and `write_file` inputs), the
+audit table, the usage table (sub-agent sessions joined to their parent), the memory store, and the
+runtime's tools and pack. The few writes go through the same code as the terminal: saving
+`~/.rein/AGENTS.md`, removing a granted allow rule (`config.revoke_allow_rule`, which re-pins trust),
+adding or deleting a memory, and changing a project's pack or trust (trust needs an explicit
+`"confirm": "trust"` in the request). File views resolve paths inside the project root only and refuse
+binaries and files that look like they hold secrets. The page builds its DOM from text nodes (no
+`innerHTML`) under a CSP that allows only its own scripts and styles, so even inline styles are set
+through the CSSOM.

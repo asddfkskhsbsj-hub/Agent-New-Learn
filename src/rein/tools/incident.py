@@ -255,6 +255,7 @@ def render_postmortem(inc: dict[str, Any]) -> str:
         f"# Postmortem: {inc['title']}",
         "",
         f"**{inc['id']}** · severity {inc['severity']} · {inc['status']} · duration {_duration(inc)}",
+        "",
         f"Opened {_stamp(inc['opened_at'])}"
         + (f" · resolved {_stamp(inc['resolved_at'])}" if inc.get("resolved_at") else ""),
         "",

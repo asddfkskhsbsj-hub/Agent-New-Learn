@@ -30,6 +30,16 @@
     warn: "M10 3.5l7 12.5H3zM10 8.5v3.5M10 14.3v.01",
     spark: "M10 3.5v3M10 13.5v3M3.5 10h3M13.5 10h3M5.4 5.4l2 2M12.6 12.6l2 2M14.6 5.4l-2 2M7.4 12.6l-2 2",
     memory: "M7 4.5h6M5.5 7.5h9a1 1 0 0 1 1 1V15a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1V8.5a1 1 0 0 1 1-1z",
+    pulse: "M3 10.5h3l2-5 3.5 9 2-4h3.5",
+    alert: "M10 3.5l7 12.5H3zM10 8.5v3.5M10 14.3v.01",
+    open: "M8 4.5H5.5A1.5 1.5 0 0 0 4 6v8.5A1.5 1.5 0 0 0 5.5 16H14a1.5 1.5 0 0 0 1.5-1.5V12M11 4h5v5M16 4l-7 7",
+    folder: "M3.5 6.5A1.5 1.5 0 0 1 5 5h3l1.5 1.5H15a1.5 1.5 0 0 1 1.5 1.5v6.5A1.5 1.5 0 0 1 15 16H5a1.5 1.5 0 0 1-1.5-1.5z",
+    trash: "M5 6.5h10M8 6.5V5a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M6.5 6.5l.6 9a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-9",
+    plus: "M10 4.5v11M4.5 10h11",
+    box: "M10 3.5 16 7v6l-6 3.5L4 13V7zM4 7l6 3.5L16 7M10 10.5v6",
+    gear: "M10 7.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6z",
+    up: "M10 15.5v-11m-4.5 4.5L10 4.5l4.5 4.5",
+    back: "M12 5l-5 5 5 5",
   };
   const icon = (name, cls) => {
     const s = document.createElementNS(SVG, "svg");
@@ -134,6 +144,7 @@
     main.classList.toggle("empty", empty);
     $("welcome").hidden = !empty;
     if (!S.pending) input.placeholder = empty ? "How can I help you today?" : "Reply to rein…";
+    $("starters").hidden = !empty || !$("starters").childElementCount;
   }
 
   // append before the working indicator, so it always stays last
@@ -164,6 +175,10 @@
     exit_plan_mode: ["plan", "Presented a plan", "", ""],
     web_search: ["globe", "Searched the web", "", ""],
     web_fetch: ["globe", "Fetched", "page", "pages"],
+    probe: ["pulse", "Ran", "probe", "probes"],
+    log_search: ["search", "Searched the logs", "", ""],
+    incident: ["alert", "Updated the incident board", "", ""],
+    runbook: ["book", "Read", "runbook", "runbooks"],
   };
   const kindOf = (name) => KIND[name] || (name.startsWith("mcp__") ? ["plug", `Used ${name.split("__")[1]}`, "", ""] : ["spark", `Used ${name}`, "", ""]);
 
@@ -386,6 +401,7 @@
       S.asks.clear();
       dirty.clear();
       fillModels(ev.models || []);
+      S.templates = ev.templates || [];
       H.State(ev.state);
       for (const e of ev.events) handle(e);
       S.replaying = false;
@@ -397,6 +413,7 @@
       setEmpty(!thread.childElementCount);
       S.stick = true;
       requestAnimationFrame(follow);
+      emit("hello", ev);
     },
     State(st) {
       S.state = st;
@@ -413,9 +430,7 @@
       $("model-input").value = st.model;
       renderEffort(st);
       renderSessions(st);
-      const name = st.project.split(/[\\/]/).filter(Boolean).pop() || st.project;
-      $("project-name").textContent = name;
-      $("project").title = st.project;
+      renderStarters(st);
       const meta = $("meta");
       const pct = Math.round(st.context * 100);
       const ctx = el("span", pct >= 80 ? "hot" : "", `${pct}% context`);
@@ -423,6 +438,7 @@
       if (st.priced) meta.append(el("span", null, `$${st.cost.toFixed(2)}`));
       if (!st.busy) { hideWorking(); S.activity = ""; }
       updateSend();
+      emit("state", st);
     },
     User(ev) {
       closeProse();
@@ -541,6 +557,21 @@
     },
     Approval: approval,
     ApprovalDone: approvalDone,
+    IncidentUpdated(ev) {
+      if (S.state) S.state.incident = ev.incident && { id: ev.incident.id, title: ev.incident.title, severity: ev.incident.severity, status: ev.incident.status };
+      emit("incident", ev.incident);
+    },
+    SubagentStarted(ev) {
+      const t = S.tools.get(ev.parent_id);
+      if (t && !t.body.querySelector(".sub-open")) {
+        const b = el("button", "link-btn sub-open");
+        b.type = "button";
+        b.append(icon("open"), el("span", null, "Open the sub-agent's transcript"));
+        b.addEventListener("click", () => emit("open-subagent", ev.session_id));
+        t.body.prepend(b);
+      }
+      if (!S.replaying) emit("subagent", ev);
+    },
     TurnEnded(ev) {
       const t = S.turn;
       closeProse();
@@ -569,6 +600,27 @@
     const fn = H[ev.type];
     if (fn) fn(ev);
     if (!S.replaying) follow();
+    if (!S.replaying && (ev.type === "ToolCallFinished" || ev.type === "TurnEnded")) emit("activity", ev);
+  }
+
+  // views.js listens: "hello", "state", "incident", "subagent", "open-subagent", "activity"
+  const listeners = {};
+  function emit(type, data) {
+    for (const fn of listeners[type] || []) {
+      try { fn(data); } catch (err) { console.error("rein: listener failed", err); }
+    }
+  }
+
+  // Renders stored events (a sub-agent's transcript) into `container` with the chat's own handlers.
+  function replayInto(container, events) {
+    const saved = { root: S.root, turn: S.turn, pending: S.pending };
+    Object.assign(S, { root: container, turn: null, replaying: true });
+    try {
+      for (const e of events) handle(e);
+      closeProse();
+    } finally {
+      Object.assign(S, saved, { replaying: false });
+    }
   }
 
   // ------------------------------------------------------------------ earlier turns
@@ -642,6 +694,60 @@
       }));
     }
     for (const b of seg.children) b.setAttribute("aria-checked", String(b.textContent === st.effort));
+  }
+
+  function renderStarters(st) {
+    const box = $("starters");
+    const list = (st.pack && st.pack.starters) || [];
+    const key = st.pack ? st.pack.name : "";
+    if (box.dataset.pack !== key) {
+      box.dataset.pack = key;
+      box.replaceChildren();
+    }
+    box.hidden = !list.length || !main.classList.contains("empty");
+    if (!list.length || box.childElementCount) return;
+    box.replaceChildren(...list.slice(0, 3).map((t) => {
+      const b = el("button", "starter", t);
+      b.type = "button";
+      b.addEventListener("click", () => { input.value = t; autosize(); input.focus(); });
+      return b;
+    }));
+  }
+
+  const BUILTIN_COMMANDS = [
+    { name: "new", description: "Start a new chat", origin: "rein" },
+    { name: "compact", description: "Summarize the conversation to free context [focus]", origin: "rein" },
+    { name: "model", description: "Switch the model [id]", origin: "rein" },
+    { name: "effort", description: "Set the effort [low … max]", origin: "rein" },
+    { name: "mode", description: "Set the permission mode [default, accept-edits, plan, bypass]", origin: "rein" },
+  ];
+  const slash = { items: [], index: 0 };
+  function updateSlash() {
+    const box = $("slash");
+    const m = input.value.match(/^\/([\w-]*)$/);
+    if (!m) { box.hidden = true; slash.items = []; return; }
+    const q = m[1].toLowerCase();
+    slash.items = [...(S.templates || []), ...BUILTIN_COMMANDS].filter((c) => c.name.startsWith(q)).slice(0, 8);
+    slash.index = Math.min(slash.index, Math.max(0, slash.items.length - 1));
+    box.hidden = !slash.items.length;
+    box.replaceChildren(...slash.items.map((c, i) => {
+      const row = el("button", `slash-item${i === slash.index ? " on" : ""}`);
+      row.type = "button";
+      row.setAttribute("role", "option");
+      row.setAttribute("aria-selected", String(i === slash.index));
+      row.append(el("span", "slash-name", `/${c.name}`), el("span", "slash-desc", c.description), el("span", "slash-origin", c.origin));
+      row.addEventListener("mousedown", (e) => { e.preventDefault(); pickSlash(i); });
+      return row;
+    }));
+  }
+  function pickSlash(i) {
+    const c = slash.items[i];
+    if (!c) return;
+    input.value = `/${c.name} `;
+    $("slash").hidden = true;
+    slash.items = [];
+    autosize();
+    input.focus();
   }
 
   function fillModels(models) {
@@ -722,8 +828,22 @@
   }
 
   $("composer").addEventListener("submit", (e) => { e.preventDefault(); submit(); });
-  input.addEventListener("input", () => { autosize(); sessionStorage.setItem("rein-draft", input.value); });
+  input.addEventListener("input", () => { autosize(); updateSlash(); sessionStorage.setItem("rein-draft", input.value); });
+  input.addEventListener("blur", () => setTimeout(() => ($("slash").hidden = true), 120));
   input.addEventListener("keydown", (e) => {
+    if (slash.items.length && !$("slash").hidden) {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        slash.index = (slash.index + (e.key === "ArrowDown" ? 1 : slash.items.length - 1)) % slash.items.length;
+        updateSlash();
+        return;
+      }
+      if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        pickSlash(slash.index);
+        return;
+      }
+    }
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       submit();
@@ -791,6 +911,8 @@
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      if (!$("slash").hidden) { $("slash").hidden = true; slash.items = []; return; }
+      if (document.querySelector("dialog[open]")) return; // the dialog closes itself
       if (!pop.hidden) return closePop();
       if (app.classList.contains("drawer")) return closeDrawer();
       if (e.isComposing) return;
@@ -829,6 +951,28 @@
       }, 1500);
     };
   }
+
+  window.reinApp = Object.freeze({
+    api,
+    el,
+    icon,
+    toast,
+    md,
+    codeBlock,
+    fmtSecs,
+    fmtTokens,
+    replayInto,
+    state: () => S.state,
+    on(type, fn) { (listeners[type] ||= []).push(fn); },
+    insert(text) {
+      input.value = input.value ? `${input.value.replace(/\s*$/, "")} ${text} ` : `${text} `;
+      autosize();
+      input.focus();
+    },
+    showChat() { emit("show-chat"); },
+    closeDrawer,
+    narrow,
+  });
 
   input.value = sessionStorage.getItem("rein-draft") || "";
   autosize();
