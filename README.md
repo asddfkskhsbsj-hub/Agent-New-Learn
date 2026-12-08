@@ -333,8 +333,10 @@ brand's prefix and length plus the Luhn digit), `iban` (mod-97), `ssn`, `email`,
 keys and tokens of common services, private keys also when cut off, passwords in URLs, `Bearer` tokens,
 `--password` values) and `assignments` (`password=...`, `PGPASSWORD=...`, `"api_key": "..."`; values that
 look like code, such as `api_key=None` or `password = os.environ.get(...)`, are left alone so source files
-stay intact). Packs can add their own patterns, and `images = "withhold"` (the finance and healthcare packs)
-keeps images and PDFs from the model, since patterns can't check them. Every detector runs in linear time
+stay intact). Packs can add their own patterns (checked when the pack loads: a pattern that can backtrack badly, such as
+`(a+)+` or `\w+\w+x`, is refused with the reason), and `images = "withhold"` (the finance and healthcare packs)
+keeps images and PDFs from the model, since patterns can't check them; where a pack keeps them, an
+attached image is marked "not redacted". Every detector runs in linear time
 (the tests time each one on hostile input). It is pattern matching, a safety net rather than a guarantee:
 data the patterns don't recognize gets through, and a 16-digit identifier that looks like a card number is
 redacted.
@@ -621,8 +623,10 @@ model and an async `run`) and registering them on `runtime.registry` before crea
   data it doesn't recognize. The ops pack's probes call the usual system tools (`df`, `ss`, `systemctl`,
   `journalctl`, `docker`, `kubectl`, ...) and say so when one isn't installed. Probes of loopback addresses
   run without asking, so the agent can query local admin endpoints (`kubectl proxy`, a Docker TCP socket)
-  if they are open. `log_search` runs the model's regular expression in a worker thread; Python can't
-  interrupt a pathological one, so an interrupt returns at once but that thread may keep working.
+  if they are open. `log_search` refuses a pattern that can backtrack badly (the same check as pack
+  patterns: no nested or alternated repetition, at most two open-ended ones, and a timing probe on hostile
+  input) and matches at most 8,192 characters of a line; Python's `re` still can't be interrupted, so the
+  check, not a deadline, is what bounds a search.
 - Single-user by design: no accounts, billing, tenant isolation, OAuth client for protected MCP servers, provenance tracking
   of retrieved text, spend ceiling, dependency lockfile or task-level evaluation suite.
 - Windows runs natively, with two requirements: the `bash` tool uses **Git Bash** (install Git for Windows, or

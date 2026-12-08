@@ -521,3 +521,76 @@ async def test_a_large_result_is_redacted_off_the_loop_and_in_its_spill_file(
         list((project / ".rein" / "outputs").glob("*")) if (project / ".rein" / "outputs").exists() else []
     )
     assert all("hunter2hunter2" not in f.read_text() for f in spilled)
+
+
+# ---------------------------------------------------------------------------- regular expressions from outside
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [r"(a+)+$", r"(a|ab)*c", r"(\w)\1", r"(?=a+)b", r"\w+\w+x", r"\d+\d+z", r".*a.*b.*c", r"(?:x+y?)+"],
+)
+def test_unsafe_patterns_are_refused_quickly(pattern: str) -> None:
+    import time
+
+    from rein.regexsafe import check
+
+    t0 = time.perf_counter()
+    with pytest.raises(ValueError, match="unsafe regular expression"):
+        check(pattern)
+    assert time.perf_counter() - t0 < 5  # refused without running the pattern for minutes
+
+
+def test_ordinary_patterns_and_the_builtin_packs_pass() -> None:
+    from rein.packs import resolve_pack
+    from rein.regexsafe import check
+
+    for pattern in (r"MID-(?P<v>[0-9]{8})", r"(?i)error.*timeout", r"\bERROR\b", r"(?:foo|bar)\s+\d{1,5}"):
+        check(pattern)
+    for name in ("ops", "finance", "healthcare"):  # their patterns go through the same validator
+        assert resolve_pack(name, None, trusted=False) is not None
+
+
+def test_a_pack_with_an_unsafe_redaction_pattern_does_not_load(tmp_path: Path) -> None:
+    from rein.packs import load_pack
+
+    d = tmp_path / "bad"
+    d.mkdir()
+    (d / "pack.toml").write_text(
+        'name = "bad"\ntitle = "Bad"\nredact_patterns = [{ name = "x", regex = "(a+)+$" }]\n'
+    )
+    with pytest.raises(ValueError, match="unsafe"):
+        load_pack(d, "user")
+
+
+async def test_log_search_refuses_an_unsafe_pattern(make_runtime: Any, project: Path) -> None:
+    (project / "app.log").write_text("a" * 5000 + "\n")
+    rt = await make_runtime(overrides={"pack": "ops"})
+    res = await ops.LogSearch().run(LogSearchInput(path="app.log", pattern="(a+)+$", level="any"), _ctx(rt))
+    assert res.is_error and "unsafe" in str(res.content)
+
+
+async def test_audit_reason_and_summary_are_redacted_too(make_runtime: Any, project: Path) -> None:
+    odd_path = "DATABASE_PASSWORD=hunter2hunter2.txt"
+    rt = await make_runtime([[tool("read_file", path=odd_path)], [text("ok")]], overrides={"pack": "ops"})
+    session = rt.new_session()
+    evs = await collect(rt.agent_for(session, approver=Approvals()).run("go"))
+    assert "hunter2hunter2" not in json.dumps(rt.audit.entries(session_ids=[session.id]))
+    finished = [e for e in evs if isinstance(e, E.ToolCallFinished)]
+    assert finished and all("hunter2hunter2" not in e.summary for e in finished)
+
+
+async def test_an_image_the_pack_keeps_is_reported_as_not_redacted(make_runtime: Any, project: Path) -> None:
+    from rein.mentions import expand_mentions
+
+    (project / "graph.png").write_bytes(PNG)
+    rt = await make_runtime(overrides={"pack": "ops"})
+    _, notes = expand_mentions(
+        "see @graph.png",
+        root=project,
+        cwd=project,
+        settings=rt.settings,
+        files=FileTracker(),
+        redactor=rt.attachment_redactor,
+    )
+    assert notes[0].level == "warn" and "not redacted" in notes[0].text

@@ -253,6 +253,8 @@ class ToolExecutor:
                 res.display, c_display = self.redactor.value(res.display)
                 c_preview += c_display
             counts += Counter({k: v for k, v in c_preview.items() if k not in counts})
+            # the summary is shown and stored too (an error's summary is its message's first line)
+            res.summary = self.redactor.text(res.summary)[0] if res.summary else res.summary
             if counts:
                 redacted = describe(counts)
                 res.summary = f"{res.summary or ('error' if res.is_error else 'done')} · redacted {redacted}"
@@ -291,13 +293,16 @@ class ToolExecutor:
         elapsed: float,
         redacted: str,
     ) -> None:
-        """One audit row; the input and label are redacted value by value (a command can carry a token)."""
+        """One audit row; every free-text field is redacted (a command can carry a token), the input value
+        by value."""
         if self.audit is None:
             return
         entry_input = raw if isinstance(raw, dict) else {"input": raw}
         if self.redactor is not None:
             entry_input, _ = self.redactor.value(entry_input)
             label = self.redactor.text(label)[0] if label else label
+            reason = self.redactor.text(reason)[0] if reason else reason
+            summary = self.redactor.text(summary)[0] if summary else summary
         try:
             self.audit(
                 {

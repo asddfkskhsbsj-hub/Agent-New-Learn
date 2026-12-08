@@ -33,6 +33,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
+from rein import regexsafe
 from rein.core.permissions import Decision, PermissionCheck
 from rein.paths import display_path, is_within
 from rein.procutil import group_kwargs, kill_tree, scrub_env, which
@@ -441,6 +442,7 @@ _NORMALIZE = [
     (re.compile(r"\d+(?:\.\d+)?"), "#"),
 ]
 READ_TAIL = 20 * 1024 * 1024  # bytes read from the end of each file
+MATCH_LINE_MAX = 8192  # characters of each line the pattern is tried on
 GZ_MAX = 512 * 1024 * 1024  # stop inflating a .gz past this (its tail is then the tail of what was read)
 
 
@@ -555,7 +557,8 @@ class LogSearch(Tool):
 
     async def run(self, args: LogSearchInput, ctx: ToolContext) -> ToolResult:
         try:
-            rx = re.compile(args.pattern, re.I) if args.pattern else None
+            # the model's pattern runs in a thread that can't be stopped: refuse what can backtrack
+            rx = regexsafe.check(args.pattern, re.I) if args.pattern else None
             window = _since(args.since)[1] if args.since else None
         except (re.error, ValueError) as e:
             return error(f"log_search: {e}", summary="invalid parameters")
@@ -604,7 +607,7 @@ class LogSearch(Tool):
                 scanned += 1
                 if level is not None and not level.search(line):
                     continue
-                if rx is not None and not rx.search(line):
+                if rx is not None and not rx.search(line[:MATCH_LINE_MAX]):
                     continue
                 ts = _parse_ts(line, year)
                 if cutoff is not None:

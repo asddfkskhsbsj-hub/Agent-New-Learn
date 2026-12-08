@@ -62,10 +62,11 @@ class RedactPattern(_Strict):
     @field_validator("regex")
     @classmethod
     def _compiles(cls, v: str) -> str:
-        try:  # (re.error isn't a ValueError: let pydantic report it like any other mistake)
-            re.compile(v)
-        except re.error as e:
-            raise ValueError(f"invalid regex: {e}") from e
+        # It runs on every tool result automatically, so it must be safe, not only valid: regexsafe refuses
+        # patterns that backtrack exponentially or are slow on long repetitive input (ValueError).
+        from rein.regexsafe import check
+
+        check(v)
         return v
 
 

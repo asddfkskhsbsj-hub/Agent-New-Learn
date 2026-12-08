@@ -66,6 +66,11 @@ def expand_mentions(
                 block = {**block, "text": cleaned}
                 if note is not None:
                     note = Note(note.level, f"{note.text} · redacted {describe(counts)}")
+        elif block is not None and redactor and block.get("type") in ("image", "document"):
+            # sent as is (the pack keeps images): say so rather than imply redaction covered it
+            note = Note(
+                "warn", f"{note.text if note else raw} · not redacted: images and PDFs can't be checked"
+            )
         if block is not None:
             attached.append(block)
         if note is not None:

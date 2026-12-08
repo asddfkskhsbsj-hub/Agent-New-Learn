@@ -467,6 +467,15 @@ treated as a secret, so a source file reads the same with or without the pack. `
 times every detector on hostile input. All of them together take about 0.4 s per MB of ordinary log, so a
 result over 64 KB is redacted in a worker thread rather than on the event loop.
 
+Regular expressions that come from outside rein, a pack's `redact_patterns` and the model's `log_search`
+pattern, go through `rein/regexsafe.py` first, because Python's `re` backtracks and can't be interrupted
+(cancelling `to_thread` doesn't stop the thread). It refuses backreferences, repetition inside repetition,
+alternation inside an unbounded repetition and unbounded repetition inside a lookaround (the exponential
+cases) and more than two open-ended repetitions (bounding the rest at cubic), then times the pattern on
+hostile inputs of growing length and stops at the first slow one, so a bad pattern is refused in well
+under a second. The audit's free-text fields (label, reason, summary) and the summary the UI shows are
+redacted like the rest.
+
 The audit trail (`core/audit.py`, table `audit_log` from migration v3) gets one row per tool call from the
 same `_finish`: the authorization decision and its reason (allowed by a rule or the classifier, approved
 once or always, denied by the user or a rule, blocked, invalid input), the outcome, a one-line summary,

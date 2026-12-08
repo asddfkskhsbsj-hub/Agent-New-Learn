@@ -163,7 +163,9 @@ def _value(text: str, pos: int, key: str) -> Span | None:
         or value.lower() == tail
         or value.lower().endswith(("." + tail, "_" + tail))
         or after in ("(", "[")
-        or _CODE_IDENT.fullmatch(value)
+        # an identifier (os.environ, user_password, dbPassword) is code; with a digit it is more likely a
+        # value (hunter2.txt, s3cr3t_v2)
+        or (_CODE_IDENT.fullmatch(value) and not any(ch.isdigit() for ch in value))
     ):
         return None  # code: self.api_key = api_key, password = os.environ.get(...), api_key=None
     return pos, end
