@@ -309,7 +309,7 @@ rein web --pack ops        # the same in the browser (each other project keeps i
 
 | Pack | For | Adds |
 |---|---|---|
-| `ops` | Production troubleshooting and on-call | `probe`, `log_search`, `incident`, `runbook` tools; 6 runbooks (disk full, service down, HTTP 5xx, crash-looping pods, CPU/memory, TLS/DNS); `/triage`, `/postmortem`, `/health`; refuses common spellings of `mkfs`, `shutdown`/`reboot`/`poweroff` and `kubectl delete namespace` (best-effort prefix rules, not a sandbox); redacts secrets |
+| `ops` | Production troubleshooting and on-call | `probe`, `log_search`, `incident`, `runbook` tools; 6 runbooks (disk full, service down, HTTP 5xx, crash-looping pods, CPU/memory, TLS/DNS); `/triage`, `/postmortem`, `/health`; refuses common spellings of `mkfs`, `shutdown`/`reboot`/`poweroff` and `kubectl delete namespace` (best-effort prefix rules, not a sandbox); redacts secrets; withholds images |
 | `finance` | Reconciliations and variance analysis | Redacts card numbers (brand prefix, length and Luhn checked), IBANs (mod-97), SSNs and secrets; withholds images; a month-end runbook; `/reconcile`, `/variance` |
 | `healthcare` | Working with clinical and patient data | Redacts SSNs, emails, phone numbers, record numbers and dates of birth; withholds images; a de-identification runbook; `/deidentify` |
 
@@ -334,9 +334,11 @@ keys and tokens of common services, private keys also when cut off, passwords in
 `--password` values) and `assignments` (`password=...`, `PGPASSWORD=...`, `"api_key": "..."`; values that
 look like code, such as `api_key=None` or `password = os.environ.get(...)`, are left alone so source files
 stay intact). Packs can add their own patterns (checked when the pack loads: a pattern that can backtrack badly, such as
-`(a+)+` or `\w+\w+x`, is refused with the reason), and `images = "withhold"` (the finance and healthcare packs)
-keeps images and PDFs from the model, since patterns can't check them; where a pack keeps them, an
-attached image is marked "not redacted". Every detector runs in linear time
+`(a+)+`, `(a|aa){0,500}` or `\w+\w+x`, is refused with the reason, and the timing check runs in a separate
+process that is killed at a deadline; each pattern then sees one line of at most 8,192 characters at a time).
+`images = "withhold"`, set by all three built-in packs, keeps images and PDFs from the model, in tool results
+and `@` attachments alike, since patterns can't check them; where only the `redact` setting is used (no
+pack), an attached image is sent and marked "not redacted". Every detector runs in linear time
 (the tests time each one on hostile input). It is pattern matching, a safety net rather than a guarantee:
 data the patterns don't recognize gets through, and a 16-digit identifier that looks like a card number is
 redacted.
@@ -623,10 +625,9 @@ model and an async `run`) and registering them on `runtime.registry` before crea
   data it doesn't recognize. The ops pack's probes call the usual system tools (`df`, `ss`, `systemctl`,
   `journalctl`, `docker`, `kubectl`, ...) and say so when one isn't installed. Probes of loopback addresses
   run without asking, so the agent can query local admin endpoints (`kubectl proxy`, a Docker TCP socket)
-  if they are open. `log_search` refuses a pattern that can backtrack badly (the same check as pack
-  patterns: no nested or alternated repetition, at most two open-ended ones, and a timing probe on hostile
-  input) and matches at most 8,192 characters of a line; Python's `re` still can't be interrupted, so the
-  check, not a deadline, is what bounds a search.
+  if they are open. A `log_search` with a pattern runs in a separate process with a 30-second wall-clock
+  deadline (killed when it passes or the turn is interrupted), after the same checks as pack patterns; that
+  costs each such search a fraction of a second to start a Python process.
 - Single-user by design: no accounts, billing, tenant isolation, OAuth client for protected MCP servers, provenance tracking
   of retrieved text, spend ceiling, dependency lockfile or task-level evaluation suite.
 - Windows runs natively, with two requirements: the `bash` tool uses **Git Bash** (install Git for Windows, or

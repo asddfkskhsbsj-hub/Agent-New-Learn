@@ -4,6 +4,7 @@ description = "Investigate production problems with read-only probes, log cluste
 tools = ["probe", "log_search", "incident", "runbook"]
 redact = ["secrets", "assignments"]  # logs and environment dumps leak tokens
 redact_attachments = true
+images = "withhold"  # a screenshot can show what text redaction would have removed: fail closed
 log_dirs = ["/var/log"]
 starters = [
   "Checkout requests started failing with 502s about 20 minutes ago. Find out why.",

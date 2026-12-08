@@ -443,6 +443,7 @@ _NORMALIZE = [
 ]
 READ_TAIL = 20 * 1024 * 1024  # bytes read from the end of each file
 MATCH_LINE_MAX = 8192  # characters of each line the pattern is tried on
+SEARCH_DEADLINE = 30.0  # seconds a search with the model's own pattern may take, in its worker process
 GZ_MAX = 512 * 1024 * 1024  # stop inflating a .gz past this (its tail is then the tail of what was read)
 
 
@@ -557,8 +558,8 @@ class LogSearch(Tool):
 
     async def run(self, args: LogSearchInput, ctx: ToolContext) -> ToolResult:
         try:
-            # the model's pattern runs in a thread that can't be stopped: refuse what can backtrack
-            rx = regexsafe.check(args.pattern, re.I) if args.pattern else None
+            if args.pattern:  # the structure here (parsing only); measured and run in a killable worker below
+                regexsafe.check(args.pattern, re.I)
             window = _since(args.since)[1] if args.since else None
         except (re.error, ValueError) as e:
             return error(f"log_search: {e}", summary="invalid parameters")
@@ -580,7 +581,24 @@ class LogSearch(Tool):
             files = [target]
         else:
             return error(f"No such file or directory: {args.path}", summary="not found")
-        return await asyncio.to_thread(self._scan, files, rx, args, window, ctx.root)
+        if not args.pattern:  # fixed patterns only: a thread will do
+            return await asyncio.to_thread(self._scan, files, None, args, window, ctx.root)
+        # The model's own pattern runs in a separate process with a wall-clock deadline, killed when the
+        # deadline passes (or the turn is interrupted): Python can't stop a regex inside this process.
+        status, value = await regexsafe.run_async(
+            _search_worker, (files, args.pattern, args, window, ctx.root), SEARCH_DEADLINE
+        )
+        if status == "ok":
+            return value  # type: ignore[no-any-return]
+        if status == "timeout":
+            return error(
+                f"log_search: stopped after {SEARCH_DEADLINE:g} s. Use a simpler pattern, or search fewer or "
+                "smaller files.",
+                summary="stopped at the time limit",
+            )
+        return error(
+            f"log_search: {value}", summary="invalid parameters" if status == "refused" else "failed"
+        )
 
     def _scan(
         self,
@@ -654,6 +672,14 @@ class LogSearch(Tool):
             summary=f"{matched:,} matches, {len(groups)} distinct" + (f", top ×{top}" if top else ""),
             preview="\n".join(out[:12]),
         )
+
+
+def _search_worker(
+    files: list[Path], pattern: str, args: LogSearchInput, window: int | None, root: Path
+) -> ToolResult:
+    """In the worker process: measure the model's pattern, then search with it."""
+    regexsafe.measure(pattern, re.I)  # ValueError (reported as refused) if it is slow on hostile input
+    return LogSearch()._scan(files, re.compile(pattern, re.I), args, window, root)
 
 
 def _tail_lines(path: Path) -> list[str]:

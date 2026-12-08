@@ -62,8 +62,8 @@ class RedactPattern(_Strict):
     @field_validator("regex")
     @classmethod
     def _compiles(cls, v: str) -> str:
-        # It runs on every tool result automatically, so it must be safe, not only valid: regexsafe refuses
-        # patterns that backtrack exponentially or are slow on long repetitive input (ValueError).
+        # It runs on every tool result automatically, so it must be safe, not only valid. Here its structure
+        # (parsing only); load_pack then measures it in a worker process that is killed at a deadline.
         from rein.regexsafe import check
 
         check(v)
@@ -215,6 +215,17 @@ def load_pack(directory: Path, origin: Origin) -> Pack:
     unknown = [k for k in spec.redact if k not in KINDS]
     if unknown:
         raise ValueError(f"unknown redaction kinds {unknown}; known: {', '.join(sorted(KINDS))}")
+    if spec.redact_patterns:  # measured in a worker that is killed at its deadline (never in this process)
+        from rein.regexsafe import validate
+
+        verdicts = validate([p.regex for p in spec.redact_patterns])
+        bad = [
+            f"redact_patterns {p.name}: {verdicts[p.regex]}"
+            for p in spec.redact_patterns
+            if verdicts[p.regex]
+        ]
+        if bad:
+            raise ValueError("; ".join(bad))
     pack = Pack(spec, directory, origin, instructions=_read(directory / "instructions.md").strip())
     for f in _runbook_files(directory / "runbooks"):
         if (rb := parse_runbook(f, f"{spec.name} pack")) is not None:

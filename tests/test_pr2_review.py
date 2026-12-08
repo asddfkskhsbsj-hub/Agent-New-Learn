@@ -159,15 +159,14 @@ PNG = (
 )
 
 
-async def test_privacy_packs_withhold_images_from_results_and_attachments(
-    make_runtime: Any, project: Path
+@pytest.mark.parametrize("pack", ["ops", "finance", "healthcare"])
+async def test_every_builtin_pack_withholds_images_from_results_and_attachments(
+    make_runtime: Any, project: Path, pack: str
 ) -> None:
     from rein.mentions import expand_mentions
 
     (project / "scan.png").write_bytes(PNG)
-    rt = await make_runtime(
-        [[tool("read_file", path="scan.png")], [text("ok")]], overrides={"pack": "finance"}
-    )
+    rt = await make_runtime([[tool("read_file", path="scan.png")], [text("ok")]], overrides={"pack": pack})
     session = rt.new_session()
     await collect(rt.agent_for(session, approver=Approvals()).run("look"))
     model = json.dumps(session.messages)
@@ -177,12 +176,6 @@ async def test_privacy_packs_withhold_images_from_results_and_attachments(
         redactor=rt.attachment_redactor,
     )  # fmt: skip
     assert all(b.get("type") != "image" for b in blocks) and "withholds images" in notes[0].text
-    ops_rt = await make_runtime(overrides={"pack": "ops"})  # the ops pack keeps screenshots
-    blocks, _ = expand_mentions(
-        "see @scan.png", root=project, cwd=project, settings=ops_rt.settings, files=FileTracker(),
-        redactor=ops_rt.attachment_redactor,
-    )  # fmt: skip
-    assert any(b.get("type") == "image" for b in blocks)
 
 
 async def test_untrusted_projects_get_no_runbooks(
@@ -531,17 +524,66 @@ async def test_a_large_result_is_redacted_off_the_loop_and_in_its_spill_file(
 
 @pytest.mark.parametrize(
     "pattern",
-    [r"(a+)+$", r"(a|ab)*c", r"(\w)\1", r"(?=a+)b", r"\w+\w+x", r"\d+\d+z", r".*a.*b.*c", r"(?:x+y?)+"],
+    [r"(a+)+$", r"(a|ab)*c", r"(?:a|aa){0,500}z", r"(\w)\1", r"(?=a+)b", r".*a.*b.*c", r"(?:x+y?)+"],
 )
-def test_unsafe_patterns_are_refused_quickly(pattern: str) -> None:
+def test_unsafe_structures_are_refused_without_matching(pattern: str) -> None:
     import time
 
     from rein.regexsafe import check
 
     t0 = time.perf_counter()
     with pytest.raises(ValueError, match="unsafe regular expression"):
-        check(pattern)
-    assert time.perf_counter() - t0 < 5  # refused without running the pattern for minutes
+        check(pattern)  # parsing only: never runs the pattern, so it can't hang
+    assert time.perf_counter() - t0 < 0.5
+
+
+def test_slow_patterns_are_measured_in_a_worker_and_refused() -> None:
+    import time
+
+    from rein.regexsafe import validate
+
+    t0 = time.perf_counter()
+    verdicts = validate([r"\w+\w+x", r"\d+\d+z", r"MID-(?P<v>[0-9]{8})"])
+    assert "slow" in (verdicts[r"\w+\w+x"] or "") and "slow" in (verdicts[r"\d+\d+z"] or "")
+    assert verdicts[r"MID-(?P<v>[0-9]{8})"] is None
+    assert time.perf_counter() - t0 < 30
+
+
+def test_a_worker_past_its_deadline_is_killed() -> None:
+    import time
+
+    from rein.regexsafe import run_sync
+
+    t0 = time.perf_counter()
+    assert run_sync(time.sleep, (60,), 1.0) == ("timeout", None)
+    assert time.perf_counter() - t0 < 10  # killed at the deadline, not after 60 s
+
+
+async def test_an_async_worker_is_killed_at_its_deadline_or_on_interrupt_and_the_loop_stays_free() -> None:
+    import time
+
+    from rein.regexsafe import run_async
+
+    ticks = 0
+
+    async def ticker() -> None:
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    t = asyncio.create_task(ticker())
+    t0 = time.perf_counter()
+    assert await run_async(time.sleep, (60,), 1.0) == ("timeout", None)
+    assert time.perf_counter() - t0 < 10 and ticks > 20  # the loop kept running meanwhile
+    job = asyncio.create_task(run_async(time.sleep, (60,), 60))
+    await asyncio.sleep(0.5)
+    t0 = time.perf_counter()
+    job.cancel()  # an interrupted turn
+    with pytest.raises(asyncio.CancelledError):
+        await job
+    assert time.perf_counter() - t0 < 10
+    t.cancel()
 
 
 def test_ordinary_patterns_and_the_builtin_packs_pass() -> None:
@@ -549,7 +591,7 @@ def test_ordinary_patterns_and_the_builtin_packs_pass() -> None:
     from rein.regexsafe import check
 
     for pattern in (r"MID-(?P<v>[0-9]{8})", r"(?i)error.*timeout", r"\bERROR\b", r"(?:foo|bar)\s+\d{1,5}"):
-        check(pattern)
+        check(pattern)  # (an alternation outside any repetition is fine)
     for name in ("ops", "finance", "healthcare"):  # their patterns go through the same validator
         assert resolve_pack(name, None, trusted=False) is not None
 
@@ -566,11 +608,21 @@ def test_a_pack_with_an_unsafe_redaction_pattern_does_not_load(tmp_path: Path) -
         load_pack(d, "user")
 
 
-async def test_log_search_refuses_an_unsafe_pattern(make_runtime: Any, project: Path) -> None:
-    (project / "app.log").write_text("a" * 5000 + "\n")
+async def test_log_search_refuses_unsafe_patterns_and_stops_at_its_deadline(
+    make_runtime: Any, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (project / "app.log").write_text("a" * 5000 + "\nERROR disk full\n")
     rt = await make_runtime(overrides={"pack": "ops"})
-    res = await ops.LogSearch().run(LogSearchInput(path="app.log", pattern="(a+)+$", level="any"), _ctx(rt))
-    assert res.is_error and "unsafe" in str(res.content)
+    ctx = _ctx(rt)
+    search = ops.LogSearch()
+    for bad in ("(a+)+$", r"\w+\w+x"):  # refused by structure, and by measurement in the worker
+        res = await search.run(LogSearchInput(path="app.log", pattern=bad, level="any"), ctx)
+        assert res.is_error and "unsafe" in str(res.content), bad
+    ok = await search.run(LogSearchInput(path="app.log", pattern="disk", level="any"), ctx)
+    assert not ok.is_error and "disk full" in str(ok.content)  # a normal pattern runs in the worker
+    monkeypatch.setattr(ops, "SEARCH_DEADLINE", 0.05)
+    late = await search.run(LogSearchInput(path="app.log", pattern="disk", level="any"), ctx)
+    assert late.is_error and "stopped after" in str(late.content)
 
 
 async def test_audit_reason_and_summary_are_redacted_too(make_runtime: Any, project: Path) -> None:
@@ -583,11 +635,13 @@ async def test_audit_reason_and_summary_are_redacted_too(make_runtime: Any, proj
     assert finished and all("hunter2hunter2" not in e.summary for e in finished)
 
 
-async def test_an_image_the_pack_keeps_is_reported_as_not_redacted(make_runtime: Any, project: Path) -> None:
+async def test_an_image_kept_while_redacting_is_reported_as_not_redacted(
+    make_runtime: Any, project: Path
+) -> None:
     from rein.mentions import expand_mentions
 
     (project / "graph.png").write_bytes(PNG)
-    rt = await make_runtime(overrides={"pack": "ops"})
+    rt = await make_runtime(overrides={"redact": ["secrets"]})  # redaction from config, no pack: images kept
     _, notes = expand_mentions(
         "see @graph.png",
         root=project,

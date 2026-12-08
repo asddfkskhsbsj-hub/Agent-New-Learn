@@ -199,6 +199,28 @@ def _regex(pattern: str, check: Callable[[str], bool] | None = None) -> Kind:
     return Kind(find)
 
 
+LINE_MAX = 8192  # characters a pack's own pattern sees at once
+
+
+def _per_line(pattern: str) -> Kind:
+    """A pack's own pattern (checked by rein.regexsafe when the pack loaded), run one line at a time and
+    on at most LINE_MAX characters at once, so its work grows with the text, whatever the pattern."""
+    rx = re.compile(pattern)
+    has_v = "v" in rx.groupindex
+
+    def find(text: str) -> Iterator[Span]:
+        start = 0
+        n = len(text)
+        while start < n:
+            nl = text.find("\n", start, start + LINE_MAX)
+            end = start + LINE_MAX if nl == -1 else nl + 1
+            for m in rx.finditer(text, start, min(end, n)):
+                yield m.span("v") if has_v and m.group("v") is not None else m.span()
+            start = end
+
+    return Kind(find)
+
+
 def _iban(value: str) -> bool:
     s = re.sub(r"[\s-]", "", value).upper()
     if not 15 <= len(s) <= 34:
@@ -277,7 +299,7 @@ class Redactor:
         withhold_images: bool = False,
     ) -> None:
         self.rules: list[tuple[str, Kind]] = [(k, KINDS[k]) for k in dict.fromkeys(kinds) if k in KINDS]
-        self.rules += [(name, _regex(rx)) for name, rx in patterns]
+        self.rules += [(name, _per_line(rx)) for name, rx in patterns]
         self.withhold_images = withhold_images
 
     def __bool__(self) -> bool:

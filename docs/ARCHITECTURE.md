@@ -468,12 +468,23 @@ times every detector on hostile input. All of them together take about 0.4 s per
 result over 64 KB is redacted in a worker thread rather than on the event loop.
 
 Regular expressions that come from outside rein, a pack's `redact_patterns` and the model's `log_search`
-pattern, go through `rein/regexsafe.py` first, because Python's `re` backtracks and can't be interrupted
-(cancelling `to_thread` doesn't stop the thread). It refuses backreferences, repetition inside repetition,
-alternation inside an unbounded repetition and unbounded repetition inside a lookaround (the exponential
-cases) and more than two open-ended repetitions (bounding the rest at cubic), then times the pattern on
-hostile inputs of growing length and stops at the first slow one, so a bad pattern is refused in well
-under a second. The audit's free-text fields (label, reason, summary) and the summary the UI shows are
+pattern, go through `rein/regexsafe.py`, because Python's `re` backtracks and can't be interrupted
+(cancelling `to_thread` doesn't stop the thread). Nothing runs such a pattern in rein's own process before it
+has been measured, and the measuring itself happens where it can be stopped:
+
+- the structure is checked by parsing only (it can't hang): no backreferences, no repetition inside
+  repetition, no alternation inside any repetition (`(a|aa){0,500}` is exponential although bounded), no
+  unbounded repetition inside a lookaround, and at most two open-ended repetitions;
+- the timing check (hostile inputs of growing length, stopping at the first slow one, and refusing a pattern
+  whose time grows much faster than its input) runs in a separate interpreter, `python -P -m
+  rein._regexworker` (`-P`: the project folder is not importable there), killed at a wall-clock deadline;
+- a `log_search` with a pattern runs entirely in such a worker, with a 30-second deadline, killed on
+  timeout or when the turn is interrupted, so neither validation nor matching can hold up rein; searches
+  without a pattern stay on a thread;
+- a pack's patterns, once they pass, run in rein's process for redaction, one line of at most 8,192
+  characters at a time, so their cost grows with the text.
+
+Verdicts are cached per process, so a pack's patterns are measured once. The audit's free-text fields (label, reason, summary) and the summary the UI shows are
 redacted like the rest.
 
 The audit trail (`core/audit.py`, table `audit_log` from migration v3) gets one row per tool call from the
