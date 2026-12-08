@@ -316,13 +316,16 @@ def test_every_detector_is_linear_on_hostile_input(attack: str) -> None:
 
 
 def test_probe_durations_and_odd_urls() -> None:
-    from rein.tools.ops import ProbeInput, _host_of, plan_probe
+    from rein.tools.ops import ProbeInput, _host_of, _loopback, plan_probe
 
     logs = plan_probe(ProbeInput(probe="k8s_logs", target="api", since="1d")).argv
     assert "--since=86400s" in logs  # Go durations have no "d"
     docker = plan_probe(ProbeInput(probe="docker_logs", target="api", since="2h")).argv
     assert docker[docker.index("--since") + 1] == "7200s"
-    assert _host_of(ProbeInput(probe="http", target="http://[::1]@evil.example/")) == ""
+    # Python versions disagree on this URL (3.11 reads the host as evil.example, later ones refuse it):
+    # either way it must not count as loopback, so the probe asks instead of running or crashing
+    odd = ProbeInput(probe="http", target="http://[::1]@evil.example/")
+    assert not _loopback(_host_of(odd)) and ops.Probe().permission(odd, None).decision is Decision.ASK
 
 
 async def test_http_probe_reads_only_the_start_of_a_huge_body() -> None:
