@@ -242,11 +242,17 @@ class Probe(Tool):
     def permission(self, args: ProbeInput, ctx: ToolContext) -> PermissionCheck:
         if args.probe in NETWORK_PROBES:
             host = _host_of(args)
-            if not _loopback(host):
+            # An http probe asks every time, also on this machine: its response body goes to the model, and
+            # a local service can be an unauthenticated admin endpoint (kubectl proxy, a Docker socket over
+            # TCP); a GET is no promise of being harmless either. dns and tcp to loopback only report
+            # whether a name resolves or a port answers, so they run without asking.
+            if args.probe == "http" or not _loopback(host):
+                where = "this machine" if _loopback(host) else (host or args.target)
                 return PermissionCheck(
                     Decision.ASK,
                     title=f"Network check: {args.probe} {args.target}",
-                    detail=f"rein will contact {host or args.target} from this machine ({PROBE_HELP[args.probe]}).",
+                    detail=f"rein will contact {where} ({PROBE_HELP[args.probe]})"
+                    + ("; the response goes to the model." if args.probe == "http" else "."),
                     subjects=[f"{args.probe} {host}"],
                     read_only=True,
                 )

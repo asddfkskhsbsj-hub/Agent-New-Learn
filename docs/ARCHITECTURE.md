@@ -441,7 +441,8 @@ invariants (§3) intact:
   new sessions only; the web UI rebuilds the project's runtime (only while it is idle) and says so;
 - its tool families are registered in `_build_registry` like any tool; `probe` runs a fixed catalogue of
   argv lists (validated parameters, `which()` excluding the project directory, a scrubbed environment, a
-  timeout and an output cap) and never a shell, and its http check reads at most 16 KB of a body;
+  timeout and an output cap) and never a shell; its http check asks every time, also for loopback (the
+  body reaches the model, and a local service can be an admin endpoint), and reads at most 16 KB of it;
   `log_search` judges every file of a directory it was allowed by its real path (a link out of the allowed
   roots, or to a secret, is skipped) and inflates at most 512 MB of a `.gz`;
 - its permission rules are merged into the configured ones (deny still wins). Rules match command

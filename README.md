@@ -316,8 +316,8 @@ rein web --pack ops        # the same in the browser (each other project keeps i
 **The ops pack.** `probe` runs a fixed catalogue of read-only diagnostics (`overview`, `disk`, `memory`,
 `processes`, `ports`, systemd `failed_units`, `service` and `journal`, `docker_ps` and `docker_logs`,
 `k8s_pods`, `k8s_events`, `k8s_describe` and `k8s_logs`, and `dns`, `tcp` and `http` checks), each a fixed
-argument list with validated parameters and no shell; the network probes ask first unless they target
-loopback. `log_search` reads plain or gzipped logs from the workspace or the
+argument list with validated parameters and no shell; `http` probes ask every time, and `dns` and `tcp`
+checks ask unless they target this machine. `log_search` reads plain or gzipped logs from the workspace or the
 pack's log directories, filters by pattern, level and time window, and clusters similar lines into
 signatures with counts and first/last timestamps, so 40,000 lines become the five errors that matter. The
 `incident` tool keeps a board for the chat: severity, hypotheses with their status, evidence that supports
@@ -623,9 +623,9 @@ model and an async `run`) and registering them on `runtime.registry` before crea
 - The domain packs are working examples, not certified tooling: the finance and healthcare packs do not make
   rein compliant with PCI DSS, HIPAA or anything else, and redaction is pattern matching that can miss
   data it doesn't recognize. The ops pack's probes call the usual system tools (`df`, `ss`, `systemctl`,
-  `journalctl`, `docker`, `kubectl`, ...) and say so when one isn't installed. Probes of loopback addresses
-  run without asking, so the agent can query local admin endpoints (`kubectl proxy`, a Docker TCP socket)
-  if they are open. A `log_search` with a pattern runs in a separate process with a 30-second wall-clock
+  `journalctl`, `docker`, `kubectl`, ...) and say so when one isn't installed. An `http` probe asks every
+  time, also for this machine (a local service can be an admin endpoint such as `kubectl proxy`, and its
+  response goes to the model); `dns` and `tcp` checks of this machine run without asking. A `log_search` with a pattern runs in a separate process with a 30-second wall-clock
   deadline (killed when it passes or the turn is interrupted), after the same checks as pack patterns; that
   costs each such search a fraction of a second to start a Python process.
 - Single-user by design: no accounts, billing, tenant isolation, OAuth client for protected MCP servers, provenance tracking

@@ -262,18 +262,26 @@ def test_probe_parameters_are_validated_before_anything_runs() -> None:
             plan_probe(bad)
 
 
-async def test_network_probes_ask_unless_the_target_is_this_machine(make_runtime: Any) -> None:
+async def test_network_probes_ask_and_http_asks_even_on_this_machine(make_runtime: Any) -> None:
     rt = await make_runtime(overrides={"pack": "ops"})
     ctx = _ctx(rt)
     probe = ops.Probe()
     for args, want in [
-        (ProbeInput(probe="http", target="http://127.0.0.1:8080/health"), Decision.ALLOW),
-        (ProbeInput(probe="tcp", target="localhost:5432"), Decision.ALLOW),
+        # http's response reaches the model, and a local service can be an admin endpoint: always asks
+        (ProbeInput(probe="http", target="http://127.0.0.1:8080/health"), Decision.ASK),
+        (ProbeInput(probe="http", target="http://localhost:8001/api/v1/secrets"), Decision.ASK),
+        (ProbeInput(probe="http", target="http://[::1]:2375/containers/json"), Decision.ASK),
         (ProbeInput(probe="http", target="https://example.com/"), Decision.ASK),
+        # tcp and dns on this machine only say whether a port answers or a name resolves
+        (ProbeInput(probe="tcp", target="localhost:5432"), Decision.ALLOW),
+        (ProbeInput(probe="dns", target="localhost"), Decision.ALLOW),
         (ProbeInput(probe="dns", target="db.internal"), Decision.ASK),
+        (ProbeInput(probe="tcp", target="db.internal:5432"), Decision.ASK),
         (ProbeInput(probe="disk"), Decision.ALLOW),
     ]:
-        assert probe.permission(args, ctx).decision is want, args
+        check = probe.permission(args, ctx)
+        assert check.decision is want, args
+        assert check.suggest is None  # per call: never offered as "don't ask again"
 
 
 async def test_probes_report_missing_tools_and_skip_programs_inside_the_project(
