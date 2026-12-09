@@ -1,6 +1,13 @@
+"""The knowledge base: chunking, indexing, search, and what it never indexes."""
+
+from __future__ import annotations
+
+import contextlib
 import os
 import shutil
+import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -12,6 +19,8 @@ from rein.rag.embeddings import HashEmbedder
 from rein.rag.knowledge import KnowledgeBase, fts_query
 from rein.tools.base import FileTracker, Services, ToolContext
 from rein.tools.knowledge import KnowledgeSearch, KnowledgeSearchInput
+
+from .conftest import POSIX
 
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples" / "knowledge"
 
@@ -102,3 +111,99 @@ async def test_embedding_model_change_triggers_reembedding(kb_root):
     rep = await kb2.index()
     assert rep.embedded == kb2.stats()["chunks"]
     kb2.close()
+
+
+async def test_knowledge_base_never_indexes_secret_files(project: Path):
+    (project / "docs").mkdir()
+    (project / "docs" / "guide.md").write_text("# Guide\nDeploy with make deploy.\n")
+    (project / "docs" / ".env").write_text("DEPLOY_TOKEN=tok-very-secret\n")
+    (project / "docs" / "server.key").write_text("-----BEGIN PRIVATE KEY-----\nabc\n")
+    kb = KnowledgeBase(project, RagConfig(paths=["docs"]), None)
+    try:
+        await kb.index()
+        assert kb.stats()["documents"] == 1
+        assert await kb.search("tok-very-secret") == []
+    finally:
+        kb.close()
+
+
+def _in_thread(fn: Any, *args: Any, timeout: float = 5.0) -> Any:
+    """``fn(*args)`` in a thread; fails (instead of hanging) if it doesn't return in time."""
+    out: list[Any] = []
+    t = threading.Thread(target=lambda: out.append(fn(*args)), daemon=True)
+    t.start()
+    t.join(timeout)
+    assert not t.is_alive(), f"{getattr(fn, '__name__', fn)} blocked"
+    return out[0]
+
+
+@contextlib.contextmanager
+def _fifo_watchdog(fifo: Path, after: float = 2.0) -> Any:
+    """Keep opening ``fifo`` for writing once ``after`` seconds have passed: that releases a reader
+    blocked on it, so a regression fails the test instead of hanging it."""
+    stop = threading.Event()
+
+    def rescue() -> None:
+        if stop.wait(after):
+            return
+        while not stop.is_set():
+            with contextlib.suppress(OSError):
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            stop.wait(0.1)
+
+    t = threading.Thread(target=rescue, daemon=True)
+    t.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        t.join()
+        for _ in range(20):  # release a reader that is still blocked, so no thread is left behind
+            with contextlib.suppress(OSError):
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            threading.Event().wait(0.05)
+
+
+@POSIX
+def test_a_fifo_named_pdf_doesnt_block_the_indexer(tmp_path: Path) -> None:
+    from rein.rag.knowledge import _read_text
+
+    fifo = tmp_path / "manual.pdf"
+    os.mkfifo(fifo)
+    with _fifo_watchdog(fifo, after=30):
+        assert _in_thread(_read_text, fifo, timeout=3) is None
+
+
+async def test_rag_skips_paths_outside_the_project(project: Path, tmp_path: Path) -> None:
+    from rein.config import RagConfig
+    from rein.rag.knowledge import KnowledgeBase
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "notes.md").write_text("# private\nsomething personal " * 20)
+    (project / "docs").mkdir()
+    (project / "docs" / "a.md").write_text("# guide\nproject docs " * 20)
+    link = project / "linked"
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        link = None  # no symlink privilege (Windows)
+    paths = ["docs", str(outside), "../outside", *(["linked"] if link else [])]
+    kb = KnowledgeBase(project, RagConfig(paths=paths), None, db_path=tmp_path / "kb.db")
+    try:
+        rep = await kb.index()
+        assert kb.stats()["documents"] == 1
+        assert sum("outside the project" in e for e in rep.errors) == len(paths) - 1
+    finally:
+        kb.close()
+    kb2 = KnowledgeBase(
+        project,
+        RagConfig(paths=[str(outside)], allow_outside_project=True),
+        None,
+        db_path=tmp_path / "kb2.db",
+    )
+    try:
+        await kb2.index()
+        assert kb2.stats()["documents"] == 1
+    finally:
+        kb2.close()

@@ -1,4 +1,11 @@
+"""Transcript helpers: history validation, repairs and token estimates."""
+
+from __future__ import annotations
+
+import pytest
+
 from rein.core.messages import (
+    estimate_tokens,
     runnable_tool_uses,
     sanitize_assistant_content,
     serialize_sdk_blocks,
@@ -73,3 +80,9 @@ def test_strip_citations():
     assert strip_citations([{"type": "text", "text": "a", "citations": [{"x": 1}]}]) == [
         {"type": "text", "text": "a"}
     ]
+
+
+def test_token_estimate_handles_cjk():
+    assert estimate_tokens("hello world " * 100) == pytest.approx(1200 / 3.5, rel=0.01)
+    cjk = "你好世界，这是一个测试。" * 100  # 1200 characters
+    assert estimate_tokens(cjk) >= 1100  # ~1 token per character, not 1200 / 3.5 = 342

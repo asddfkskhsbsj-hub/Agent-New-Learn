@@ -1,15 +1,25 @@
+"""MCP servers: configuration, tool names, a real stdio server, and failures that stay contained."""
+
+from __future__ import annotations
+
 import json
+import os
 import sys
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from rein.config import McpConfig, Settings
 from rein.core.permissions import Decision, PermissionEngine
 from rein.core.session import Session
-from rein.llm.fake import text, tool
+from rein.llm.fake import FakeProvider, text, tool
 from rein.tools.base import FileTracker, Services, ToolContext
 from rein.tools.mcp import McpManager, McpServerSpec, load_mcp_specs, tool_name
 
-from .conftest import collect
+from .conftest import (
+    collect,
+)
 
 DEMO = Path(__file__).resolve().parent.parent / "examples" / "mcp_server_demo.py"
 
@@ -85,7 +95,6 @@ async def test_agent_calls_trusted_mcp_tool(make_runtime, project):
     (project / ".mcp.json").write_text(
         json.dumps({"mcpServers": {"demo": {"command": sys.executable, "args": [str(DEMO)], "trust": True}}})
     )
-    from rein.llm.fake import FakeProvider
     from rein.runtime import Runtime
 
     rt = await Runtime.create(
@@ -108,3 +117,52 @@ def test_rein_python_placeholder(project):
         json.dumps({"mcpServers": {"py": {"command": "${REIN_PYTHON}", "args": ["s.py"]}}})
     )
     assert load_mcp_specs(project)["py"].command == sys.executable
+
+
+async def test_colliding_mcp_tool_names_are_skipped_not_fatal(make_runtime: Any) -> None:
+    from rein.config import McpConfig
+    from rein.tools.mcp import McpManager, McpServerSpec, McpTool
+
+    class FakeTool:
+        def __init__(self, name: str) -> None:
+            self.name, self.description, self.input_schema, self.annotations = name, "d", {}, None
+
+    rt = await make_runtime([])
+    spec = McpServerSpec("srv", command="x")
+    mgr = McpManager({"srv": spec}, McpConfig(), rt.root)
+    mgr.tools = lambda: [McpTool(mgr, spec, FakeTool("a.b")), McpTool(mgr, spec, FakeTool("a_b"))]  # type: ignore[method-assign]
+    rt.services.mcp = mgr
+    reg = rt._build_registry()
+    assert [n for n in reg.names() if n.startswith("mcp__")] == ["mcp__srv__a_b"]
+
+
+def test_a_malformed_mcp_entry_is_skipped(tmp_path: Path) -> None:
+    from rein.tools.mcp import load_mcp_specs
+
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"bad": {"command": "x", "env": ["A=1"]}, "good": {"command": "y"}}}),
+        encoding="utf-8",
+    )
+    assert list(load_mcp_specs(tmp_path)) == ["good"]
+
+
+def test_mcp_commands_are_never_looked_up_in_the_current_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rein.tools.mcp import _resolve_command
+
+    proj = tmp_path / "proj"
+    venv_bin = proj / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    ext = ".cmd" if os.name == "nt" else ""  # (Windows runs only names with a PATHEXT extension)
+    for exe in (proj / f"npx{ext}", venv_bin / f"my-mcp-server{ext}"):
+        exe.write_text("#!/bin/sh\n")
+        exe.chmod(0o755)
+    monkeypatch.chdir(proj)  # Windows' lookup would find ./npx here
+    monkeypatch.setenv("PATH", f".{os.pathsep}")  # a relative entry is the current directory too
+    with pytest.raises(ValueError, match="not found on PATH"):
+        _resolve_command("npx", proj)
+    monkeypatch.setenv("PATH", str(venv_bin))  # PATH is the user's: an activated project virtualenv counts
+    found = _resolve_command("my-mcp-server", proj)  # (Windows file names are case-insensitive)
+    assert os.path.normcase(found) == os.path.normcase(str(venv_bin / f"my-mcp-server{ext}"))
+    assert _resolve_command("./server.py", proj) == "./server.py"  # a path the configuration names

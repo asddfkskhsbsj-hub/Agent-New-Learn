@@ -490,7 +490,7 @@ _GIT_FORBIDDEN = (
 )  # fmt: skip
 # Format placeholders that verify signatures, which runs gpg on bytes the repository supplies
 _GIT_SIGNATURE_FORMAT = re.compile(r"%G|%\(signature", re.IGNORECASE)
-# In a repository that tracks a secret-named file (R5-2), commands that may print the contents of files
+# In a repository that tracks a secret-named file, commands that may print the contents of files
 # their words don't name ask (_git_prints_content). Diff options that print contents, or test them
 # (pickaxe); git takes abbreviations of long options, so a prefix of one counts, except where it is a
 # real option's own name:
@@ -818,7 +818,7 @@ def _git_words_ok(args: list[str], cwds: Sequence[Path], to_native: Callable[[st
 
 def _git_prints_content(args: list[str], cwds: Sequence[Path], to_native: Callable[[str], str] = str) -> bool:
     """Whether a read-only git command may print the contents of files its words don't name (which
-    matters in a repository that tracks a secret, R5-2): grep and cat-file can; log and whatchanged
+    matters in a repository that tracks a secret): grep and cat-file can; log and whatchanged
     with a patch option; show, diff and stash show unless told to print names and counts. Not blame,
     nor anything limited to files named on the command line (``git log -p -- app.py``,
     ``git show HEAD:app.py``): _git_words_ok has vetted those names."""

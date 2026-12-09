@@ -1,7 +1,14 @@
+"""Long-term memory: storing, scoping, recall, extraction and its failure modes."""
+
+from __future__ import annotations
+
+import asyncio
 import json
+from typing import Any
 
 import pytest
 
+from rein.core.messages import user_message
 from rein.llm.fake import FakeProvider, text
 from rein.memory.store import MemoryStore
 from rein.rag.embeddings import HashEmbedder
@@ -101,3 +108,75 @@ async def test_extraction_applies_operations(db):
     req = provider.requests[0]
     assert req.output_schema is not None and req.output_schema["additionalProperties"] is False
     assert "Deploys happen on Fridays" in req.messages[0]["content"][0]["text"]  # related memories were shown
+
+
+def test_memory_operations_tolerate_code_fences() -> None:
+    from rein.memory.store import _operations
+
+    assert _operations('```json\n{"operations": [{"op": "add"}]}\n```') == [{"op": "add"}]
+    assert _operations("[1, 2]") is None and _operations("nope") is None
+
+
+async def test_memory_update_refuses_secrets() -> None:
+    from rein.memory.store import MemoryStore
+
+    db = Database(":memory:")
+    try:
+        mem = MemoryStore(db, "/p")
+        mid, _ = await mem.add("The deploy script lives in ops/deploy.sh.")
+        with pytest.raises(ValueError, match="secret"):
+            mem.update(mid, content="deploy token is ghp_abcdefghijklmnopqrstuvwxyz0123")
+        with pytest.raises(ValueError):
+            mem.update(mid, content="   ")
+        assert mem.list()[0].content == "The deploy script lives in ops/deploy.sh."
+    finally:
+        db.close()
+
+
+async def test_failed_memory_extraction_keeps_the_cursor(make_runtime: Any) -> None:
+    rt = await make_runtime([])
+    if rt.services.memory is None:
+        pytest.skip("memory disabled")
+    s = rt.new_session()
+    rt.store.append(s, user_message("hello " * 50))
+    calls: list[int] = []
+
+    async def boom(provider: Any, model: str, msgs: list[Any], sid: str) -> list[str]:
+        calls.append(len(msgs))
+        raise RuntimeError("provider down")
+
+    rt.services.memory.extract = boom  # type: ignore[method-assign]
+    assert await rt.extract_memories(s) == []
+    assert int(s.state.get("memory_cursor", 0)) == 0  # nothing was processed: retry from the start
+
+    async def ok(provider: Any, model: str, msgs: list[Any], sid: str) -> list[str]:
+        calls.append(len(msgs))
+        return ["+ #1 x"]
+
+    rt.services.memory.extract = ok  # type: ignore[method-assign]
+    assert await rt.extract_memories(s) == ["+ #1 x"]
+    assert calls == [1, 1] and s.state["memory_cursor"] == len(s.messages)
+
+
+async def test_overlapping_memory_extractions_run_once(make_runtime: Any) -> None:
+    rt = await make_runtime([])
+    if rt.services.memory is None:
+        pytest.skip("memory disabled")
+    s = rt.new_session()
+    rt.store.append(s, user_message("hello " * 50))
+    gate = asyncio.Event()
+    calls = 0
+
+    async def slow(provider: Any, model: str, msgs: list[Any], sid: str) -> list[str]:
+        nonlocal calls
+        calls += 1
+        await gate.wait()
+        return []
+
+    rt.services.memory.extract = slow  # type: ignore[method-assign]
+    first = asyncio.create_task(rt.extract_memories(s))
+    await asyncio.sleep(0)
+    assert await rt.extract_memories(s) == []  # skipped while the first is in flight
+    gate.set()
+    await first
+    assert calls == 1

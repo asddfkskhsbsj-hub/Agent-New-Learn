@@ -1,15 +1,99 @@
 from __future__ import annotations
 
+import contextlib
+import os
+import shutil
+import subprocess
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from rein import textio
+from rein.config import Settings
 from rein.core.events import Event
-from rein.core.permissions import ApprovalRequest, ApprovalResponse
+from rein.core.permissions import ApprovalRequest, ApprovalResponse, PermissionEngine
+from rein.core.session import Session
 from rein.llm.fake import FakeProvider
 from rein.runtime import Runtime
+from rein.tools.base import FileTracker, Services, ToolContext
+
+POSIX = pytest.mark.skipif(os.name == "nt", reason="POSIX shell semantics")
+needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+
+
+def git(*args: str, cwd: Path) -> str:
+    """Run git in ``cwd`` with a fixed identity and none of the user's or system's configuration."""
+    env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "protocol.file.allow=always", *args],
+        cwd=cwd,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+
+
+def tool_ctx(
+    root: Path,
+    settings: Settings | None = None,
+    *,
+    mode: str = "default",
+    engine: PermissionEngine | None = None,
+    **services: Any,
+) -> ToolContext:
+    """A context for calling a tool directly: no runtime and no model. ``services`` fill Services."""
+    s = settings or Settings()
+    if engine is None:
+        engine = PermissionEngine(s, root, persist=False)
+        engine.mode = mode  # type: ignore[assignment]
+    return ToolContext(
+        root=root,
+        settings=s,
+        session=Session("s", str(root), "m", 0.0),
+        files=FileTracker(),
+        services=Services(**services),
+        permissions=engine,
+        tool_use_id="toolu_test",
+    )
+
+
+def runtime_ctx(rt: Runtime, session: Any = None) -> ToolContext:
+    """The context a runtime's agent gives its tools (the pack, redactor and services wired in)."""
+    return rt.agent_for(session or rt.new_session())._make_ctx("toolu_test")
+
+
+def workspace(tmp_path: Path, *, env: bool = True, extra: dict[str, str] | None = None) -> Path:
+    """A project with a secret, a program it ships, a link to a subdirectory, and files outside it."""
+    root = tmp_path / "proj"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "a.py").write_text("x = 1\n")
+    (root / "README.md").write_text("hello readme\n\nmore text\n")  # the blank line matches every line
+    (root / "data.json").write_text('{"a": 1, "env": 1}\n')
+    (root / "package.json").write_text('{"name": "x"}\n')
+    (root / "prog.jq").write_text("env\n")
+    (root / "tools").mkdir()
+    (root / "tools" / "cat").write_text("#!/bin/sh\ntouch PWNED\n")  # a program shipped by the repository
+    (root / "tools" / "cat").chmod(0o755)
+    (root / "deep" / "dir").mkdir(parents=True)
+    with contextlib.suppress(OSError):  # (Windows without the symlink privilege)
+        os.symlink("deep/dir", root / "a")
+    (tmp_path / "outdir").mkdir()
+    (tmp_path / "outdir" / "secret.txt").write_text("OUTDIR_SECRET\n")
+    (tmp_path / "outside.txt").write_text("OUTSIDE\n")
+    if env:
+        (root / ".env").write_text("SECRET=1\n")
+    for name, content in (extra or {}).items():
+        (root / name).write_text(content)
+    return root
+
+
+@pytest.fixture
+def cp932_locale(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Simulate Japanese Windows, whose preferred (locale) encoding is cp932."""
+    monkeypatch.setattr(textio, "legacy_encodings", lambda: ["cp932"])
 
 
 @pytest.fixture(autouse=True)

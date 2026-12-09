@@ -448,7 +448,7 @@ def _check_repo(work: Path, gitdir: Path) -> int:
 
 
 # Lowercased pieces of secret names (tools/walk.SECRET_PATTERNS, SECRET_DIRS): a path without any of them
-# names no secret (tests/test_review3.py checks the claim), so the rest are never looked at closely.
+# names no secret (tests/test_gitcheck.py checks the claim), so the rest are never looked at closely.
 _SECRET_HINT = re.compile(
     rb"\.(?:env|pem|key|p12|pfx|netrc|pgpass|npmrc|pypirc|ssh|aws|gnupg|kube|docker)"
     rb"|id_(?:rsa|ed25519|ecdsa)|credentials"
@@ -743,7 +743,7 @@ def repository_ok(cwd: Path, inside: Inside | None = None) -> bool:
         return False
 
 
-# ---------------------------------------------------------------- tracked secrets (round 5, R5-2)
+# ---------------------------------------------------------------- tracked secrets
 
 
 def tracks_secret(cwd: Path) -> bool:
