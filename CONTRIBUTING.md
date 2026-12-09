@@ -21,13 +21,13 @@ explains why they exist.
 
 ## Tests
 
-Tests live in `tests/`, one module per subject, named after what they protect: `test_shell_policy.py`
-(the read-only classifier: the commands that must ask and the ones that must keep running),
-`test_shell.py` (running commands), `test_gitcheck.py`, `test_fs.py`, `test_permissions.py`,
-`test_trust.py`, `test_agent_loop.py`, `test_anthropic_provider.py`, `test_openai_compat.py`,
-`test_redact.py`, `test_packs_ops.py`, `test_web.py`, `test_web_panels.py`, and so on. A fix comes with a
-test in the module of the subject it fixes; shared helpers (`tool_ctx`, `runtime_ctx`, `workspace`, `git`,
-the `POSIX` and `needs_git` marks) are in `tests/conftest.py`.
+Tests live in `tests/`, one module per subject, named after what they protect: `test_shell_policy.py` (the
+read-only classifier: the commands that must ask and the ones that must keep running), `test_shell.py`
+(running commands), `test_gitcheck.py`, `test_fs.py`, `test_permissions.py`, `test_trust.py`,
+`test_agent_loop.py`, `test_anthropic_provider.py`, `test_openai_compat.py`, `test_redact.py`, `test_mcp.py`
+(a real MCP server over stdio), `test_packs_ops.py`, `test_web.py`, `test_web_panels.py`, and so on. A fix
+comes with a test in the module of the subject it fixes; shared helpers (`tool_ctx`, `runtime_ctx`,
+`workspace`, `git`, the `POSIX` and `needs_git` marks) are in `tests/conftest.py`.
 
 Two kinds of tests need more than Python:
 
@@ -45,7 +45,7 @@ tests (Git Bash discovery, MSYS path conversion, console code pages, owner-only 
 Every push and pull request runs the suite on Ubuntu, Windows and macOS (Python 3.11 and 3.13), lint and
 type checks, the browser tests, and a packaging check that builds the wheel and source distribution,
 installs the wheel into a clean environment and checks that the `rein` command, the web UI's files and
-the built-in packs are in it.
+the built-in packs are in it and the regex-check worker starts from it.
 
 ## Changes
 

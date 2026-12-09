@@ -60,7 +60,8 @@ connection and start an MCP server (see [SECURITY.md](../SECURITY.md#repositorie
 for example:
 
 - *Which product category had the most revenue from shipped orders in 2026?* (SQL: `sql_schema` → `sql_query`)
-- *How does Ledgerly retry tax-provider calls, and what should on-call do when the dead-letter queue grows? Cite the docs.* (RAG with native citations)
+- *How does Ledgerly retry tax-provider calls, and what should on-call do when the dead-letter queue grows?
+  Cite the docs.* (RAG with native citations)
 - *Count the words in this sentence with the demo MCP tool.* (MCP)
 - `/review` — a custom slash command defined in `examples/.rein/commands/review.md`
 
@@ -212,7 +213,8 @@ Around the chat is a small workbench, all of it local:
 There are no accounts or billing: rein is a local tool, and costs are computed from token usage and the
 model catalog's prices.
 
-The page is local: see [SECURITY.md](../SECURITY.md#the-web-ui) for how it is protected.
+The server is the standard library's asyncio and the page plain HTML, CSS and JavaScript, with no build
+step. The page is local: see [SECURITY.md](../SECURITY.md#the-web-ui) for how it is protected.
 
 ## Sessions and other subcommands
 
@@ -255,15 +257,17 @@ rein web --pack ops        # the same in the browser (each other project keeps i
 **The ops pack.** `probe` runs a fixed catalogue of read-only diagnostics (`overview`, `disk`, `memory`,
 `processes`, `ports`, systemd `failed_units`, `service` and `journal`, `docker_ps` and `docker_logs`,
 `k8s_pods`, `k8s_events`, `k8s_describe` and `k8s_logs`, and `dns`, `tcp` and `http` checks), each a fixed
-argument list with validated parameters and no shell; `http` probes ask every time, and `dns` and `tcp`
-checks ask unless they target this machine. `log_search` reads plain or gzipped logs from the workspace or the
-pack's log directories, filters by pattern, level and time window, and clusters similar lines into
-signatures with counts and first/last timestamps, so 40,000 lines become the five errors that matter. The
-`incident` tool keeps a board for the chat: severity, hypotheses with their status, evidence that supports
-or refutes each, a timeline, and on resolution a blameless postmortem written to `.rein/incidents/`
-(`/incident export` in the terminal, a button in the web panel). The agent is told to open an incident,
-check the runbooks, gather evidence before acting, propose the smallest reversible change with its
-rollback, and confirm the fix.
+argument list with validated parameters and no shell, using the usual system tools (`df`, `ss`, `systemctl`,
+`journalctl`, `docker`, `kubectl`, ...) and saying so when one isn't installed. `http` probes ask every time,
+also for this machine (a local service can be an admin endpoint such as `kubectl proxy`, and its response goes
+to the model); `dns` and `tcp` checks ask unless they target this machine. `log_search` reads plain or gzipped
+logs from the workspace or the pack's log directories, filters by pattern, level and time window, and clusters
+similar lines into signatures with counts and first/last timestamps, so 40,000 lines become the five errors
+that matter. The `incident` tool keeps a board for the chat: severity, hypotheses with their status, evidence
+that supports or refutes each, a timeline, and on resolution a blameless postmortem written to
+`.rein/incidents/` (`/incident export` in the terminal, a button in the web panel). The agent is told to open
+an incident, check the runbooks, gather evidence before acting, propose the smallest reversible change with
+its rollback, and confirm the fix.
 
 **Redaction.** The pack's `redact` kinds, plus any in the `redact` setting, are applied to every tool result
 before it enters the transcript, to what the UI shows of it, to the audit trail, and to files attached with
@@ -457,7 +461,9 @@ model and an async `run`) and registering them on `runtime.registry` before crea
   `[models."deepseek-flash"] vision = true` to try it.
 - Keyword search (memory and the knowledge base) uses SQLite's `unicode61` tokenizer, which doesn't split
   Chinese or Japanese into words; vector search is unaffected.
-- Vector search is exact brute force over a cached matrix: fine up to a few hundred thousand chunks.
-- The Python grep fallback checks its deadline between files, so one pathological regex on a long line can
-  run past it; ripgrep has no such issue.
+- Vector search is exact brute force over a cached matrix: fine up to a few hundred thousand chunks; swap in
+  an ANN index beyond that.
+- The Python grep fallback checks its deadline between files, so one pathological regex on a long line can run
+  past it (Python's `re` can't be interrupted); ripgrep has no such issue.
 - The default Voyage model name (`voyage-4`) is configurable; check it against Voyage's current docs.
+- Not included yet: a dependency lockfile and a task-level evaluation suite.
