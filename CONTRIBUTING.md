@@ -10,9 +10,10 @@ pip install -e ".[dev]"
 make check                 # ruff check, ruff format --check, mypy, and the test suite
 ```
 
-The suite runs offline in about a minute: most tests drive the real agent loop with a scripted
-`FakeProvider`, and the provider tests drive the real SDKs against a mocked HTTP transport. Run against a
-scripted model by hand with `REIN_FAKE_SCRIPT=path/to/script.json rein` (or `rein web`).
+The suite runs offline in about a minute: most tests drive the real agent loop with a scripted `FakeProvider`,
+and the provider tests drive the real SDKs against a mocked HTTP transport. Run against a scripted model by
+hand with `REIN_FAKE_SCRIPT=path/to/script.json rein` (or `rein web`; `REIN_FAKE_DELAY` sets the seconds
+between streamed chunks).
 
 Before changing the agent loop, tools, permissions or providers, read [AGENTS.md](AGENTS.md): it lists
 the rules that keep the harness correct (an append-only transcript, a result for every tool call, the

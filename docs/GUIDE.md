@@ -427,9 +427,9 @@ Hooks follow the Claude Code contract (JSON on stdin, exit 2 blocks with stderr 
 another code or answers something unreadable (invalid JSON, a non-object, an unknown decision) blocks.
 
 **Observability.** Every API call is logged with tokens, cache reads/writes, cost (per model, including
-fallback and compaction hops) and latency; `/cost` and `/context` read it. Logs go to
-`~/.rein/logs/rein.log` with API keys redacted; MCP server stderr goes to its own log so it never corrupts
-the screen.
+fallback and compaction hops) and latency; `/cost` and `/context` read it. Logs go to `~/.rein/logs/rein.log`
+with API keys redacted (`--debug` or `REIN_DEBUG=1` for verbose logs); MCP server stderr goes to its own log
+so it never corrupts the screen.
 
 ## Embedding rein
 
