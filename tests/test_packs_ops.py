@@ -288,16 +288,30 @@ async def test_probes_report_missing_tools_and_skip_programs_inside_the_project(
     make_runtime: Any, project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     rt = await make_runtime(overrides={"pack": "ops"})
-    ctx = runtime_ctx(rt)
-    monkeypatch.setenv("PATH", f"{project / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}")
     (project / "bin").mkdir()
-    planted = project / "bin" / "kubectl"
-    planted.write_text("#!/bin/sh\necho planted\n")
+    planted = project / "bin" / ("kubectl.cmd" if os.name == "nt" else "kubectl")
+    planted.write_text("echo planted\n" if os.name == "nt" else "#!/bin/sh\necho planted\n")
     planted.chmod(0o755)
-    res = await ops.Probe().run(ProbeInput(probe="k8s_pods"), ctx)
+    monkeypatch.setenv("PATH", str(project / "bin"))  # (only the project's kubectl: a real one would run)
+    res = await ops.Probe().run(ProbeInput(probe="k8s_pods"), runtime_ctx(rt))
     assert "planted" not in str(res.content)
-    if ops.which("kubectl", exclude=[project]) is None:
-        assert res.summary == "not available" and not res.is_error
+    assert res.summary == "not available" and not res.is_error
+
+
+async def test_a_probe_that_runs_too_long_is_stopped_and_says_so(
+    make_runtime: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    rt = await make_runtime(overrides={"pack": "ops"})
+    monkeypatch.setattr(ops, "PROBE_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(
+        ops, "plan_probe", lambda args: ops._Run([sys.executable, "-c", "import time; time.sleep(60)"])
+    )
+    t0 = time.monotonic()
+    res = await ops.Probe().run(ProbeInput(probe="k8s_pods"), runtime_ctx(rt))
+    assert res.is_error and res.summary == "timed out" and "took longer than 0.5 s" in str(res.content)
+    assert time.monotonic() - t0 < 15
 
 
 @pytest.mark.skipif(ops.which("df") is None, reason="needs df")

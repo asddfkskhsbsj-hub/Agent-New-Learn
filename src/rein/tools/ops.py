@@ -279,6 +279,11 @@ class Probe(Tool):
             return error(f"probe {args.probe}: {e}", summary="invalid parameters")
         except _Unavailable as e:
             return ToolResult(f"probe {args.probe} is not available here: {e}", summary="not available")
+        except TimeoutError:  # (the program was killed; kubectl waits this long for a cluster it can't reach)
+            return error(
+                f"probe {args.probe} took longer than {PROBE_TIMEOUT_S:g} s and was stopped",
+                summary="timed out",
+            )
         lines = text.count("\n") + 1
         return ToolResult(text, summary=f"{lines} lines", preview=text[:3000])
 
