@@ -143,7 +143,9 @@ def serve(project: Path) -> Iterator[Callable[..., Served]]:
 
 
 @pytest.fixture
-def page(browser: Any) -> Iterator[Any]:
+def page(browser: Any, serve: Any) -> Iterator[Any]:
+    # (`serve` first, so the page closes before its servers stop: a request in between, such as the
+    # event stream reconnecting, would log a refused connection)
     ctx = browser.new_context(viewport={"width": 1200, "height": 800})
     pg = ctx.new_page()
     pg.set_default_timeout(TIMEOUT_MS)
