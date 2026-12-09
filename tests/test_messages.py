@@ -9,7 +9,6 @@ from rein.core.messages import (
     runnable_tool_uses,
     sanitize_assistant_content,
     serialize_sdk_blocks,
-    strip_citations,
     tool_result_block,
     user_message,
     validate_history,
@@ -73,12 +72,6 @@ def test_serialize_sdk_blocks_excludes_none():
     assert blocks == [
         {"type": "text", "text": "hi"},
         {"type": "compaction", "content": "sum", "signature": "sig"},
-    ]
-
-
-def test_strip_citations():
-    assert strip_citations([{"type": "text", "text": "a", "citations": [{"x": 1}]}]) == [
-        {"type": "text", "text": "a"}
     ]
 
 

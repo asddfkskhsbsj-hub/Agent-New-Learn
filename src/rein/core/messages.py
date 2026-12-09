@@ -30,10 +30,6 @@ def user_message(*parts: str | Block) -> Message:
     return {"role": "user", "content": [text_block(p) if isinstance(p, str) else p for p in parts]}
 
 
-def system_message(text: str) -> Message:
-    return {"role": "system", "content": text}
-
-
 def tool_result_block(tool_use_id: str, content: str | list[Block], *, is_error: bool = False) -> Block:
     if isinstance(content, str) and not content:
         content = "(no output)"  # empty tool_result text is rejected by the API
@@ -100,11 +96,6 @@ def runnable_tool_uses(content: Sequence[Block]) -> list[Block]:
 
 def assistant_text(content: Sequence[Block]) -> str:
     return "".join(b.get("text", "") for b in content if b.get("type") == "text")
-
-
-def strip_citations(content: Sequence[Block]) -> list[Block]:
-    """Text blocks with citations may not appear in user content (API 2026-10-21)."""
-    return [{k: v for k, v in b.items() if k != "citations"} for b in content]
 
 
 def pending_tool_use_ids(messages: Sequence[Message]) -> list[str]:

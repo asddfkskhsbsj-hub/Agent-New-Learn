@@ -348,7 +348,6 @@ class Spec:
     files_only: bool = False
     needs_operand: bool = False  # without a file operand the command searches the working directory (rg)
     max_operands: int | None = None
-    builtin: bool = False  # a bash builtin: no executable lookup
 
 
 _GREP = Spec(
@@ -468,12 +467,12 @@ SPECS: dict[str, Spec] = {
     "whoami": Spec(max_operands=0),
     "hostname": Spec(short="sfdiIAa", long=_f("--short", "--fqdn", "--long", "--domain", "--ip-address",
                                               "--all-ip-addresses", "--all-fqdns", "--alias"), max_operands=0),
-    "pwd": Spec(short="LP", max_operands=0, builtin=True),
-    "echo": Spec(any_option=True, builtin=True),
-    "printf": Spec(builtin=True),  # no options: `printf -v` assigns, and subscripts can run code
-    "true": Spec(any_option=True, builtin=True),
-    "false": Spec(any_option=True, builtin=True),
-    "type": Spec(any_option=True, builtin=True),
+    "pwd": Spec(short="LP", max_operands=0),
+    "echo": Spec(any_option=True),
+    "printf": Spec(),  # no options: `printf -v` assigns, and subscripts can run code
+    "true": Spec(any_option=True),
+    "false": Spec(any_option=True),
+    "type": Spec(any_option=True),
 }  # fmt: skip
 BUILTINS = {"cd", "test", "[", "echo", "printf", "pwd", "true", "false", "type"}
 SAFE_GIT = {

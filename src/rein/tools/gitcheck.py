@@ -750,7 +750,7 @@ def tracks_secret(cwd: Path) -> bool:
     """Whether the repository git uses from ``cwd`` (or a submodule's) records a secret-named file,
     ``.env`` or a key, in its index. Then ``git show HEAD`` or ``git grep`` prints it, so commands
     that print repository content need the same approval as ``cat .env``. (A secret that only history
-    holds can't be found this way; see the README's limitations.)"""
+    holds can't be found this way; see SECURITY.md.)"""
     try:
         found = _discover(cwd)
         if found is None:
