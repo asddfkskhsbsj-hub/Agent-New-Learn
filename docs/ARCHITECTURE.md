@@ -477,7 +477,8 @@ has been measured, and the measuring itself happens where it can be stopped:
   repetition, no alternation inside any repetition (`(a|aa){0,500}` is exponential although bounded), no
   unbounded repetition inside a lookaround, and at most two open-ended repetitions;
 - the timing check (hostile inputs of growing length, stopping at the first slow one, and refusing a pattern
-  whose time grows much faster than its input) runs in a separate interpreter, `python -P -m
+  whose time grows much faster than its input; a check that trips is re-measured and the fastest run counts,
+  since a run the scheduler interrupts only takes longer) runs in a separate interpreter, `python -P -m
   rein._regexworker` (`-P`: the project folder is not importable there), killed at a wall-clock deadline;
 - a `log_search` with a pattern runs entirely in such a worker, with a 30-second deadline, killed on
   timeout or when the turn is interrupted, so neither validation nor matching can hold up rein; searches

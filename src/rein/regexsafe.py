@@ -39,6 +39,7 @@ PROBE_BUDGET = 0.05  # seconds per probe; a linear pattern takes well under a mi
 VALIDATE_DEADLINE = 10.0  # seconds for measuring a set of patterns, the worker's start included
 _UNITS = ["a", "a.", "a-", "1 ", "aA1_-. ", "\t", "x" * 60 + "\n", "a@", "=", "0", "ab", "a b", "aa b"]
 _LENGTHS = [64, 256, 1024, 2048, 8192]
+_RETRIES = 4  # re-measurements of a check that trips (see measure)
 _REPEATS = {_c.MAX_REPEAT, _c.MIN_REPEAT, _c.POSSESSIVE_REPEAT}
 _verdicts: dict[tuple[str, int], str | None] = {}  # measured patterns, so each is measured once per process
 
@@ -97,20 +98,39 @@ def check(pattern: str, flags: int = 0) -> re.Pattern[str]:
 
 
 def measure(pattern: str, flags: int = 0) -> None:
-    """Time the pattern on hostile inputs (ValueError if slow). Only ever called in a worker process."""
+    """Time the pattern on hostile inputs (ValueError if slow). Only ever called in a worker process.
+
+    A run the scheduler interrupts only takes longer, so a check that trips is re-measured and the
+    fastest run counts: on a busy machine one run can take milliseconds more than the pattern needs."""
     compiled = check(pattern, flags)
+
+    def seconds(probe: str) -> float:
+        t0 = time.perf_counter()
+        for _ in compiled.finditer(probe):
+            pass
+        return time.perf_counter() - t0
+
+    def grows(took: dict[int, float]) -> bool:
+        # 4x the input: a linear pattern takes ~4x the time; well beyond that, it grows faster than its input
+        return took[8192] > 0.002 and took[8192] > 10 * max(took[2048], 0.0002)
+
     for unit in _UNITS:
+        probes = {n: (unit * (n // len(unit) + 1))[:n] for n in _LENGTHS}
         took: dict[int, float] = {}
         for n in _LENGTHS:  # growing: a slow pattern is caught on a short input, before a long one runs
-            probe = (unit * (n // len(unit) + 1))[:n]
-            t0 = time.perf_counter()
-            for _ in compiled.finditer(probe):
-                pass
-            took[n] = time.perf_counter() - t0
+            took[n] = seconds(probes[n])
+            for _ in range(_RETRIES):
+                if took[n] <= PROBE_BUDGET or took[n] > 10 * PROBE_BUDGET:  # (no pause is that long)
+                    break
+                took[n] = min(took[n], seconds(probes[n]))
             if took[n] > PROBE_BUDGET:
                 raise ValueError("unsafe regular expression: it is slow on long repetitive input")
-        # 4x the input: a linear pattern takes ~4x the time; well beyond that, it grows faster than its input
-        if took[8192] > 0.002 and took[8192] > 10 * max(took[2048], 0.0002):
+        for _ in range(_RETRIES):
+            if not grows(took):
+                break
+            for n in (2048, 8192):
+                took[n] = min(took[n], seconds(probes[n]))
+        if grows(took):
             raise ValueError("unsafe regular expression: its time grows faster than its input")
 
 
