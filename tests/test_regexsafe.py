@@ -72,6 +72,41 @@ async def test_an_async_worker_is_killed_at_its_deadline_or_on_interrupt_and_the
     t.cancel()
 
 
+@pytest.mark.parametrize(
+    ("length", "stall", "times", "refused"),
+    [
+        (8192, 0.005, 1, None),  # one run interrupted: the growth check re-measures
+        (8192, 0.005, 1000, "grows faster"),  # every run that slow: the pattern itself is
+        (256, 0.06, 1, None),  # one run over the per-probe budget
+        (256, 0.06, 1000, "slow on long repetitive input"),
+    ],
+)
+def test_a_run_the_machine_interrupts_does_not_refuse_a_linear_pattern(
+    monkeypatch: pytest.MonkeyPatch, length: int, stall: float, times: int, refused: str | None
+) -> None:
+    import re
+    import time
+
+    from rein import regexsafe
+
+    class Stalling:  # the pattern, with `times` of its runs on `length` characters taking `stall` longer
+        def __init__(self, pattern: str) -> None:
+            self.compiled, self.left = re.compile(pattern), times
+
+        def finditer(self, text: str):  # type: ignore[no-untyped-def]
+            if len(text) == length and self.left:
+                self.left -= 1
+                time.sleep(stall)
+            return self.compiled.finditer(text)
+
+    monkeypatch.setattr(regexsafe, "check", lambda pattern, flags=0: Stalling(pattern))
+    if refused is None:
+        regexsafe.measure(r"MID-(?P<v>[0-9]{8})")
+    else:
+        with pytest.raises(ValueError, match=refused):
+            regexsafe.measure(r"MID-(?P<v>[0-9]{8})")
+
+
 def test_ordinary_patterns_and_the_builtin_packs_pass() -> None:
     from rein.packs import resolve_pack
     from rein.regexsafe import check
