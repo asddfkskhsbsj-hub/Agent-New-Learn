@@ -335,6 +335,8 @@ every option.** The most common ones:
 | `context.budget_tokens` | `200000` | Working-set budget; compaction at `compact_at` (0.8) of it |
 | `permissions.allow` / `deny` | `[]` | Rules; accumulate across config files |
 | `rag.paths` | `[]` | Directories/files to index, e.g. `["docs", "README.md"]` |
+| `rag.rerank` | `off` | `voyage` or `http`: re-score the best candidates with a reranker (a paid call per search) |
+| `rag.vector_index` | `exact` | `ann`: an HNSW index for very large knowledge bases (`pip install 'rein-agent[ann]'`) |
 | `sql.connections.<name>.url` | — | SQLAlchemy URL, `${VAR}` expanded; `read_only = true` by default |
 | `hooks` | `[]` | `[[hooks]]` tables: `event`, `matcher`, `command`, `timeout_s` |
 | `api.betas` | `true` | Master switch for Claude beta features (also `REIN_NO_BETAS=1`) |
@@ -374,17 +376,24 @@ optional embeddings, scoped to the user (all projects) or the project. Relevant 
 each user turn automatically (hybrid relevance blended with importance and recency, never the same memory
 twice per session); pinned and high-importance ones go into the system prompt. A background extractor
 reviews recent turns with a small model using **structured outputs** and emits add/update/delete operations
-against the related memories it was shown, so knowledge is merged rather than duplicated. Compaction
-summaries are stored as episodic memories. The model can also call `memory_save`, `memory_search` and
-`memory_delete`; secrets are refused.
+against the related memories it was shown, so knowledge is merged rather than duplicated (an answer it
+can't use leaves those turns for the next run). Compaction summaries are stored as episodic memories. The
+model can also call `memory_save`, `memory_search` and `memory_delete`. Credentials never get in: every
+write is checked for key and token formats, passwords stated in prose ("the DB password is ..."), random-
+looking tokens and the exact key values rein holds; the extractor sees the conversation with them masked,
+and what is read back is masked too.
 
 **RAG.** `rag.paths` are indexed into `.rein/knowledge.db`: gitignore-aware walking, incremental updates
 (mtime/size, then content hash; deletions detected), and structure-aware chunking (Markdown heading paths,
-code split at definitions, line ranges kept). Retrieval fuses BM25 (FTS5) and vector similarity with
-Reciprocal Rank Fusion and merges adjacent chunks into passages. `knowledge_search` returns Claude's native
-**`search_result` blocks**, so answers carry real citations (`docs/runbook.md#L3-L12`) that the TUI lists as
-sources. Embeddings: Voyage, any OpenAI-compatible endpoint (e.g. Ollama), local fastembed, or none
-(BM25 still works well for code and exact terms). Optional Anthropic-style *contextual retrieval*.
+code split at definitions, line ranges kept). Retrieval fuses BM25 (FTS5; Chinese, Japanese and Korean text is
+indexed as overlapping two-character pieces, so words inside it are found) and vector similarity with
+Reciprocal Rank Fusion, optionally re-scores the best candidates with a reranker (`rag.rerank`: Voyage, or any
+Cohere-style `/rerank` endpoint), and merges adjacent chunks into passages. Vector search is exact by default;
+`rag.vector_index = "ann"` switches to an HNSW index for very large knowledge bases. `knowledge_search`
+returns Claude's native **`search_result` blocks**, so answers carry real citations (`docs/runbook.md#L3-L12`)
+that the TUI lists as sources. Embeddings: Voyage, any OpenAI-compatible endpoint (e.g. Ollama), local
+fastembed, or none (BM25 still works well for code and exact terms). Optional Anthropic-style *contextual
+retrieval*.
 
 **SQL.** Any SQLAlchemy URL, multiple named connections. `sql_schema` lists tables or shows columns, keys,
 indexes and sample rows; `sql_query` runs one statement with a row cap and timeout. Safety is layered:
@@ -459,10 +468,11 @@ model and an async `run`) and registering them on `runtime.registry` before crea
   the Responses API would; that costs some quality and cached tokens on long tool loops.
 - DeepSeek's vision support isn't enabled by default (its image input format wasn't verified); set
   `[models."deepseek-flash"] vision = true` to try it.
-- Keyword search (memory and the knowledge base) uses SQLite's `unicode61` tokenizer, which doesn't split
-  Chinese or Japanese into words; vector search is unaffected.
-- Vector search is exact brute force over a cached matrix: fine up to a few hundred thousand chunks; swap in
-  an ANN index beyond that.
+- Chinese, Japanese and Korean are searched by two-character pieces, not real words: a search finds what
+  it should, but pieces that straddle two words add a little noise to the ranking.
+- Exact vector search keeps every vector in memory as float32 (about 390 MiB per 100,000 chunks of 1,024
+  dimensions); `rag.vector_index = "ann"` halves that and searches in under a millisecond, and finds 99.8%
+  of the exact nearest neighbours at that size (measured).
 - The Python grep fallback checks its deadline between files, so one pathological regex on a long line can run
   past it (Python's `re` can't be interrupted); ripgrep has no such issue.
 - The default Voyage model name (`voyage-4`) is configurable; check it against Voyage's current docs.

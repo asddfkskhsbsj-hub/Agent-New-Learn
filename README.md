@@ -39,11 +39,17 @@ secrets redacted before the model sees them and every tool call in an audit trai
 - **Domain packs.** `ops` (probes, `log_search`, incident board, runbooks, postmortems), `finance` and
   `healthcare` (redaction of card numbers, IBANs, record numbers, ...): instructions, tools, rules,
   redaction and runbooks in plain files, and your own packs the same way.
-- **The plumbing a real agent needs.** MCP servers, RAG with citations, SQL with read-only enforced by the
-  database, long-term memory, an append-only transcript with compaction, sub-agents, hooks compatible with
-  Claude Code's, resumable sessions, and cost tracking per model.
+- **Long sessions that stay in budget.** Large tool output is cut before it enters the context, old tool
+  results are cleared server-side, and the conversation is compacted automatically (or with `/compact`),
+  all without rewriting history, so the prompt cache keeps working.
+- **Retrieval and memory.** Your documents are searched with BM25 keywords (Chinese, Japanese and Korean
+  too) and embeddings, fused with Reciprocal Rank Fusion, with an optional reranker and HNSW index, and
+  cited in answers; code is searched with `grep` (ripgrep, regex) and `glob`. Long-term memory recalls
+  preferences and facts across sessions and refuses to store credentials.
+- **The plumbing a real agent needs.** MCP servers, SQL with read-only enforced by the database,
+  sub-agents, hooks compatible with Claude Code's, resumable sessions, and cost tracking per model.
 
-It is about 21k lines of Python (74 modules) and a 2.7k-line web page, built on established libraries
+It is about 22k lines of Python (78 modules) and a 2.7k-line web page, built on established libraries
 (the Anthropic and MCP SDKs, SQLAlchemy and sqlglot, SQLite FTS5, pydantic, rich, prompt_toolkit), and
 small enough to read end to end.
 
