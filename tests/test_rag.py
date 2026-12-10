@@ -485,3 +485,53 @@ async def test_without_usearch_an_ann_index_falls_back_to_exact_search(
     assert await kb.search("retries", 3)
     assert isinstance(kb._vectors, vectors.ExactIndex) and "needs usearch" in caplog.text
     kb.close()
+
+
+async def test_a_path_filter_finds_its_passages_however_many_outrank_them_elsewhere(tmp_path: Path) -> None:
+    (tmp_path / "docs").mkdir()
+    for i in range(60):  # 60 notes that say "retry" more often than the one document under docs/
+        (tmp_path / f"note{i}.md").write_text(f"# Note {i}\n\nretry retry retry retry, attempt {i}\n")
+    (tmp_path / "docs" / "policy.md").write_text("# Policy\n\nA failed call gets one retry after a pause.\n")
+    kb = KnowledgeBase(tmp_path, RagConfig(paths=["."]), HashEmbedder(), db_path=tmp_path / "kb.db")
+    await kb.index()
+    assert "docs/policy.md" not in [h.path for h in await kb.search("retry", 3)]  # (outranked everywhere)
+    assert [h.path for h in await kb.search("retry", 3, path_glob="docs/**")] == ["docs/policy.md"]
+    assert await kb.search("retry", 3, path_glob="nothing/**") == []
+    kb.close()
+
+
+async def test_text_sent_to_embedding_and_reranking_services_carries_no_credentials(tmp_path: Path) -> None:
+    from rein.redact import Redactor
+
+    class Recorder(HashEmbedder):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seen: list[str] = []
+
+        async def embed(self, texts: list[str], kind: Any) -> Any:
+            self.seen += texts
+            return await super().embed(texts, kind)
+
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "ops.md").write_text(
+        "# Deploy\n\nThe deploy bot uses ghp_abcdefghijklmnopqrstuvwxyz0123456789 and bills card 4111 1111 1111 1111.\n"
+    )
+    embedder, reranker = Recorder(), FakeReranker("Deploy")
+    kb = KnowledgeBase(
+        tmp_path,
+        RagConfig(paths=["docs"]),
+        embedder,
+        db_path=tmp_path / "kb.db",
+        reranker=reranker,
+        redact=lambda t: Redactor(["card"]).text(t)[
+            0
+        ],  # what the runtime passes for a pack that redacts cards
+    )
+    await kb.index()
+    hits = await kb.search("deploy token ghp_abcdefghijklmnopqrstuvwxyz0123456789", 3)
+    sent = " ".join([*embedder.seen, *reranker.seen[-1]])
+    assert "ghp_" not in sent and "4111" not in sent  # not in documents, queries or candidates
+    assert (
+        "ghp_abcdefghijklmnopqrstuvwxyz0123456789" in hits[0].text
+    )  # (the model's own view goes through the executor's redactor)
+    kb.close()

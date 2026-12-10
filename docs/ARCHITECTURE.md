@@ -351,7 +351,8 @@ The extractor runs every `extract_every_turns` turns and at exit, in the backgro
 cursor. It shows the small model the related existing memories with their ids and asks, under a strict
 JSON schema (structured outputs; forced tool use is not available on current models), for add/update/
 delete operations; updates and deletes are only accepted for ids it was shown. Near-duplicates on add are
-merged (Jaccard ≥ 0.8 or cosine ≥ 0.93). An answer that isn't the JSON asked for raises `ExtractionError`:
+merged (Jaccard ≥ 0.8 or cosine ≥ 0.93). An answer that isn't the JSON asked for (no `operations` list,
+or an entry of another shape) raises `ExtractionError`:
 the cursor stays and those turns are tried again, up to three unusable answers in a row, after which they
 are skipped so one window can't hold memory up; a provider error never moves the cursor. New content
 without a fresh vector clears the old one, and vectors that are missing or from another model are embedded
@@ -379,6 +380,11 @@ overlapping two-character pieces (`unicode61` would make one token of a whole ru
 could never be found), at index time and in queries alike. The function is registered on every
 connection as `rein_fts`, so the memory index's triggers and the migrations that rebuilt both indexes
 prepare text the same way, inside SQLite, without re-reading or re-embedding anything.
+
+A path filter (`path_glob`) is applied inside both retrievals, before their limits, so a narrow path
+still gets its best candidates however many passages elsewhere outrank them; with a filter, vector search
+is exact over that path's vectors. Text sent to an embedding or reranking service passes `_egress` first:
+credentials removed (the `secrets` and `assignments` detectors) and the pack's redaction applied.
 
 Search takes the top 40+ from BM25 (`bm25()` weighted toward headings and paths) and from vector search,
 fuses them with RRF (k = 60), optionally reranks, and merges adjacent chunks of the same document into one

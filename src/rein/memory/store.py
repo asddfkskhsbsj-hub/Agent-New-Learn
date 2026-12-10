@@ -74,6 +74,9 @@ class ExtractionError(RuntimeError):
     """The extractor's answer could not be used (the turns it covered are retried)."""
 
 
+EXTRACTION_FIELDS = frozenset(EXTRACTION_SCHEMA["properties"]["operations"]["items"]["required"])
+
+
 @dataclass(slots=True)
 class Memory:
     id: int
@@ -457,9 +460,26 @@ class MemoryStore:
         return changes
 
 
-def _operations(text: str) -> list[Any] | None:
-    """The ``operations`` list from the extractor's answer, also when wrapped in a code fence
-    (common in JSON mode without a schema); None when there is no usable JSON object."""
+def _valid_operation(op: Any) -> bool:
+    """Whether ``op`` has the shape EXTRACTION_SCHEMA asks for (whether it may be applied is decided later)."""
+    if not isinstance(op, dict) or not EXTRACTION_FIELDS <= op.keys():
+        return False
+    mid, importance = op["id"], op["importance"]
+    return (
+        op["op"] in ("add", "update", "delete")
+        and (mid is None or (isinstance(mid, int) and not isinstance(mid, bool)))
+        and (op["op"] == "add" or mid is not None)
+        and isinstance(op["content"], str)
+        and op["kind"] in ("preference", "fact", "procedure")
+        and op["scope"] in ("user", "project")
+        and isinstance(importance, int)
+        and not isinstance(importance, bool)
+    )
+
+
+def _operations(text: str) -> list[dict[str, Any]] | None:
+    """The ``operations`` list from the extractor's answer, also when wrapped in a code fence (common in
+    JSON mode without a schema); None unless it is there and every operation has the expected shape."""
     candidates = [text.strip()]
     if (m := re.search(r"\{.*\}", text, re.S)) is not None:
         candidates.append(m.group(0))
@@ -468,8 +488,9 @@ def _operations(text: str) -> list[Any] | None:
             data = json.loads(c)
         except ValueError:
             continue
-        if isinstance(data, dict) and isinstance(data.get("operations", []), list):
-            return [op for op in data.get("operations", []) if isinstance(op, dict)]
+        ops = data.get("operations") if isinstance(data, dict) else None
+        if isinstance(ops, list) and all(_valid_operation(op) for op in ops):
+            return ops
     return None
 
 

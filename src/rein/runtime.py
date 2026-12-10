@@ -162,6 +162,7 @@ class Runtime:
                 embedder,
                 contextualizer=rt._contextualize if settings.rag.contextual else None,
                 reranker=make_reranker(settings.rag, creds.get),
+                redact=(lambda text: rt.redactor.text(text)[0]) if rt.redactor else None,
             )
         if settings.memory.enabled:
             known = all_key_envs(settings)

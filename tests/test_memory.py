@@ -258,11 +258,39 @@ async def test_extraction_applies_operations(db):
     assert "Deploys happen on Fridays" in req.messages[0]["content"][0]["text"]  # related memories were shown
 
 
+ADD = {"op": "add", "id": None, "content": "x", "kind": "fact", "scope": "project", "importance": 3}
+
+
 def test_memory_operations_tolerate_code_fences() -> None:
     from rein.memory.store import _operations
 
-    assert _operations('```json\n{"operations": [{"op": "add"}]}\n```') == [{"op": "add"}]
+    assert _operations(f"```json\n{json.dumps({'operations': [ADD]})}\n```") == [ADD]
+    assert _operations('{"operations": []}') == []  # (a review that found nothing to keep)
     assert _operations("[1, 2]") is None and _operations("nope") is None
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {},  # no operations at all is not "nothing to keep"
+        {"ops": [ADD]},
+        {"operations": "add"},
+        {"operations": [ADD, "add"]},  # one entry that isn't an operation spoils the answer
+        {"operations": [{**ADD, "op": "merge"}]},
+        {"operations": [{**ADD, "kind": "secret"}]},
+        {"operations": [{**ADD, "importance": "high"}]},
+        {"operations": [{**ADD, "op": "update", "id": None}]},  # an update names what it updates
+        {"operations": [{k: v for k, v in ADD.items() if k != "scope"}]},
+    ],
+)
+async def test_an_answer_not_shaped_like_the_schema_is_unusable(db, answer: dict[str, Any]) -> None:
+    from rein.memory.store import ExtractionError
+
+    mem = MemoryStore(db, "/p")
+    convo = [{"role": "user", "content": [{"type": "text", "text": "Please remember my preferences. " * 8}]}]
+    with pytest.raises(ExtractionError):
+        await mem.extract(FakeProvider([[text(json.dumps(answer))]]), "m", convo, "s1")
+    assert mem.list() == []
 
 
 async def test_memory_update_refuses_an_empty_memory(db) -> None:
