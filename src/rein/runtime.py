@@ -33,6 +33,7 @@ from rein.llm import anthropic_provider
 from rein.llm.anthropic_provider import server_tool_definitions
 from rein.llm.base import ModelRequest, Provider, complete
 from rein.llm.router import KeyStatus, ProviderRouter
+from rein.memory.guard import SecretGuard
 from rein.memory.store import MemoryStore
 from rein.models import get_model
 from rein.packs import Pack, pack_prompt_block, project_runbooks, resolve_pack
@@ -160,7 +161,10 @@ class Runtime:
                 contextualizer=rt._contextualize if settings.rag.contextual else None,
             )
         if settings.memory.enabled:
-            rt.services.memory = MemoryStore(db, str(root), embedder)
+            known = all_key_envs(settings)
+            rt.services.memory = MemoryStore(
+                db, str(root), embedder, guard=SecretGuard(lambda: creds.secret_values(known))
+            )
         if settings.mcp.enabled and start_mcp:
             specs = load_mcp_specs(root, lookup=creds.get, trusted=trusted)
             if specs:

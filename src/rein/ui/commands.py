@@ -353,7 +353,11 @@ async def cmd_memory(app: ReinApp, arg: str) -> None:
         for m, score in await mem.search(rest, 10):
             app.console.print(Text(f"  {score:.2f} ", style="dim") + Text(m.render()))
     elif sub == "add" and rest:
-        mid, created = await mem.add(rest, scope="project")
+        try:
+            mid, created = await mem.add(rest, scope="project")
+        except ValueError as e:
+            app.console.print(Text(f"Not saved: {e}", style="err"))
+            return
         app.console.print(Text(f"{'Saved' if created else 'Merged into'} memory #{mid}.", style="muted"))
     elif sub in ("forget", "delete") and rest.strip().lstrip("#").isdigit():
         ok = mem.delete(int(rest.strip().lstrip("#")))

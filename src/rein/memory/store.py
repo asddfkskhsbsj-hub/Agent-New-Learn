@@ -13,6 +13,10 @@ module is the long-term store that survives across sessions:
   and a background **extractor** that reviews recent turns with a small model
   using structured outputs and emits add/update/delete operations against the
   related memories it was shown (so near-duplicates get merged, not piled up).
+* **Secrets** never get in, whoever proposes the memory: every write is checked by
+  :class:`~rein.memory.guard.SecretGuard`, the extractor sees the conversation with
+  secrets masked, and what is read back is masked too (also secrets stored by
+  earlier versions, which opening the store masks in place).
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ import numpy as np
 from rein.core.messages import Message, blocks, user_message
 from rein.core.prompts import MEMORY_EXTRACTION_PROMPT
 from rein.llm.base import ModelRequest, Provider, complete
+from rein.memory.guard import SecretGuard
 from rein.rag.embeddings import Embedder
 from rein.storage.db import Database
 from rein.storage.fts import match_query, terms
@@ -38,10 +43,6 @@ from rein.storage.fts import match_query, terms
 log = logging.getLogger(__name__)
 
 KINDS = ("preference", "fact", "procedure", "episode")
-_SECRETISH = re.compile(
-    r"(sk-[A-Za-z0-9_\-]{16,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY|"
-    r"xox[baprs]-[A-Za-z0-9\-]{10,}|(?i:password\s*[:=]\s*\S{6,}))"
-)
 
 EXTRACTION_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -84,25 +85,45 @@ class Memory:
         return f"[#{self.id} {self.scope}/{self.kind}] {self.content}"
 
 
-def _row(r: Any) -> Memory:
-    return Memory(
-        r["id"],
-        r["scope"],
-        r["kind"],
-        r["content"],
-        r["importance"],
-        bool(r["pinned"]),
-        r["created_at"],
-        r["updated_at"],
-        r["use_count"],
-    )
-
-
 class MemoryStore:
-    def __init__(self, db: Database, project: str, embedder: Embedder | None = None) -> None:
+    def __init__(
+        self,
+        db: Database,
+        project: str,
+        embedder: Embedder | None = None,
+        *,
+        guard: SecretGuard | None = None,
+    ) -> None:
         self.db = db
         self.project = project
         self.embedder = embedder
+        self.guard = guard or SecretGuard()
+        self._mask_stored()
+
+    def _mask_stored(self) -> None:
+        """Mask, in place, secrets that memories already hold (stored by earlier versions, or a key
+        rotated into the environment since): they must not stay at rest, in the index or in a vector."""
+        masked = 0
+        for r in self.db.query("SELECT id, content FROM memories"):
+            clean = self.guard.mask(r["content"])
+            if clean != r["content"]:
+                self.db.execute("UPDATE memories SET content=?, embedding=NULL WHERE id=?", (clean, r["id"]))
+                masked += 1
+        if masked:
+            log.warning("masked secrets in %d stored memor%s", masked, "y" if masked == 1 else "ies")
+
+    def _row(self, r: Any) -> Memory:
+        return Memory(
+            r["id"],
+            r["scope"],
+            r["kind"],
+            self.guard.mask(r["content"]),
+            r["importance"],
+            bool(r["pinned"]),
+            r["created_at"],
+            r["updated_at"],
+            r["use_count"],
+        )
 
     # ---------------------------------------------------------------- writes
 
@@ -121,8 +142,7 @@ class MemoryStore:
         content = " ".join(content.split())
         if not content:
             raise ValueError("empty memory")
-        if _SECRETISH.search(content):
-            raise ValueError("refusing to store something that looks like a secret")
+        self.guard.check(content)
         kind = kind if kind in KINDS else "fact"
         scope = "user" if scope == "user" else "project"
         importance = max(1, min(5, int(importance)))
@@ -169,8 +189,7 @@ class MemoryStore:
             content = " ".join(content.split())
             if not content:
                 raise ValueError("empty memory")
-            if _SECRETISH.search(content):  # (every write path, not just add)
-                raise ValueError("refusing to store something that looks like a secret")
+            self.guard.check(content)  # (every write path, not just add)
             sets.append("content=?")
             params.append(content)
         if importance is not None:
@@ -196,7 +215,7 @@ class MemoryStore:
         return cur.rowcount > 0
 
     async def add_episode(self, summary: str, session_id: str) -> None:
-        text = " ".join(summary.split())[:1500]
+        text = self.guard.mask(" ".join(summary.split()))[:1500]  # (a summary is kept, its secrets not)
         if text:
             await self.add(
                 f"Earlier session ({time.strftime('%Y-%m-%d')}): {text}",
@@ -229,7 +248,7 @@ class MemoryStore:
             params.append(kind)
         q += " ORDER BY pinned DESC, importance DESC, updated_at DESC LIMIT ?"
         params.append(limit)
-        return [_row(r) for r in self.db.query(q, params)]
+        return [self._row(r) for r in self.db.query(q, params)]
 
     def core(self, limit: int = 12) -> builtins.list[str]:
         """Pinned and high-importance non-episodic memories for the system prompt."""
@@ -238,7 +257,7 @@ class MemoryStore:
             " ORDER BY pinned DESC, importance DESC, updated_at DESC LIMIT ?",
             (*self._visible_params(), limit),
         )
-        return [f"[{r['scope']}/{r['kind']}] {r['content']}" for r in rows]
+        return [f"[{r['scope']}/{r['kind']}] {self.guard.mask(r['content'])}" for r in rows]
 
     async def search(
         self, query: str, k: int = 5, *, kinds: tuple[str, ...] | None = None, exclude: set[int] | None = None
@@ -274,7 +293,9 @@ class MemoryStore:
         if not ids:
             return []
         marks = ",".join("?" * len(ids))
-        mems = {r["id"]: _row(r) for r in self.db.query(f"SELECT * FROM memories WHERE id IN ({marks})", ids)}
+        mems = {
+            r["id"]: self._row(r) for r in self.db.query(f"SELECT * FROM memories WHERE id IN ({marks})", ids)
+        }
         top = max(cands.values())
         now = time.time()
         scored = []
@@ -330,7 +351,7 @@ class MemoryStore:
         self, provider: Provider, model: str, messages: builtins.list[Message], session_id: str
     ) -> builtins.list[str]:
         """Review recent turns and apply add/update/delete operations. Returns a change log."""
-        excerpt = render_excerpt(messages)
+        excerpt = self.guard.mask(render_excerpt(messages))  # the extractor never sees a secret
         if len(excerpt) < 200:
             return []
         related = await self.search(excerpt[-3000:], 12)

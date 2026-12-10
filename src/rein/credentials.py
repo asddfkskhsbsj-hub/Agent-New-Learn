@@ -224,6 +224,15 @@ class Credentials:
                 return str(f.path)
         return None
 
+    def secret_values(self, names: Iterable[str] = ()) -> set[str]:
+        """The values of the variables that hold secrets, from the environment and the ``.env`` files:
+        ``names`` (the provider keys) and every variable whose name says so (``*_TOKEN``, ``*PASSWORD``...)."""
+        from rein.redact import is_secret_name
+
+        wanted = set(names)
+        sources = [self.environ, *(f.values for f in self.files)]
+        return {v for src in sources for k, v in src.items() if v and (k in wanted or is_secret_name(k))}
+
     def insecure_files(self) -> list[Path]:
         return [f.path for f in self.files if f.insecure and f.values]
 

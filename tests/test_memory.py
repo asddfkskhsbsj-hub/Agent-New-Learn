@@ -43,10 +43,158 @@ async def test_scopes_are_isolated(db):
     assert not b.delete(pid)  # another project can't touch it
 
 
-async def test_refuses_secrets(db):
+SECRETS = [
+    "The API key is sk-ant-api03-abcdefghijklmnopqrstuvwxyz",
+    "The staging DB password is hunter2xyz",  # stated in prose: no "password=" for a regex to find
+    "the password is Summer2024!",
+    "The PIN is 482913.",
+    "数据库密码是 Tr0ub4dor&3",
+    "API key: AbCdEf1234567890xyz",
+    "Connect with postgres://app:s3cretpass@db.internal:5432/app",
+    "github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP",
+    "Google key AIzaSyA1234567890abcdefghijklmnopqrstuv",
+    "Stripe uses sk_live_abcdefghijklmnop1234",
+    "Session token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+    "Use token aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1 for staging",  # random-looking, in no known format
+]
+ORDINARY = [
+    "The deploy token is stored in Vault under secret/deploy.",
+    "密码存放在保险库里，不要写进代码。",
+    "The API key is in 1Password.",
+    "Token budget is 200000 per day.",
+    "password reset emails go through SendGrid.",
+    "Commit 3f9a1c2e4b5d6f7081920a1b2c3d4e5f60718293 introduced the regression.",
+    "Request id 123e4567-e89b-12d3-a456-426614174000 failed.",
+    "Use MemoryStoreSearchResult and KnowledgeBaseIndexReport types.",
+    "Set TEST_DATABASE_URL_FOR_CI_RUNS in the workflow.",
+    "The model is claude-opus-5-5 with effort high.",
+]
+
+
+@pytest.mark.parametrize("content", SECRETS)
+async def test_secrets_are_refused_on_every_write(db, content: str) -> None:
     mem = MemoryStore(db, "/p")
-    with pytest.raises(ValueError):
-        await mem.add("The API key is sk-ant-api03-abcdefghijklmnopqrstuvwxyz")
+    with pytest.raises(ValueError, match="secret"):
+        await mem.add(content)
+    mid, _ = await mem.add("The deploy script lives in ops/deploy.sh.")
+    with pytest.raises(ValueError, match="secret"):
+        mem.update(mid, content=content)
+    assert [m.content for m in mem.list()] == ["The deploy script lives in ops/deploy.sh."]
+
+
+@pytest.mark.parametrize("content", SECRETS)
+def test_masked_text_holds_no_secret_and_keeps_its_prose(content: str) -> None:
+    from rein.memory.guard import MASK, SecretGuard
+
+    guard = SecretGuard()
+    masked = guard.mask(f"Before. {content}, after.")
+    assert MASK in masked and guard.find(masked) == []  # (so a masked summary can be stored)
+    assert masked.startswith("Before. ") and masked.endswith(", after.")
+
+
+def test_the_secret_check_is_linear() -> None:
+    import time
+
+    from rein.memory.guard import SecretGuard
+
+    guard = SecretGuard(lambda: {"abcdefgh12345"})
+    for sample in ("token " * 50_000, "aB3" * 100_000, "pass is " * 40_000, "密码" * 100_000, "x=" * 150_000):
+        t0 = time.perf_counter()
+        guard.mask(sample)
+        assert time.perf_counter() - t0 < 3, sample[:20]
+
+
+@pytest.mark.parametrize("content", ORDINARY)
+async def test_ordinary_facts_are_kept(db, content: str) -> None:
+    mem = MemoryStore(db, "/p")
+    await mem.add(content)
+    assert [m.content for m in mem.list()] == [content]
+
+
+async def test_the_values_rein_holds_are_refused_in_any_form(db) -> None:
+    from rein.memory.guard import SecretGuard
+
+    mem = MemoryStore(db, "/p", guard=SecretGuard(lambda: {"plainlowercasevalue", "true"}))
+    with pytest.raises(ValueError, match="secret"):
+        await mem.add("Remember plainlowercasevalue for the staging bucket.")  # no shape gives it away
+    await mem.add("Feature flags default to true.")  # values shorter than 8 characters are not matched
+
+
+async def test_the_runtime_refuses_its_own_keys(make_runtime: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ACME_SERVICE_TOKEN", "plainlowercasevalue")
+    rt = await make_runtime([])
+    if rt.services.memory is None:
+        pytest.skip("memory disabled")
+    with pytest.raises(ValueError, match="secret"):
+        await rt.services.memory.add("The ACME bucket uses plainlowercasevalue.")
+
+
+async def test_secrets_already_stored_are_masked_in_place_and_never_read_back(db) -> None:
+    db.execute(  # what an earlier version could store
+        "INSERT INTO memories(scope, project, kind, content, importance, pinned, created_at, updated_at, embedding)"
+        " VALUES ('project', '/p', 'fact', 'The staging DB password is hunter2xyz', 5, 1, 0, 0, x'00')"
+    )
+    mem = MemoryStore(db, "/p")
+    row = db.one("SELECT content, embedding FROM memories")
+    assert "hunter2xyz" not in row["content"] and row["embedding"] is None  # gone at rest, and its vector
+    assert db.query("SELECT rowid FROM memories_fts WHERE memories_fts MATCH 'hunter2xyz'") == []
+    assert "[secret withheld]" in mem.list()[0].content and "hunter2xyz" not in " ".join(mem.core())
+
+
+async def test_episodes_keep_the_summary_without_its_secrets(db) -> None:
+    mem = MemoryStore(db, "/p")
+    await mem.add_episode(
+        "Fixed the deploy; the staging DB password is hunter2xyz, rotated afterwards.", "s1"
+    )
+    (ep,) = mem.list(kind="episode")
+    assert "Fixed the deploy" in ep.content and "hunter2xyz" not in ep.content
+
+
+async def test_the_extractor_never_sees_a_secret_and_cannot_store_one(db) -> None:
+    mem = MemoryStore(db, "/p")
+    ops = {
+        "operations": [
+            {
+                "op": "add",
+                "id": None,
+                "content": "The staging DB password is hunter2xyz",
+                "kind": "fact",
+                "scope": "project",
+                "importance": 5,
+            },
+            {
+                "op": "add",
+                "id": None,
+                "content": "Staging runs on db.internal.",
+                "kind": "fact",
+                "scope": "project",
+                "importance": 3,
+            },
+        ]
+    }
+    provider = FakeProvider([[text(json.dumps(ops))]])
+    convo = [
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "The staging DB password is hunter2xyz. " * 6}],
+        },
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "Connecting to staging now. " * 6},
+                {
+                    "type": "tool_use",
+                    "id": "t1",
+                    "name": "bash",
+                    "input": {"command": "PGPASSWORD=hunter2xyz psql -h db.internal"},
+                },
+            ],
+        },
+    ]
+    changes = await mem.extract(provider, "claude-haiku-5-5", convo, "s1")
+    sent = provider.requests[0].messages[0]["content"][0]["text"]
+    assert "hunter2xyz" not in sent and "[secret withheld]" in sent
+    assert [m.content for m in mem.list()] == ["Staging runs on db.internal."] and len(changes) == 1
 
 
 async def test_search_recall_and_core(db):
@@ -117,20 +265,12 @@ def test_memory_operations_tolerate_code_fences() -> None:
     assert _operations("[1, 2]") is None and _operations("nope") is None
 
 
-async def test_memory_update_refuses_secrets() -> None:
-    from rein.memory.store import MemoryStore
-
-    db = Database(":memory:")
-    try:
-        mem = MemoryStore(db, "/p")
-        mid, _ = await mem.add("The deploy script lives in ops/deploy.sh.")
-        with pytest.raises(ValueError, match="secret"):
-            mem.update(mid, content="deploy token is ghp_abcdefghijklmnopqrstuvwxyz0123")
-        with pytest.raises(ValueError):
-            mem.update(mid, content="   ")
-        assert mem.list()[0].content == "The deploy script lives in ops/deploy.sh."
-    finally:
-        db.close()
+async def test_memory_update_refuses_an_empty_memory(db) -> None:
+    mem = MemoryStore(db, "/p")
+    mid, _ = await mem.add("The deploy script lives in ops/deploy.sh.")
+    with pytest.raises(ValueError):
+        mem.update(mid, content="   ")
+    assert mem.list()[0].content == "The deploy script lives in ops/deploy.sh."
 
 
 async def test_failed_memory_extraction_keeps_the_cursor(make_runtime: Any) -> None:

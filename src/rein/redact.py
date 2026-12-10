@@ -124,7 +124,7 @@ _CODE_IDENT = re.compile(
 _UNQUOTED_END = re.compile(r"[\s\"',;)}\]>]")
 
 
-def _is_secret_key(key: str) -> bool:
+def is_secret_name(key: str) -> bool:
     """PGPASSWORD, db.password, clientSecret, aws_secret_access_key, X-Api-Key, mysql_pwd, ..."""
     norm = re.sub(r"[_.\-]", "", key).lower()
     if norm in ("pwd", "oldpwd"):  # the shell's working directories
@@ -173,7 +173,7 @@ def _value(text: str, pos: int, key: str) -> Span | None:
 
 def _assignments(text: str) -> Iterator[Span]:
     for m in _KEY.finditer(text):
-        if _is_secret_key(m.group(1)) and (span := _value(text, m.end(), m.group(1))) is not None:
+        if is_secret_name(m.group(1)) and (span := _value(text, m.end(), m.group(1))) is not None:
             yield span
 
 
