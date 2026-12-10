@@ -410,8 +410,11 @@ def test_the_ann_index_finds_what_exact_search_finds() -> None:
         ]
     )
     assert recall >= 0.95
-    cid, score = ann.search(x[5], 1)[0]
-    assert cid == 5 and score == pytest.approx(1.0, abs=1e-2)  # (a similarity, like the exact index)
+    # Scores are similarities, as the exact index gives them. (Not "the top hit is the vector itself":
+    # an approximate graph may miss any one neighbour, and its multi-threaded build differs by machine.)
+    hits = ann.search(x[5], 5)
+    assert all(score == pytest.approx(float(x[cid] @ x[5]), abs=1e-2) for cid, score in hits)
+    assert hits[0][0] in {c for c, _ in exact.search(x[5], 3)}
 
 
 async def test_the_knowledge_base_searches_the_same_with_an_ann_index_and_saves_it(
