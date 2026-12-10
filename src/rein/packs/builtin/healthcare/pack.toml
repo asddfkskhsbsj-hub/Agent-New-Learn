@@ -1,0 +1,26 @@
+name = "healthcare"
+title = "Healthcare data"
+description = "Work with clinical and patient data under minimum-necessary rules: SSNs, record numbers, birth dates, phone numbers and emails in tool results and attachments are redacted by pattern, and images are withheld."
+tools = ["runbook"]
+redact = ["ssn", "email", "phone", "secrets", "assignments"]
+redact_attachments = true
+images = "withhold"  # text patterns can't check a scan or a screenshot
+starters = [
+  "Summarise the discharge notes in this folder by diagnosis, without identifying patients.",
+  "Check this export for fields that could identify a patient before it is shared.",
+]
+
+# Only the value (the group named v) is replaced; the label stays readable. Keys may be quoted (JSON),
+# prefixed (patient_dob) or followed by ":", "=", "," (CSV), "#" or "-".
+[[redact_patterns]]
+name = "mrn"
+regex = '''(?i)(?<![A-Za-z0-9])(?:[a-z_]{0,20}mrn|medical[ _]record(?:[ _](?:number|no\.?|num|nr))?|patient[ _]?id)["']?[ \t]*[:#=,\-]?[ \t]*["']?(?P<v>[A-Z0-9][A-Z0-9-]{3,19})(?![A-Za-z0-9])'''
+
+[[redact_patterns]]
+name = "dob"
+regex = '''(?i)(?<![A-Za-z0-9])(?:[a-z_]{0,20}dob|date[ _]of[ _]birth|birth[ _]?date)["']?[ \t]*[:=,\-]?[ \t]*["']?(?P<v>\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]{0,6}\.? \d{1,2},? \d{4}|\d{1,2} (?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]{0,6}\.? \d{4})'''
+
+[[prompts]]
+name = "deidentify"
+description = "Check data for identifiers before sharing"
+file = "prompts/deidentify.md"

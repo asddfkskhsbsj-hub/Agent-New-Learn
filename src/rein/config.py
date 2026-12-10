@@ -244,6 +244,10 @@ class Settings(_Model):
     mcp: McpConfig = Field(default_factory=McpConfig)
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
     models: dict[str, ModelOverride] = Field(default_factory=dict)
+    # The domain pack (rein.packs) new sessions use: "ops", "finance", "healthcare" or one of your own.
+    pack: str | None = None
+    # Redaction kinds applied to tool results and attachments, on top of the pack's (rein.redact.KINDS).
+    redact: list[str] = Field(default_factory=list)
 
 
 class ConfigError(Exception):
@@ -255,6 +259,7 @@ _ACCUMULATE = {
     ("permissions", "deny"),
     ("permissions", "additional_dirs"),
     ("hooks",),
+    ("redact",),
 }
 
 
@@ -298,6 +303,8 @@ def _env_layer(env: Lookup) -> dict[str, Any]:
         layer.setdefault("model", {})["effort"] = e
     if pm := env("REIN_PERMISSION_MODE"):
         layer.setdefault("permissions", {})["mode"] = pm
+    if pk := env("REIN_PACK"):
+        layer["pack"] = pk
     if (nb := env("REIN_NO_BETAS")) is not None and nb.strip().lower() not in _FALSY:
         layer.setdefault("api", {})["betas"] = False
     return layer
@@ -374,6 +381,30 @@ def persist_allow_rule(project_root: Path, rule: str) -> None:
     tmp.replace(f)  # atomic on POSIX and Windows
     if was_trusted:
         trust.repin(project_root)  # rein's own write doesn't withdraw the trust the user gave
+
+
+def granted_rules(project_root: Path) -> list[str]:
+    """The "always allow" grants saved for this project (``.rein/permissions.local.json``)."""
+    return list(_granted_permissions(project_root).get("permissions", {}).get("allow", []))
+
+
+def revoke_allow_rule(project_root: Path, rule: str) -> bool:
+    """Remove a saved grant; False when it wasn't one (rules from config files are edited there)."""
+    from rein import trust
+
+    current = granted_rules(project_root)
+    if rule not in current:
+        return False
+    was_trusted = trust.real_is_trusted(project_root)
+    f = _grants_file(project_root)
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(
+        json.dumps({"allow": [r for r in current if r != rule]}, indent=2) + "\n", encoding="utf-8"
+    )
+    tmp.replace(f)
+    if was_trusted:
+        trust.repin(project_root)  # rein's own write doesn't withdraw the trust the user gave
+    return True
 
 
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")

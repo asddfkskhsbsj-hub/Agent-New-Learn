@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from rein.config import Settings
+from rein.core.audit import AuditLog
 from rein.core.context import ContextManager
 from rein.core.events import (
     Citation,
@@ -68,6 +69,7 @@ from rein.core.permissions import ApprovalRequest, ApprovalResponse, PermissionE
 from rein.core.session import LEASE_TTL_S, Session, SessionConflict, SessionStore
 from rein.llm.base import ContextOverflowError, ModelRequest, ModelResponse, Provider, ProviderError
 from rein.models import get_model, normalize_effort
+from rein.redact import Redactor
 from rein.tools.base import FileTracker, Services, ToolContext, ToolRegistry
 
 log = logging.getLogger(__name__)
@@ -141,6 +143,8 @@ class Agent:
         depth: int = 0,
         effort: str | None = None,
         purpose: str = "main",
+        redactor: Redactor | None = None,
+        audit: AuditLog | None = None,
     ) -> None:
         self.settings = settings
         self.provider = provider
@@ -175,8 +179,15 @@ class Agent:
         self._interrupted_partial: str | None = None
         self._partial: list[str] = []
         self._emit_queue: asyncio.Queue[Event] | None = None
+        self.redactor = redactor
         self.executor = ToolExecutor(
-            tools, permissions, hooks, self._make_ctx, max_result_chars=settings.context.tool_result_max_chars
+            tools,
+            permissions,
+            hooks,
+            self._make_ctx,
+            max_result_chars=settings.context.tool_result_max_chars,
+            redactor=redactor,
+            audit=(lambda entry: audit.record(session.id, entry)) if audit is not None else None,
         )
 
     # ------------------------------------------------------------------ setup

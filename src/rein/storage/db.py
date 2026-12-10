@@ -91,6 +91,27 @@ MIGRATIONS: list[str] = [
     ALTER TABLE sessions ADD COLUMN lease_until REAL;
     ALTER TABLE sessions ADD COLUMN state_version INTEGER NOT NULL DEFAULT 0;
     """,
+    # v3: an audit trail of every tool call: what ran, how it was authorized, and its outcome.
+    """
+    CREATE TABLE audit_log (
+        id INTEGER PRIMARY KEY,
+        ts REAL NOT NULL,
+        session_id TEXT,
+        project TEXT,
+        call_id TEXT,
+        tool TEXT NOT NULL,
+        label TEXT,
+        input_json TEXT,
+        decision TEXT NOT NULL,
+        reason TEXT,
+        is_error INTEGER NOT NULL DEFAULT 0,
+        summary TEXT,
+        seconds REAL,
+        redacted TEXT
+    );
+    CREATE INDEX audit_session ON audit_log(session_id, ts);
+    CREATE INDEX audit_project ON audit_log(project, ts);
+    """,
 ]
 
 

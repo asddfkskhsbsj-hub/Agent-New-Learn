@@ -4,7 +4,10 @@
 Claude Code and Codex, kept small enough to read end to end (about 15k lines of Python in 63 modules, plus 6k lines of
 tests), with the pieces a real agent needs:
 streaming TUI and a browser UI, tools, MCP, RAG with citations, SQL, long-term memory, context management,
-permissions, hooks, sub-agents, sessions and cost tracking.
+permissions, hooks, sub-agents, sessions and cost tracking. **Domain packs** turn the general agent into a
+specialist for one kind of work: the flagship, `--pack ops`, is an on-call troubleshooter with read-only
+probes, log clustering, an incident board and postmortems, with every tool call in an audit trail and
+secrets redacted before the model sees them.
 
 ```text
  > fix the add function
@@ -43,6 +46,7 @@ policy, permissions and memory policy.
 
 - [Quick start](#quick-start)
 - [Using rein](#using-rein)
+- [Domain packs](#domain-packs)
 - [What's inside](#whats-inside)
 - [Configuration](#configuration)
 - [Design decisions](#design-decisions)
@@ -241,7 +245,7 @@ hang. Exit code 0 means the turn ended normally.
 rein web                   # opens the same agent in your browser; --port N, --no-open, -c / -r ID, -m ...
 ```
 
-![rein web: a finished turn with folded tool calls, a diff and a table](docs/images/web-light.png)
+![rein web with the ops pack: a finished investigation, folded tool calls, and the incident board in the activity panel](docs/images/web-ops.png)
 
 The page streams the reply as it is written, folds tool calls into one line per group ("Read 1 file,
 searched for 1 pattern"; click to see each call, its output or diff), and asks for approvals in a card in
@@ -252,8 +256,32 @@ chats; the box below the reply shows the permission mode (click or Shift+Tab to 
 effort (click to change); Esc stops a turn. Every open tab shows the same conversation, and a tab that
 reconnects gets it back, including a turn still running: the last 20 turns at once, earlier ones a page
 at a time with **Show earlier messages** (the whole transcript stays stored; nothing is dropped). Light and dark follow the
-system; it works down to phone width. In the box, `/new`, `/compact`, `/model`, `/effort` and `/mode`
-work; the other commands, `!shell` and `#memory` are in the terminal UI.
+system; it works down to phone width. Typing `/` in the box opens a command palette: `/new`, `/compact`,
+`/model`, `/effort`, `/mode` and the prompt templates of the project and its pack (`!shell` and `#memory`
+are in the terminal UI).
+
+Around the chat is a small workbench, all of it local:
+
+- **Projects.** A project is a folder on this machine. The switcher at the top of the sidebar opens
+  another folder in the same `rein web`, and the open tabs follow it; a turn running in a project keeps
+  running when you switch away. The list lives in `~/.rein/projects.json`, with each project's pack.
+- **Artifacts** lists what rein produced here (postmortems, long outputs it saved, files it wrote or
+  edited), with a preview and **Attach to chat**. **Library** browses the project's files the same way;
+  files that look like secrets are listed but never shown or attached.
+- **Plugins** shows the domain packs (switch the project's pack here), MCP servers and their tools, and
+  the commands available in this project.
+- **The activity panel** (the button at the top right, or Ctrl+/) has tabs for the **context** window
+  (tokens by kind, tools, skills, runbooks; **Compact now**), the **incident** board when the ops pack is
+  on, the **changes** this chat made as diffs, the chat's **sub-agents** (open one to read its whole
+  transcript; the chat's own tool call links there too), the **audit** trail of this chat or project, and
+  the **environment** (paths, model, pack, redaction, and the project's trust, which you can grant here).
+- **Settings** (Ctrl+,): appearance (theme, reply font, chat width), your personal instructions
+  (`~/.rein/AGENTS.md`), models and which API keys are present (masked; keys are set with `rein keys set`
+  in a terminal), permissions (mode, the rules in force, and removing an "Always allow" you granted),
+  usage and cost for 7, 30 or 90 days, and long-term memory (search, add, forget).
+
+There are no accounts or billing: rein is a local tool, and costs are computed from token usage and the
+model catalog's prices.
 
 It is a local page for one person: rein listens on 127.0.0.1 only and prints a link with a per-run token
 in its fragment (never sent over the network); the page keeps it in the browser's storage for that port
@@ -266,6 +294,86 @@ The page's own tests drive it in Chromium (`tests/test_web_browser.py`, a separa
 `pip install -e ".[dev,browser]"` and `python -m playwright install chromium`, then run
 `REIN_BROWSER_TESTS=1 pytest tests/test_web_browser.py` (set `REIN_CHROMIUM` to use a Chromium you
 already have).
+
+## Domain packs
+
+A domain pack is a folder of plain files that makes rein good at one kind of work without changing its
+code: instructions added to the system prompt, the extra tools it needs, permission rules, what to redact
+before anything reaches the model, runbooks the agent can search, prompt templates (slash commands) and
+starter prompts.
+
+```bash
+rein --pack ops            # this session; or `pack = "ops"` in a config file, or REIN_PACK=ops
+rein web --pack ops        # the same in the browser (each other project keeps its own pack)
+```
+
+| Pack | For | Adds |
+|---|---|---|
+| `ops` | Production troubleshooting and on-call | `probe`, `log_search`, `incident`, `runbook` tools; 6 runbooks (disk full, service down, HTTP 5xx, crash-looping pods, CPU/memory, TLS/DNS); `/triage`, `/postmortem`, `/health`; refuses common spellings of `mkfs`, `shutdown`/`reboot`/`poweroff` and `kubectl delete namespace` (best-effort prefix rules, not a sandbox); redacts secrets; withholds images |
+| `finance` | Reconciliations and variance analysis | Redacts card numbers (brand prefix, length and Luhn checked), IBANs (mod-97), SSNs and secrets; withholds images; a month-end runbook; `/reconcile`, `/variance` |
+| `healthcare` | Working with clinical and patient data | Redacts SSNs, emails, phone numbers, record numbers and dates of birth; withholds images; a de-identification runbook; `/deidentify` |
+
+**The ops pack.** `probe` runs a fixed catalogue of read-only diagnostics (`overview`, `disk`, `memory`,
+`processes`, `ports`, systemd `failed_units`, `service` and `journal`, `docker_ps` and `docker_logs`,
+`k8s_pods`, `k8s_events`, `k8s_describe` and `k8s_logs`, and `dns`, `tcp` and `http` checks), each a fixed
+argument list with validated parameters and no shell; `http` probes ask every time, and `dns` and `tcp`
+checks ask unless they target this machine. `log_search` reads plain or gzipped logs from the workspace or the
+pack's log directories, filters by pattern, level and time window, and clusters similar lines into
+signatures with counts and first/last timestamps, so 40,000 lines become the five errors that matter. The
+`incident` tool keeps a board for the chat: severity, hypotheses with their status, evidence that supports
+or refutes each, a timeline, and on resolution a blameless postmortem written to `.rein/incidents/`
+(`/incident export` in the terminal, a button in the web panel). The agent is told to open an incident,
+check the runbooks, gather evidence before acting, propose the smallest reversible change with its
+rollback, and confirm the fix.
+
+**Redaction.** The pack's `redact` kinds, plus any in the `redact` setting, are applied to every tool
+result before it enters the transcript, to what the UI shows of it, to the audit trail, and to files
+attached with `@`; the result line says what was redacted (`· redacted 2 card`). Kinds: `card` (a card
+brand's prefix and length plus the Luhn digit), `iban` (mod-97), `ssn`, `email`, `phone`, `secrets` (API
+keys and tokens of common services, private keys also when cut off, passwords in URLs, `Bearer` tokens,
+`--password` values) and `assignments` (`password=...`, `PGPASSWORD=...`, `"api_key": "..."`; values that
+look like code, such as `api_key=None` or `password = os.environ.get(...)`, are left alone so source files
+stay intact). Packs can add their own patterns (checked when the pack loads: a pattern that can backtrack badly, such as
+`(a+)+`, `(a|aa){0,500}` or `\w+\w+x`, is refused with the reason, and the timing check runs in a separate
+process that is killed at a deadline; each pattern then sees one line of at most 8,192 characters at a time).
+`images = "withhold"`, set by all three built-in packs, keeps images and PDFs from the model, in tool results
+and `@` attachments alike, since patterns can't check them; where only the `redact` setting is used (no
+pack), an attached image is sent and marked "not redacted". Every detector runs in linear time
+(the tests time each one on hostile input). It is pattern matching, a safety net rather than a guarantee:
+data the patterns don't recognize gets through, and a 16-digit identifier that looks like a card number is
+redacted.
+
+**Audit trail.** Every tool call is recorded in the session database with how it was authorized
+(allowed by rule or classifier, approved once or always, denied by you or by a rule, blocked) and how it
+ended (also when you interrupt it), with its label and input redacted value by value. `/audit` shows the session's trail in the terminal; the web panel shows a
+chat's or the whole project's.
+
+**Your own packs** go in `~/.rein/packs/<name>/` and override a built-in of the same name; a trusted
+project can ship packs in `.rein/packs/` (they never replace one of yours or a built-in). `pack.toml`:
+
+```toml
+name = "payments"                       # lowercase, the folder name
+title = "Payments support"
+description = "Investigate failed payments."
+tools = ["log_search", "incident", "runbook"]   # any of probe, log_search, incident, runbook
+redact = ["card", "secrets"]
+redact_patterns = [{ name = "merchant-id", regex = "MID-(?P<v>[0-9]{8})" }]  # group v: what to replace
+log_dirs = ["/var/log/payments"]        # log_search reads here without asking
+starters = ["Why did payments to ACME fail this morning?"]
+
+[permissions]
+deny = ["bash(psql:*)"]
+
+[[prompts]]
+name = "refund"
+description = "Check whether a refund went through"
+file = "prompts/refund.md"              # $ARGUMENTS is replaced with what follows /refund
+```
+
+with `instructions.md` next to it and runbooks as Markdown files in `runbooks/` (optional front matter gives
+`title:` and `triggers:`; otherwise the first line is the title; symlinks are skipped). A project's own
+`.rein/runbooks/` are read once the project is trusted. A malformed or missing pack stops rein with the
+reason and how to choose another, rather than starting without its redaction and rules.
 
 ### Sessions and other subcommands
 
@@ -415,6 +523,8 @@ flags. The project's own files apply once the project is trusted ([Project trust
 | `api.betas` | `true` | Master switch for Claude beta features (also `REIN_NO_BETAS=1`) |
 | `shell.scrub_env` | `true` | Remove provider API keys from the bash tool's and hooks' environment |
 | `shell.scrub_env_extra` | `[]` | More variable names (fnmatch patterns) to remove from commands and hooks |
+| `pack` | none | Domain pack for new sessions (`ops`, `finance`, `healthcare` or your own); `--pack` and the web project list override it |
+| `redact` | `[]` | Redaction kinds applied to every tool result, on top of the pack's; accumulate across config files |
 
 Project instructions are read from `AGENTS.md`, `REIN.md` or `CLAUDE.md` at the project root and from
 `~/.rein/AGENTS.md`. MCP servers come from `.mcp.json`, `.rein/mcp.json` or `~/.rein/mcp.json`
@@ -510,7 +620,15 @@ model and an async `run`) and registering them on `runtime.registry` before crea
   it is not a security boundary, and an approved command runs with your user's privileges and credentials.
 - New credential files (`.env`, keys) are created owner-only: mode 0600 on POSIX, and on Windows a protected
   DACL for your user and SYSTEM (set with `icacls`; the write fails if it can't be set).
-- Single-user by design: no tenant isolation, OAuth client for protected MCP servers, provenance tracking
+- The domain packs are working examples, not certified tooling: the finance and healthcare packs do not make
+  rein compliant with PCI DSS, HIPAA or anything else, and redaction is pattern matching that can miss
+  data it doesn't recognize. The ops pack's probes call the usual system tools (`df`, `ss`, `systemctl`,
+  `journalctl`, `docker`, `kubectl`, ...) and say so when one isn't installed. An `http` probe asks every
+  time, also for this machine (a local service can be an admin endpoint such as `kubectl proxy`, and its
+  response goes to the model); `dns` and `tcp` checks of this machine run without asking. A `log_search` with a pattern runs in a separate process with a 30-second wall-clock
+  deadline (killed when it passes or the turn is interrupted), after the same checks as pack patterns; that
+  costs each such search a fraction of a second to start a Python process.
+- Single-user by design: no accounts, billing, tenant isolation, OAuth client for protected MCP servers, provenance tracking
   of retrieved text, spend ceiling, dependency lockfile or task-level evaluation suite.
 - Windows runs natively, with two requirements: the `bash` tool uses **Git Bash** (install Git for Windows, or
   point `shell.shell` at a `bash.exe`), and `ripgrep` is recommended (the Python grep fallback is slower).

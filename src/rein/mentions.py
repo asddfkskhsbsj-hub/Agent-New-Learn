@@ -12,11 +12,13 @@ from rein import textio
 from rein.config import Settings
 from rein.core.messages import Block, text_block
 from rein.paths import display_path, expand_user, is_within
+from rein.redact import Redactor, describe
 from rein.tools.base import FileTracker
 from rein.tools.fs import IMAGE_TYPES, workspace_roots
 from rein.tools.walk import looks_secret
 
-MENTION = re.compile(r"(?:^|(?<=\s))@([^\s]+)")
+# @path, or @"a path with spaces" (what the web UI inserts for such a file)
+MENTION = re.compile(r"(?:^|(?<=\s))@(?:\"([^\"\n]{1,1000})\"|([^\s]+))")
 MAX_BYTES = 400_000  # enough for the 100,000 characters attached, in any encoding
 MAX_CHARS = 100_000
 
@@ -35,22 +37,40 @@ def expand_mentions(
     settings: Settings,
     files: FileTracker,
     checked: bool = False,
+    redactor: Redactor | None = None,
 ) -> tuple[list[Block], list[Note]]:
     """The prompt's content blocks (attachments first, then ``text``) and one note per attachment.
 
     ``checked``: the text isn't the user's own (a project's prompt template), so its mentions attach
     only what read_file could read without asking. A path that can't be read is reported, never
-    raised: one bad mention must not lose the whole prompt.
+    raised: one bad mention must not lose the whole prompt. ``redactor`` cleans attached text (the
+    domain pack's redaction); the user's own words are sent as typed.
     """
     attached: list[Block] = []
     notes: list[Note] = []
     roots = workspace_roots(root, settings)
     for m in MENTION.finditer(text):
-        raw = m.group(1).rstrip(".,;:!?)")
+        raw = m.group(1) if m.group(1) is not None else m.group(2).rstrip(".,;:!?)")
         try:
             block, note = _attach(raw, root, cwd, settings, files, roots, checked)
         except (OSError, RuntimeError, ValueError) as e:  # unreadable, name too long, symlink loop...
             block, note = None, Note("warn", f"not attached: {raw} ({type(e).__name__})")
+        if block is not None and redactor is not None and (kind := redactor.withholds(block)) is not None:
+            block, note = (
+                None,
+                Note("warn", f"not attached: {raw} (the pack withholds {kind}s from the model)"),
+            )
+        elif block is not None and redactor is not None and block.get("type") == "text":
+            cleaned, counts = redactor.text(block["text"])
+            if counts:
+                block = {**block, "text": cleaned}
+                if note is not None:
+                    note = Note(note.level, f"{note.text} · redacted {describe(counts)}")
+        elif block is not None and redactor and block.get("type") in ("image", "document"):
+            # sent as is (the pack keeps images): say so rather than imply redaction covered it
+            note = Note(
+                "warn", f"{note.text if note else raw} · not redacted: images and PDFs can't be checked"
+            )
         if block is not None:
             attached.append(block)
         if note is not None:

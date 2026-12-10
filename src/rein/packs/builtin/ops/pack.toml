@@ -1,0 +1,44 @@
+name = "ops"
+title = "Ops troubleshooting"
+description = "Investigate production problems with read-only probes, log clustering, an incident board, runbooks and a postmortem at the end."
+tools = ["probe", "log_search", "incident", "runbook"]
+redact = ["secrets", "assignments"]  # logs and environment dumps leak tokens
+redact_attachments = true
+images = "withhold"  # a screenshot can show what text redaction would have removed: fail closed
+log_dirs = ["/var/log"]
+starters = [
+  "Checkout requests started failing with 502s about 20 minutes ago. Find out why.",
+  "The disk on this host is filling up. What is using the space and is it growing?",
+  "The api service keeps restarting. Investigate and tell me the root cause.",
+]
+
+[permissions]
+# Anything that isn't read-only asks before it runs. On top of that, these spellings of the most destructive
+# commands are refused outright, even in bypass mode. Rules match command prefixes, so this is a best-effort
+# list (e.g. `kubectl -n x delete namespace y` is not covered): it is not a sandbox, and bypass mode doesn't
+# belong on a production host.
+deny = [
+  "bash(mkfs*)", "bash(sudo mkfs*)", "bash(/sbin/mkfs*)", "bash(/usr/sbin/mkfs*)",
+  "bash(shutdown:*)", "bash(reboot:*)", "bash(poweroff:*)", "bash(halt:*)",
+  "bash(sudo shutdown:*)", "bash(sudo reboot:*)", "bash(sudo poweroff:*)", "bash(sudo halt:*)",
+  "bash(/sbin/shutdown:*)", "bash(/sbin/reboot:*)", "bash(/sbin/poweroff:*)", "bash(/sbin/halt:*)",
+  "bash(/usr/sbin/shutdown:*)", "bash(/usr/sbin/reboot:*)", "bash(/usr/sbin/poweroff:*)",
+  "bash(systemctl reboot:*)", "bash(systemctl poweroff:*)", "bash(systemctl halt:*)",
+  "bash(sudo systemctl reboot:*)", "bash(sudo systemctl poweroff:*)", "bash(sudo systemctl halt:*)",
+  "bash(kubectl delete namespace*)", "bash(kubectl delete ns:*)", "bash(kubectl delete ns/*)",
+]
+
+[[prompts]]
+name = "triage"
+description = "Start an investigation: open the incident, gather evidence, rank hypotheses"
+file = "prompts/triage.md"
+
+[[prompts]]
+name = "postmortem"
+description = "Resolve the incident and write the postmortem"
+file = "prompts/postmortem.md"
+
+[[prompts]]
+name = "health"
+description = "Quick health check of this host and its services"
+file = "prompts/health.md"

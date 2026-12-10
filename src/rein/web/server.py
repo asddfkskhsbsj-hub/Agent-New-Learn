@@ -25,8 +25,11 @@ from importlib import resources
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from rein.config import ConfigError
 from rein.core.session import SessionNotFound
+from rein.web import panels
 from rein.web.controller import Busy, WebController
+from rein.web.workbench import Workbench
 
 log = logging.getLogger(__name__)
 
@@ -40,6 +43,7 @@ STATIC = {
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/md.js": ("md.js", "text/javascript; charset=utf-8"),
+    "/views.js": ("views.js", "text/javascript; charset=utf-8"),
     "/favicon.svg": ("favicon.svg", "image/svg+xml"),
 }  # (no secrets in these: the page asks for the token before it shows anything)
 CSP = (
@@ -93,15 +97,20 @@ def _static(name: str) -> bytes:
 
 
 class WebServer:
-    def __init__(self, controller: WebController, host: str = "127.0.0.1", port: int = 0) -> None:
+    def __init__(self, controller: WebController | Workbench, host: str = "127.0.0.1", port: int = 0) -> None:
         if host not in LOOPBACK:
             raise ValueError("the web UI listens on loopback only (127.0.0.1 or ::1)")
-        self.controller = controller
+        self.bench = controller if isinstance(controller, Workbench) else Workbench(controller)
         self.host = host
         self.port = port
         self.token = secrets.token_urlsafe(32)
         self.server: asyncio.Server | None = None
         self.streams: set[asyncio.Task[Any]] = set()
+
+    @property
+    def controller(self) -> WebController:
+        """The active project's controller."""
+        return self.bench.active
 
     @property
     def url(self) -> str:
@@ -225,9 +234,73 @@ class WebServer:
                 raise HttpError(400, f"{key} must be a string")
             return v
 
+        def flag(key: str) -> bool:
+            v = data.get(key)
+            if not isinstance(v, bool):
+                raise HttpError(400, f"{key} must be true or false")
+            return v
+
+        def number(key: str, default: int) -> int:
+            v = data.get(key, default)
+            if isinstance(v, bool) or not isinstance(v, int):
+                raise HttpError(400, f"{key} must be a number")
+            return v
+
+        b = self.bench
+        views: dict[str, Any] = {
+            "settings": lambda: panels.settings(c),
+            "context": lambda: panels.context(c),
+            "environment": lambda: panels.environment(c),
+            "connectors": lambda: panels.connectors(c),
+            "changes": lambda: panels.changes(c),
+            "artifacts": lambda: panels.artifacts(c),
+            "subagents": lambda: panels.subagents(c),
+            "incident": lambda: panels.incident(c),
+            "incident/export": lambda: panels.incident_export(c),
+            "projects": lambda: {"items": b.projects_state()},
+        }
         try:
+            if name in views:
+                return dict(views[name]())
             if name == "ping":
                 pass  # lets the page tell a stale token (401) from a server that is gone
+            elif name == "library":
+                return panels.library(c, text("path", 1000) if "path" in data else "")
+            elif name == "file":
+                return panels.read_file(c, text("path", 1000))
+            elif name == "subagent":
+                return panels.subagent(c, text("id", 64))
+            elif name == "audit":
+                scope = text("scope", 16) if "scope" in data else "chat"
+                return panels.audit(c, scope, number("limit", 200))
+            elif name == "usage":
+                return panels.usage(c, number("days", 30))
+            elif name == "memory/list":
+                return await panels.memories(c, text("query", 500) if "query" in data else "")
+            elif name == "memory/add":
+                return await panels.memory_add(c, text("text", 2000), text("scope", 16))
+            elif name == "memory/delete":
+                return panels.memory_delete(c, data.get("id"))
+            elif name == "instructions/save":
+                return panels.save_instructions(text("text", panels.MAX_INSTRUCTIONS))
+            elif name == "permissions/revoke":
+                return panels.revoke(c, text("rule", 500))
+            elif name == "project/open":
+                await b.open(text("path", 1000))
+            elif name == "project/remove":
+                await b.remove(text("path", 1000))
+            elif name == "project/rename":
+                b.rename(text("path", 1000), text("name", 80))
+            elif name == "project/pack":
+                pack = data.get("pack")
+                if pack is not None and not isinstance(pack, str):
+                    raise HttpError(400, "pack must be a name or null")
+                await b.set_pack(pack)
+            elif name == "project/trust":
+                trusted = flag("trusted")
+                if trusted and data.get("confirm") != "trust":
+                    raise HttpError(400, 'trusting a project needs "confirm": "trust"')
+                await b.set_trust(trusted)
             elif name == "history":
                 return c.history(text("session", 64), data.get("before"))
             elif name == "prompt":
@@ -253,14 +326,18 @@ class WebServer:
             raise HttpError(409, str(e)) from e
         except (ValueError, KeyError) as e:
             raise HttpError(400, str(e).strip("'\"")) from e
-        except SessionNotFound as e:
+        except (SessionNotFound, FileNotFoundError) as e:
             raise HttpError(404, str(e)) from e
+        except ConfigError as e:  # a pack or project config that can't be loaded
+            raise HttpError(400, str(e)) from e
+        except OSError as e:  # unreadable file or folder
+            raise HttpError(400, f"cannot read it: {e.strerror or e}") from e
         return {"ok": True}
 
     # ------------------------------------------------------------------ responses
 
     async def _events(self, w: asyncio.StreamWriter) -> None:
-        tab = self.controller.connect()
+        tab = self.bench.connect()
         try:
             w.write(
                 self._head(200, "text/event-stream; charset=utf-8", None, {"X-Accel-Buffering": "no"})
@@ -288,7 +365,7 @@ class WebServer:
                 if closing:
                     return
         finally:
-            self.controller.disconnect(tab)
+            self.bench.disconnect(tab)
 
     def _head(
         self, status: int, ctype: str, length: int | None, extra: dict[str, str] | None = None

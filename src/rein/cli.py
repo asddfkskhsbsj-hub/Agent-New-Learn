@@ -54,6 +54,11 @@ def _parser() -> argparse.ArgumentParser:
         "provider/model for OpenRouter, Ollama and [providers.*] endpoints (default: model.name).",
     )
     p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
+    p.add_argument(
+        "--pack",
+        metavar="NAME",
+        help='Domain pack for this run: ops, finance, healthcare, one of yours, or "none".',
+    )
     p.add_argument("--permission-mode", choices=["default", "accept-edits", "plan", "bypass"])
     p.add_argument(
         "--allow", action="append", default=[], metavar="RULE", help='Allow rule, e.g. "bash(npm test:*)".'
@@ -73,6 +78,8 @@ def _overrides(a: argparse.Namespace) -> dict[str, Any]:
         o.setdefault("model", {})["name"] = a.model
     if a.effort:
         o.setdefault("model", {})["effort"] = a.effort
+    if a.pack:
+        o["pack"] = a.pack
     if a.permission_mode:
         o.setdefault("permissions", {})["mode"] = a.permission_mode
     if a.allow:
@@ -363,12 +370,27 @@ async def _web(a: argparse.Namespace) -> int:
         if kb is not None and rt.settings.rag.auto_index and rt.settings.rag.paths:
             rt._spawn(kb.index())
         resumed = bool(a.resume or a.cont)
+
+        async def open_project(path: Path, pack: str | None = None) -> Any:
+            from rein.runtime import Runtime
+
+            # Other folders, and this one rebuilt after a pack or trust change: your per-project pack
+            # choice applies there, so --pack (meant for the folder rein web started in) doesn't. `pack`
+            # is the workbench's own override (a safe rebuild with no pack after revoking trust).
+            overrides = {k: v for k, v in _overrides(a).items() if k != "pack"}
+            if pack is not None:
+                overrides["pack"] = pack
+            return await Runtime.create(
+                cwd=path, overrides=overrides, provider=_test_provider(), start_mcp=not a.no_mcp
+            )
+
         return await serve(
             rt,
             session,
             port=a.port,
             open_browser=not a.no_open,
             on_agent=(lambda agent: _apply_flags_on_resume(rt, agent, a)) if resumed else None,
+            factory=open_project,
         )
     finally:
         await rt.aclose()

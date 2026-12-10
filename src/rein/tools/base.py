@@ -81,6 +81,10 @@ class Services:
     memory: Any = None
     mcp: Any = None
     subagents: Any = None  # SubagentRunner
+    pack: Any = None  # the active domain pack (rein.packs.Pack), if any
+    redactor: Any = (
+        None  # rein.redact.Redactor when the pack or config redacts: for what a tool shows or saves itself
+    )
 
 
 @dataclass

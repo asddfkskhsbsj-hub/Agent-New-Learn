@@ -26,6 +26,7 @@ from rein.mentions import expand_mentions
 from rein.models import CATALOG, get_model
 from rein.providers import route
 from rein.runtime import Runtime
+from rein.templates import prompt_templates
 
 log = logging.getLogger(__name__)
 
@@ -40,8 +41,9 @@ _WRAPPED = re.compile(
     r"hook-feedback|stop-hook-feedback|conversation-summary)[\s>]"
 )
 _HELP = (
-    "Commands here: /new, /compact [focus], /model [id], /effort [level], /mode [mode]. "
-    "Everything else (/permissions, /memory, /export, !shell, #memory…) is in the terminal UI."
+    "Commands here: /new, /compact [focus], /model [id], /effort [level], /mode [mode], and your prompt "
+    "templates (type / to see them). Settings, memory, usage, permissions and the audit trail are in the "
+    "menus; !shell and #memory are in the terminal UI."
 )
 
 
@@ -73,6 +75,7 @@ class WebController:
         self.approvals: dict[str, asyncio.Future[ApprovalResponse]] = {}
         self.interrupted = False
         self.notes: list[dict[str, Any]] = []
+        self.bench: Any = None  # the Workbench serving several projects, if any
         self.use_session(session or rt.new_session())
         self.notes = [{"type": "Notice", "level": "warning", "text": w} for w in self.warnings()]
 
@@ -110,6 +113,10 @@ class WebController:
             "type": "Hello",
             "state": self.state(),
             "models": sorted(CATALOG),
+            "templates": [
+                {"name": n, "description": t.description, "origin": t.origin}
+                for n, t in sorted(prompt_templates(self.rt.root, self.rt.pack).items())
+            ],
             "before": start,
             "events": [*self.notes, *transcript_events(self.session, self.rt, start, upto), *self.turn_log],
         }
@@ -153,6 +160,19 @@ class WebController:
                 {"id": r["id"], "title": r["title"], "updated": r["updated_at"], "messages": r["messages"]}
                 for r in sessions
             ],
+            "pack": (
+                {
+                    "name": self.rt.pack.name,
+                    "title": self.rt.pack.spec.title,
+                    "starters": self.rt.pack.spec.starters,
+                    "tools": list(self.rt.pack.spec.tools),
+                }
+                if self.rt.pack
+                else None
+            ),
+            "redaction": self.rt.redactor.names,
+            "incident": _incident_brief(self.session.state.get("incident")),
+            "projects": self.bench.projects_state() if self.bench is not None else [],
         }
 
     def push_state(self) -> None:
@@ -252,6 +272,7 @@ class WebController:
             cwd=self.agent.shared.get("cwd", self.rt.root),
             settings=self.rt.settings,
             files=self.agent.files,
+            redactor=self.rt.attachment_redactor,
         )
         self._start(
             self.agent.run(content), {"type": "User", "text": text, "notes": [asdict(n) for n in notes]}, True
@@ -270,6 +291,21 @@ class WebController:
             self.set_effort(arg)
         elif name == "mode" and arg:
             self.set_mode(arg)
+        elif (t := prompt_templates(self.rt.root, self.rt.pack).get(name)) is not None:
+            content, notes = expand_mentions(
+                t.fill(arg),
+                root=self.rt.root,
+                cwd=self.agent.shared.get("cwd", self.rt.root),
+                settings=self.rt.settings,
+                files=self.agent.files,
+                checked=t.checked,  # a repository's template attaches only what read_file may read
+                redactor=self.rt.attachment_redactor,
+            )
+            self._start(
+                self.agent.run(content),
+                {"type": "User", "text": line, "notes": [asdict(n) for n in notes]},
+                True,
+            )
         else:
             self.broadcast({"type": "Notice", "level": "info", "text": _HELP})
 
@@ -368,6 +404,17 @@ class WebController:
         for tab in list(self.tabs):
             tab.queue.put_nowait(None)
         self._save()
+
+
+def _incident_brief(inc: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not inc:
+        return None
+    return {
+        "id": inc.get("id"),
+        "title": inc.get("title"),
+        "severity": inc.get("severity"),
+        "status": inc.get("status"),
+    }
 
 
 # ---------------------------------------------------------------------------- replay

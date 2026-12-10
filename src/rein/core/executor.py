@@ -1,7 +1,7 @@
 """Tool execution pipeline.
 
 validate -> permission (rules, mode, PreToolUse hooks, user approval)
--> run (crash-isolated) -> PostToolUse hooks -> truncate/spill -> tool_result
+-> run (crash-isolated) -> PostToolUse hooks -> redact -> truncate/spill -> tool_result -> audit
 
 Consecutive concurrency-safe calls (reads, searches, sub-agents) run in
 parallel; anything with side effects runs alone, in the order the model
@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import time
+from collections import Counter
 from collections.abc import Callable
 from typing import Any
 
@@ -24,6 +25,7 @@ from rein.core.hooks import HookManager
 from rein.core.messages import Block, tool_result_block
 from rein.core.permissions import ApprovalRequest, Decision, PermissionEngine
 from rein.paths import outputs_dir
+from rein.redact import Redactor, describe
 from rein.tools.base import Tool, ToolContext, ToolRegistry, ToolResult, error, format_validation_error
 
 log = logging.getLogger(__name__)
@@ -38,12 +40,16 @@ class ToolExecutor:
         make_ctx: Callable[[str], ToolContext],
         *,
         max_result_chars: int = 40_000,
+        redactor: Redactor | None = None,
+        audit: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.tools = tools
         self.permissions = permissions
         self.hooks = hooks
         self.make_ctx = make_ctx
         self.max_result_chars = max_result_chars
+        self.redactor = redactor if redactor else None
+        self.audit = audit
         self._approval_lock = asyncio.Lock()
 
     def _safe(self, call: Block) -> bool:
@@ -89,7 +95,10 @@ class ToolExecutor:
             name = call.get("name", "")
             log.exception("tool call %s failed outside the tool", name)
             res = error(f"Tool {name} could not be run: {type(e).__name__}: {e}")
-            return self._finish(call["id"], name, res, emit, 0.0)
+            raw = call.get("input", {})
+            return await self._finish(
+                call["id"], name, res, emit, 0.0, audit=("invalid", "harness error", None, raw)
+            )
 
     async def _run_one(self, call: Block, emit: Callable[[Event], None]) -> Block:
         call_id, name, raw = call["id"], call.get("name", ""), call.get("input", {})
@@ -97,7 +106,9 @@ class ToolExecutor:
         if tool is None:
             emit(ToolCallReady(call_id, name, f"{name}(…)", raw if isinstance(raw, dict) else {}))
             res = error(f"Unknown tool {name!r}. Available tools: {', '.join(self.tools.names())}.")
-            return self._finish(call_id, name, res, emit, 0.0)
+            return await self._finish(
+                call_id, name, res, emit, 0.0, audit=("invalid", "unknown tool", None, raw)
+            )
         try:
             args = tool.validate(raw)
         except (ValidationError, ValueError, TypeError) as e:
@@ -110,18 +121,24 @@ class ToolExecutor:
                 f"{problem}\nReceived input: {received}\nFix the input and call again.",
                 summary="invalid input",
             )
-            return self._finish(call_id, name, res, emit, 0.0)
+            return await self._finish(
+                call_id, name, res, emit, 0.0, audit=("invalid", "invalid input", None, raw)
+            )
 
-        emit(ToolCallReady(call_id, name, tool.label(args), args.model_dump(mode="json", exclude_none=True)))
+        label = tool.label(args)
+        emit(ToolCallReady(call_id, name, label, args.model_dump(mode="json", exclude_none=True)))
         ctx = self.make_ctx(call_id)
-        denial = await self._authorize(tool, args, ctx, call_id, raw)
+        denial, decision, reason = await self._authorize(tool, args, ctx, call_id, raw)
         if denial is not None:
-            return self._finish(call_id, name, denial, emit, 0.0)
+            return await self._finish(call_id, name, denial, emit, 0.0, audit=(decision, reason, label, raw))
 
         t0 = time.monotonic()
         try:
             res = await tool.run(args, ctx)
-        except asyncio.CancelledError:
+        except asyncio.CancelledError:  # interrupted after it started: it may have had effects, so record it
+            self._record(
+                call_id, name, decision, reason, label, raw, True, "interrupted", time.monotonic() - t0, ""
+            )
             raise
         except Exception as e:  # tools must never crash the loop
             log.exception("tool %s crashed", name)
@@ -147,29 +164,40 @@ class ToolExecutor:
                 isinstance(b, dict) and b.get("type") == "search_result" for b in res.content
             ):
                 res.content = [*res.content, {"type": "text", "text": feedback}]  # search results stay pure
-        return self._finish(call_id, name, res, emit, elapsed)
+        return await self._finish(call_id, name, res, emit, elapsed, audit=(decision, reason, label, raw))
 
     async def _authorize(
         self, tool: Tool, args: Any, ctx: ToolContext, call_id: str, raw: Any
-    ) -> ToolResult | None:
+    ) -> tuple[ToolResult | None, str, str]:
+        """(refusal or None, the audit decision, why)."""
         check = self.permissions.evaluate(tool, args, ctx)
         if check.decision is Decision.DENY:
-            return error(check.reason or "Not permitted.", summary="denied")
+            return error(check.reason or "Not permitted.", summary="denied"), "denied", check.reason or ""
         if self.hooks.has("PreToolUse"):
             hr = await self.hooks.run(
                 "PreToolUse", {"tool_name": tool.name, "tool_input": raw}, tool_name=tool.name
             )
             if hr.blocked:
-                return error(f"Blocked by a PreToolUse hook: {hr.reason}", summary="blocked by hook")
+                msg = f"Blocked by a PreToolUse hook: {hr.reason}"
+                return error(msg, summary="blocked by hook"), "blocked", hr.reason or ""
             if hr.approve:
-                return None
+                return None, "allowed", "PreToolUse hook"
         if check.decision is Decision.ALLOW:
-            return None
+            why = (
+                "read-only"
+                if (tool.read_only or check.read_only)
+                else f"{self.permissions.mode} mode or a rule"
+            )
+            return None, "allowed", why
         if ctx.approve is None:
-            return error(
-                f"{tool.name} requires user approval, which isn't available in this run "
-                "(non-interactive, or a sub-agent). Use a different approach or ask the user.",
-                summary="needs approval",
+            return (
+                error(
+                    f"{tool.name} requires user approval, which isn't available in this run "
+                    "(non-interactive, or a sub-agent). Use a different approach or ask the user.",
+                    summary="needs approval",
+                ),
+                "needs_approval",
+                "no one to ask",
             )
         req = ApprovalRequest(
             tool_name=tool.name,
@@ -188,15 +216,48 @@ class ToolExecutor:
                 msg += f" Their instructions: {resp.feedback}"
             else:
                 msg += " Don't retry it; adjust your approach or ask the user how to proceed."
-            return error(msg, summary="denied by user")
+            return error(msg, summary="denied by user"), "denied_by_user", resp.feedback or ""
         if resp.choice == "allow_always" and check.suggest:
             self.permissions.grant(check.suggest)
-        return None
+            return None, "approved_always", check.suggest
+        return None, "approved", ""
 
-    def _finish(
-        self, call_id: str, name: str, res: ToolResult, emit: Callable[[Event], None], elapsed: float
+    async def _finish(
+        self,
+        call_id: str,
+        name: str,
+        res: ToolResult,
+        emit: Callable[[Event], None],
+        elapsed: float,
+        *,
+        audit: tuple[str, str, str | None, Any] | None = None,
     ) -> Block:
         content = res.content
+        redacted = ""
+        if self.redactor is not None:  # before spilling: the saved full output is redacted too
+            if _size(content) > 65_536:  # ~0.4 s/MB: a big result is redacted off the event loop
+                try:
+                    content, counts = await asyncio.to_thread(self.redactor.content, content)
+                except asyncio.CancelledError:
+                    if audit is not None:
+                        decision, reason, label, raw = audit
+                        self._record(
+                            call_id, name, decision, reason, label, raw, True, "interrupted", elapsed, ""
+                        )
+                    raise
+            else:
+                content, counts = self.redactor.content(content)
+            # what the UI shows of the result is redacted like what the model gets
+            res.preview, c_preview = self.redactor.text(res.preview) if res.preview else ("", Counter())
+            if res.display is not None:
+                res.display, c_display = self.redactor.value(res.display)
+                c_preview += c_display
+            counts += Counter({k: v for k, v in c_preview.items() if k not in counts})
+            # the summary is shown and stored too (an error's summary is its message's first line)
+            res.summary = self.redactor.text(res.summary)[0] if res.summary else res.summary
+            if counts:
+                redacted = describe(counts)
+                res.summary = f"{res.summary or ('error' if res.is_error else 'done')} · redacted {redacted}"
         if isinstance(content, str) and len(content) > self.max_result_chars:
             content = self._spill(call_id, name, content)
         elif isinstance(content, list):
@@ -212,7 +273,53 @@ class ToolExecutor:
                 elapsed,
             )
         )
+        if audit is not None:
+            decision, reason, label, raw = audit
+            self._record(
+                call_id, name, decision, reason, label, raw, res.is_error, res.summary, elapsed, redacted
+            )
         return tool_result_block(call_id, content, is_error=res.is_error)
+
+    def _record(
+        self,
+        call_id: str,
+        name: str,
+        decision: str,
+        reason: str,
+        label: str | None,
+        raw: Any,
+        is_error: bool,
+        summary: str,
+        elapsed: float,
+        redacted: str,
+    ) -> None:
+        """One audit row; every free-text field is redacted (a command can carry a token), the input value
+        by value."""
+        if self.audit is None:
+            return
+        entry_input = raw if isinstance(raw, dict) else {"input": raw}
+        if self.redactor is not None:
+            entry_input, _ = self.redactor.value(entry_input)
+            label = self.redactor.text(label)[0] if label else label
+            reason = self.redactor.text(reason)[0] if reason else reason
+            summary = self.redactor.text(summary)[0] if summary else summary
+        try:
+            self.audit(
+                {
+                    "call_id": call_id,
+                    "tool": name,
+                    "label": label,
+                    "input": entry_input,
+                    "decision": decision,
+                    "reason": reason,
+                    "is_error": is_error,
+                    "summary": summary,
+                    "seconds": elapsed,
+                    "redacted": redacted,
+                }
+            )
+        except Exception:  # the audit must never break a tool round
+            log.exception("could not write the audit record for %s", name)
 
     def _bound_blocks(self, call_id: str, name: str, content: list[Block]) -> list[Block]:
         """Multi-block results (MCP, images) get the same text budget as plain ones."""
@@ -242,3 +349,10 @@ def _as_text(content: str | list[Block]) -> str:
     if isinstance(content, str):
         return content
     return "\n".join(b.get("text", "") for b in content if isinstance(b, dict))
+
+
+def _size(content: str | list[Block]) -> int:
+    """Characters of text in a result (what redaction has to scan)."""
+    if isinstance(content, str):
+        return len(content)
+    return sum(len(b.get("text", "")) for b in content if isinstance(b, dict))

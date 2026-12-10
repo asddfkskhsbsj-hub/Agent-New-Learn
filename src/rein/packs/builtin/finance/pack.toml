@@ -1,0 +1,21 @@
+name = "finance"
+title = "Finance analysis"
+description = "Financial analysis with cited figures and shown calculations; card numbers, IBANs, SSNs and keys in tool results and attachments are redacted by pattern, and images are withheld."
+tools = ["runbook"]
+redact = ["card", "iban", "ssn", "secrets", "assignments"]
+redact_attachments = true
+images = "withhold"  # text patterns can't check a scan or a screenshot
+starters = [
+  "Reconcile the bank export against the ledger for last month and list every difference.",
+  "Explain the variance between budget and actuals by cost center, largest first.",
+]
+
+[[prompts]]
+name = "reconcile"
+description = "Reconcile two sources of transactions and list the differences"
+file = "prompts/reconcile.md"
+
+[[prompts]]
+name = "variance"
+description = "Budget vs. actuals variance analysis"
+file = "prompts/variance.md"

@@ -14,6 +14,7 @@ from rein.core.session import Session
 from rein.runtime import Runtime
 from rein.web.controller import WebController
 from rein.web.server import WebServer
+from rein.web.workbench import RuntimeFactory, Workbench
 
 
 async def serve(
@@ -23,15 +24,18 @@ async def serve(
     port: int = 0,
     open_browser: bool = True,
     on_agent: Callable[[Agent], None] | None = None,
+    factory: RuntimeFactory | None = None,
     out: TextIO = sys.stdout,
 ) -> int:
     """Serve until cancelled (Ctrl+C), then save the session like the terminal UI does on exit.
 
-    ``on_agent`` adjusts the first session's agent before any page sees it (resume flags)."""
+    ``on_agent`` adjusts the first session's agent before any page sees it (resume flags);
+    ``factory`` builds the runtime of another project folder (without it, only ``rt``'s is served)."""
     controller = WebController(rt, session)
     if on_agent is not None:
         on_agent(controller.agent)
-    server = WebServer(controller, port=port)
+    bench = Workbench(controller, factory)
+    server = WebServer(bench, port=port)
     await server.start()
     print(f"rein is running at {server.url}", file=out)
     print("Keep this link private: it controls the agent. Ctrl+C stops the server.", file=out, flush=True)
@@ -42,9 +46,11 @@ async def serve(
         await asyncio.Event().wait()
     finally:
         await server.aclose()
-        await controller.aclose()
-        if rt.memories_pending(controller.session):
-            print("Saving memories…", file=out, flush=True)
-            await rt.save_memories(controller.session)
-        print(f"Session {controller.session.id} saved.", file=out)
+        last = bench.active
+        for c in bench.controllers.values():
+            if c.rt.memories_pending(c.session):
+                print(f"Saving memories ({c.rt.root.name})…", file=out, flush=True)
+                await c.rt.save_memories(c.session)
+        await bench.aclose()
+        print(f"Session {last.session.id} saved.", file=out)
     return 0

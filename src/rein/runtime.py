@@ -13,9 +13,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from rein import models, trust
-from rein.config import Settings, load_settings
+from rein import models, projects, trust
+from rein.config import ConfigError, Settings, load_settings
 from rein.core.agent import Agent, Approver
+from rein.core.audit import AuditLog
 from rein.core.hooks import HookManager
 from rein.core.messages import user_message
 from rein.core.permissions import PermissionEngine
@@ -34,16 +35,19 @@ from rein.llm.base import ModelRequest, Provider, complete
 from rein.llm.router import KeyStatus, ProviderRouter
 from rein.memory.store import MemoryStore
 from rein.models import get_model
+from rein.packs import Pack, pack_prompt_block, project_runbooks, resolve_pack
 from rein.paths import display_path, find_project_root, project_state_dir, state_db_path
 from rein.providers import all_key_envs, route
 from rein.rag.embeddings import make_embedder
 from rein.rag.knowledge import KnowledgeBase
+from rein.redact import KINDS, Redactor
 from rein.storage.db import Database
 from rein.tools.base import Services, ToolRegistry
 from rein.tools.fs import EditFile, Glob, Grep, ReadFile, WriteFile
 from rein.tools.knowledge import KnowledgeSearch
 from rein.tools.mcp import McpManager, load_mcp_specs
 from rein.tools.memory_tools import MemoryDelete, MemorySave, MemorySearch
+from rein.tools.ops import tool_families
 from rein.tools.planning import ExitPlanMode, TodoWrite
 from rein.tools.shell import Bash
 from rein.tools.task import SubagentRunner, Task
@@ -70,6 +74,9 @@ class Runtime:
     background: set[asyncio.Task[Any]] = field(default_factory=set)
     ignored_config: list[Path] = field(default_factory=list)  # the project's files, until it is trusted
     git: str | None = None  # the system prompt's git line, computed once (it runs git)
+    pack: Pack | None = None  # the domain pack new sessions use
+    redactor: Redactor = field(default_factory=Redactor)  # applied to tool results (empty: off)
+    audit: AuditLog | None = None
     _extracting: set[str] = field(default_factory=set)  # sessions with a memory extraction in flight
 
     @classmethod
@@ -88,6 +95,30 @@ class Runtime:
         trusted = trust.is_trusted(root)
         creds = credentials if credentials is not None else Credentials(root, trusted=trusted)
         settings = load_settings(root, overrides, env=creds.get, trusted=trusted)
+        pack = _choose_pack(root, settings, overrides, trusted=trusted)
+        unknown = sorted(
+            {k for k in [*settings.redact, *(pack.spec.redact if pack else [])] if k not in KINDS}
+        )
+        if unknown:
+            raise ConfigError(f"unknown redaction kinds {unknown}; known: {', '.join(sorted(KINDS))}")
+        if pack is not None:  # the pack's rules join the configured ones (deny always wins)
+            perms = settings.permissions
+            settings = settings.model_copy(
+                update={
+                    "permissions": perms.model_copy(
+                        update={
+                            "allow": [
+                                *perms.allow,
+                                *(r for r in pack.spec.permissions.allow if r not in perms.allow),
+                            ],
+                            "deny": [
+                                *perms.deny,
+                                *(r for r in pack.spec.permissions.deny if r not in perms.deny),
+                            ],
+                        }
+                    )
+                }
+            )
         configure_models(settings)
         db = Database(state_db_path() if persist else ":memory:")
         provider = provider or ProviderRouter(settings, creds)
@@ -103,6 +134,14 @@ class Runtime:
             services=Services(),
             credentials=creds,
         )
+        rt.pack = rt.services.pack = pack
+        rt.redactor = Redactor(
+            [*settings.redact, *(pack.spec.redact if pack else [])],
+            [(x.name, x.regex) for x in pack.spec.redact_patterns] if pack else [],
+            withhold_images=pack is not None and pack.spec.images == "withhold",
+        )
+        rt.services.redactor = rt.redactor if rt.redactor else None
+        rt.audit = AuditLog(db, str(root))
         rt.ignored_config = [] if trusted else trust.project_files(root)
         rt.git = await asyncio.to_thread(git_summary, root)  # (git can be slow: not on the event loop)
         embedder = rt.embedder = make_embedder(settings.rag, creds.get)
@@ -154,6 +193,8 @@ class Runtime:
             tools.append(KnowledgeSearch())
         if s.memory is not None:
             tools += [MemorySave(), MemorySearch(), MemoryDelete()]
+        if self.pack is not None:
+            tools += tool_families(list(self.pack.spec.tools))
         registry = ToolRegistry(tools)
         for t in s.mcp.tools() if s.mcp is not None else []:
             # Two MCP tools can sanitize to the same API name ("a.b" and "a_b"): keep the first,
@@ -195,8 +236,21 @@ class Runtime:
                 resources=self.resources(),
                 web=bool(server_tool_definitions(self.settings, get_model(model))),
                 git=self.git,
+                extra=self.pack_prompt(),
             )
         )
+
+    def pack_prompt(self) -> list[str]:
+        if self.pack is None:
+            return []
+        return pack_prompt_block(self.pack, [*self.pack.runbooks, *project_runbooks(self.root)])
+
+    @property
+    def attachment_redactor(self) -> Redactor | None:
+        """For @-attached files: the same redaction, unless the pack leaves attachments alone."""
+        if not self.redactor or (self.pack is not None and not self.pack.spec.redact_attachments):
+            return None
+        return self.redactor
 
     # ------------------------------------------------------------------ models & keys
 
@@ -297,6 +351,8 @@ class Runtime:
             approver=approver,
             recall=recall,
             on_compacted=lambda summary: self._spawn(self._save_episode(session, summary)),
+            redactor=self.redactor or None,
+            audit=self.audit,
         )
 
     def _hooks(self, hooks: list[Any], session_id: str) -> HookManager:
@@ -334,7 +390,13 @@ class Runtime:
         server_tools = server_tool_definitions(cfg, get_model(model))
         system = build_system_prompt(
             PromptContext(
-                self.root, self.cwd, model, resources=self.resources(), web=bool(server_tools), git=self.git
+                self.root,
+                self.cwd,
+                model,
+                resources=self.resources(),
+                web=bool(server_tools),
+                git=self.git,
+                extra=self.pack_prompt(),
             )
         )
         system[0] = {"type": "text", "text": SUBAGENT_PROMPT, "cache_control": {"type": "ephemeral"}}
@@ -356,6 +418,8 @@ class Runtime:
             depth=1,
             effort=cfg.subagent.effort,
             purpose="subagent",
+            redactor=self.redactor or None,
+            audit=self.audit,
         )
 
     # ------------------------------------------------------------------ background work
@@ -486,3 +550,30 @@ def configure_models(settings: Settings) -> None:
             for name, pc in settings.providers.items()
         },
     )
+
+
+def _choose_pack(
+    root: Path, settings: Settings, overrides: dict[str, Any] | None, *, trusted: bool
+) -> Pack | None:
+    """The pack for this run: ``--pack`` first, then your choice for this project (made in rein web and
+    kept in ~/.rein/projects.json), then ``pack =`` in the configuration or REIN_PACK."""
+    name = (overrides or {}).get("pack")
+    source = "--pack"
+    if name is None:
+        chosen = projects.get(root)
+        if chosen is not None and chosen.pack is not None:
+            name, source = chosen.pack, "registry"
+        else:
+            name, source = settings.pack, "config"
+    try:
+        return resolve_pack(name, root, trusted=trusted)
+    except ValueError as e:
+        # No silent fallback: running without the redaction and deny rules of a pack you chose is worse
+        # than not starting. Say how to choose again instead.
+        hint = {
+            "registry": "it was chosen for this folder in rein web: pick another in Plugins, or start with "
+            "--pack none",
+            "config": "set by `pack` in a config file or REIN_PACK",
+            "--pack": "check the name with `rein --pack none` and /pack",
+        }[source]
+        raise ConfigError(f"{e}; {hint}") from e

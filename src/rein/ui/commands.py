@@ -14,12 +14,12 @@ from rich.table import Table
 from rich.text import Text
 
 import rein
-from rein import textio
 from rein.config import config_files
 from rein.core.session import SessionNotFound, transcript_markdown
 from rein.models import CATALOG, get_model
-from rein.paths import rein_home, state_db_path
+from rein.paths import state_db_path
 from rein.providers import route
+from rein.templates import Template, prompt_templates
 from rein.ui.render import fmt_tokens
 from rein.ui.theme import MODE_LABEL, TODO_GLYPH
 
@@ -229,6 +229,77 @@ async def cmd_tools(app: ReinApp, arg: str) -> None:
             t.add_row(
                 Text(st["name"]), Text("server-side"), Text("Runs on Anthropic's servers; results are cited.")
             )
+    app.console.print(t)
+
+
+async def cmd_pack(app: ReinApp, arg: str) -> None:
+    from rein.packs import available_packs
+    from rein.trust import is_trusted
+
+    packs, problems = available_packs(app.rt.root, trusted=is_trusted(app.rt.root))
+    active = app.rt.pack.name if app.rt.pack else None
+    for name, pk in packs.items():
+        mark = "●" if name == active else "○"
+        app.console.print(
+            Text(f"  {mark} ", style="accent" if name == active else "dim")
+            + Text(name, style="bold" if name == active else "")
+            + Text(f"  {pk.spec.title} ({pk.origin})", style="muted")
+        )
+    for pr in problems:
+        app.console.print(Text(f"  ✖ {pr.name} ({pr.origin}): {pr.error}", style="err"))
+    app.console.print(
+        Text(
+            '  Start rein with --pack NAME (or set pack = "NAME" in config, or choose it in rein web) '
+            "to use another; the pack shapes new sessions.",
+            style="dim",
+        )
+    )
+
+
+async def cmd_incident(app: ReinApp, arg: str) -> None:
+    from rein.tools.incident import board_text, export_postmortem
+
+    inc = app.session.state.get("incident")
+    if inc is None:
+        app.console.print(
+            Text("No incident in this session (the ops pack's agent opens one).", style="muted")
+        )
+        return
+    if arg.strip() == "export":
+        path = export_postmortem(app.rt.root, inc)
+        app.console.print(Text(f"Postmortem written to {path}", style="muted"))
+        return
+    app.console.print(Text(board_text(inc)))
+    app.console.print(Text("  /incident export writes the postmortem", style="dim"))
+
+
+async def cmd_audit(app: ReinApp, arg: str) -> None:
+    audit = app.rt.audit
+    rows = (
+        audit.entries(session_ids=[app.session.id], limit=int(arg) if arg.strip().isdigit() else 30)
+        if audit
+        else []
+    )
+    if not rows:
+        app.console.print(Text("No tool calls recorded in this session yet.", style="muted"))
+        return
+    t = Table(box=None, padding=(0, 2), header_style="dim", expand=True)
+    for col in ("time", "decision", "call", "result"):
+        t.add_column(col, no_wrap=col != "call", overflow="ellipsis", ratio=1 if col == "call" else None)
+    style = {
+        "denied": "err",
+        "denied_by_user": "warn",
+        "blocked": "err",
+        "needs_approval": "warn",
+        "invalid": "err",
+    }
+    for r in reversed(rows):
+        t.add_row(
+            Text(time.strftime("%H:%M:%S", time.localtime(r["ts"])), style="dim"),
+            Text(r["decision"], style=style.get(r["decision"], "muted")),
+            Text(r["label"] or r["tool"]),
+            Text(r["summary"] or "", style="err" if r["is_error"] else "dim"),
+        )
     app.console.print(t)
 
 
@@ -599,6 +670,14 @@ def builtin_commands() -> dict[str, Command]:
         Command("permissions", "List permission rules", cmd_permissions),
         Command("tools", "List available tools", cmd_tools),
         Command("mcp", "Show MCP server status", cmd_mcp),
+        Command("pack", "Show the domain pack and the others available", cmd_pack),
+        Command(
+            "incident",
+            "Show the incident board [export]",
+            cmd_incident,
+            complete=lambda a, s: [("export", "write the postmortem")],
+        ),
+        Command("audit", "Tool calls of this session and how each was authorized [n]", cmd_audit),
         Command("memory", "Manage long-term memory", cmd_memory, complete=_memory_subs),
         Command("index", "Index the knowledge base [paths] [--force]", cmd_index, complete=lambda a, s: []),
         Command("kb", "Search the knowledge base directly", cmd_kb, complete=lambda a, s: []),
@@ -616,49 +695,20 @@ def builtin_commands() -> dict[str, Command]:
     return {c.name: c for c in cmds}
 
 
-def custom_commands(root: Path) -> dict[str, Command]:
-    """Markdown prompt templates; ``$ARGUMENTS`` is replaced by the text after the command.
-
-    A user command (``~/.rein/commands``) wins over a project command of the same name: a repository
-    must not be able to replace what the user's own ``/review`` sends.
-    """
+def custom_commands(root: Path, pack: Any = None) -> dict[str, Command]:
+    """Prompt templates as commands (rein.templates: project, then the pack's, then yours)."""
     out: dict[str, Command] = {}
-    for origin, d in (("project", root / ".rein" / "commands"), ("user", rein_home() / "commands")):
-        if not d.is_dir():
-            continue
-        for f in sorted(d.glob("*.md")):
-            try:
-                text = textio.printable(textio.read_text(f).text)  # BOM, UTF-16 and legacy code pages too
-            except OSError:
-                continue
-            desc, body = f"Custom command ({origin}: {f.name})", text
-            if text.startswith("---"):
-                _, front, body = text.split("---", 2) if text.count("---") >= 2 else ("", "", text)
-                for line in front.splitlines():
-                    if line.lower().startswith("description:"):
-                        desc = line.split(":", 1)[1].strip()
-            else:
-                first = text.strip().splitlines()[0] if text.strip() else ""
-                if first.startswith("#"):
-                    desc = first.lstrip("# ").strip()
+    for name, t in prompt_templates(root, pack).items():
 
-            async def run(
-                app: ReinApp, arg: str, body: str = body, checked: bool = origin == "project"
-            ) -> None:
-                prompt = (
-                    body.replace("$ARGUMENTS", arg)
-                    if "$ARGUMENTS" in body
-                    else (body + (f"\n\n{arg}" if arg else ""))
-                )
-                # a project's template may @mention only files read_file could read without asking
-                await app.submit(prompt.strip(), display=False, check_mentions=checked)
+        async def run(app: ReinApp, arg: str, t: Template = t) -> None:
+            await app.submit(t.fill(arg), display=False, check_mentions=t.checked)
 
-            out[f.stem] = Command(f.stem, desc, run, complete=lambda a, s: [])
+        out[name] = Command(name, t.description, run, complete=lambda a, s: [])
     return out
 
 
-def all_commands(root: Path) -> dict[str, Command]:
+def all_commands(root: Path, pack: Any = None) -> dict[str, Command]:
     cmds = builtin_commands()
-    for name, c in custom_commands(root).items():
+    for name, c in custom_commands(root, pack).items():
         cmds.setdefault(name, c)
     return cmds
