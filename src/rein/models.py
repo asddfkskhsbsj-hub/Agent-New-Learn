@@ -266,10 +266,6 @@ def configure(
         _PROVIDER_NAMES.update(providers)
 
 
-def provider_names() -> set[str]:
-    return set(_PROVIDER_NAMES)
-
-
 def _provider_default(model_id: str, provider: str) -> ModelSpec:
     if provider == "anthropic":
         # Unknown Claude model: try the current request shape; thinking/effort/beta features it

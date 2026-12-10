@@ -47,6 +47,7 @@ from rein.llm.base import (
     ModelResponse,
     ProviderError,
     StreamEvent,
+    Switches,
     TokenUsage,
     backoff_delay,
     parse_retry_after,
@@ -367,7 +368,7 @@ def to_chat_tools(defs: list[dict[str, Any]], profile: ProviderProfile) -> list[
 
 
 @dataclass
-class CompatFeatures:
+class CompatFeatures(Switches):
     """Request parameters that can each be switched off once, after a 400 names them."""
 
     reasoning_effort: bool = True
@@ -380,13 +381,6 @@ class CompatFeatures:
     # Anthropic-only features the core asks about; never available here.
     compaction: bool = False
     message_effort: bool = False
-
-    def disable(self, name: str, reason: str) -> bool:
-        if not getattr(self, name, False):
-            return False
-        setattr(self, name, False)
-        self.disabled[name] = reason
-        return True
 
 
 _PARAM_SIGNATURES: list[tuple[str, tuple[str, ...]]] = [

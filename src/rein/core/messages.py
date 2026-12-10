@@ -21,8 +21,6 @@ from typing import Any
 Block = dict[str, Any]
 Message = dict[str, Any]
 
-INTERRUPTED_SENTINEL = "This part of the response was interrupted before it finished."
-
 
 def text_block(text: str) -> Block:
     return {"type": "text", "text": text}
@@ -107,10 +105,6 @@ def assistant_text(content: Sequence[Block]) -> str:
 def strip_citations(content: Sequence[Block]) -> list[Block]:
     """Text blocks with citations may not appear in user content (API 2026-10-21)."""
     return [{k: v for k, v in b.items() if k != "citations"} for b in content]
-
-
-def has_compaction_block(messages: Sequence[Message]) -> bool:
-    return any(b.get("type") == "compaction" for m in messages[:1] for b in blocks(m))
 
 
 def pending_tool_use_ids(messages: Sequence[Message]) -> list[str]:

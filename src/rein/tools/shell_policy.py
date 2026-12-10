@@ -476,8 +476,6 @@ SPECS: dict[str, Spec] = {
     "type": Spec(any_option=True, builtin=True),
 }  # fmt: skip
 BUILTINS = {"cd", "test", "[", "echo", "printf", "pwd", "true", "false", "type"}
-CONTENT_READERS = {name for name, spec in SPECS.items() if spec.reads_operands}
-
 SAFE_GIT = {
     "status", "diff", "log", "show", "rev-parse", "ls-files", "blame", "describe", "shortlog", "merge-base",
     "cat-file", "ls-tree", "grep", "reflog", "whatchanged", "branch", "tag", "remote", "stash",

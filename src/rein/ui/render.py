@@ -149,7 +149,7 @@ class TurnRenderer:
                 self.citations.clear()
 
     def _line(self, glyph: str, body: Text | str, style: str = "") -> None:
-        t = Text(f"{glyph} ", style=style or "white")
+        t = Text(f"{glyph} ", style=style)  # (no default color: white vanishes on light terminals)
         t.append(body if isinstance(body, Text) else Text(body))
         self.print(t)
 
@@ -186,7 +186,7 @@ class TurnRenderer:
             grid = Table.grid(padding=(0, 1))
             grid.add_column(width=1)
             grid.add_column()
-            grid.add_row(Text(BULLET, style="white"), Markdown(text, code_theme=self.settings.ui.code_theme))
+            grid.add_row(Text(BULLET), Markdown(text, code_theme=self.settings.ui.code_theme))
             self.print(grid)
         else:
             lines = text.splitlines()
@@ -265,7 +265,7 @@ class TurnRenderer:
         self.flush_text()
         for t in ev.todos:
             st = t.get("status", "pending")
-            style = {"completed": "dim strike", "in_progress": "bold accent"}.get(st, "")
+            style = {"completed": "todo.done", "in_progress": "todo.active"}.get(st, "")
             self.print(
                 Text(f"     {TODO_GLYPH.get(st, '☐')} ", style="dim")
                 + Text(t.get("content", ""), style=style)
@@ -299,9 +299,9 @@ class TurnRenderer:
             )
             self.detail = f"{ev.description}: {inner.label}"
         elif isinstance(inner, E.ToolCallFinished) and inner.is_error:
-            self.print(Text(f"        ✖ {inner.summary}", style="dim red"))
+            self.print(Text(f"        ✖ {inner.summary}", style="err"))
         elif isinstance(inner, E.Notice) and inner.level == "error":
-            self.print(Text(f"        ✖ {inner.text}", style="dim red"))
+            self.print(Text(f"        ✖ {inner.text}", style="err"))
 
     def on_TurnEnded(self, ev: E.TurnEnded) -> None:
         self.flush_text()

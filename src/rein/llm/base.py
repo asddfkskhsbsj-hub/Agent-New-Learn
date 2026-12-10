@@ -101,6 +101,19 @@ class StreamEvent:
     delay: float = 0.0
 
 
+class Switches:
+    """Mixin for a provider's feature switches: each can be turned off once (after a 400 names it)."""
+
+    disabled: dict[str, str]
+
+    def disable(self, name: str, reason: str) -> bool:
+        if not getattr(self, name, False):
+            return False
+        setattr(self, name, False)
+        self.disabled[name] = reason
+        return True
+
+
 class ProviderError(Exception):
     """A failure the user should see in plain words."""
 

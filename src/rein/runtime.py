@@ -7,6 +7,7 @@ per process and ask it for an :class:`~rein.core.agent.Agent` per session.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,13 +27,14 @@ from rein.core.prompts import (
     git_summary,
 )
 from rein.core.session import Session, SessionConflict, SessionNotFound, SessionStore
-from rein.credentials import Credentials
+from rein.credentials import Credentials, git_ignores
+from rein.llm import anthropic_provider
 from rein.llm.anthropic_provider import server_tool_definitions
 from rein.llm.base import ModelRequest, Provider, complete
 from rein.llm.router import KeyStatus, ProviderRouter
 from rein.memory.store import MemoryStore
 from rein.models import get_model
-from rein.paths import find_project_root, project_state_dir, state_db_path
+from rein.paths import display_path, find_project_root, project_state_dir, state_db_path
 from rein.providers import all_key_envs, route
 from rein.rag.embeddings import make_embedder
 from rein.rag.knowledge import KnowledgeBase
@@ -44,7 +46,6 @@ from rein.tools.mcp import McpManager, load_mcp_specs
 from rein.tools.memory_tools import MemoryDelete, MemorySave, MemorySearch
 from rein.tools.planning import ExitPlanMode, TodoWrite
 from rein.tools.shell import Bash
-from rein.tools.sql import SqlManager, SqlQuery, SqlSchema
 from rein.tools.task import SubagentRunner, Task
 
 log = logging.getLogger(__name__)
@@ -106,6 +107,8 @@ class Runtime:
         rt.git = await asyncio.to_thread(git_summary, root)  # (git can be slow: not on the event loop)
         embedder = rt.embedder = make_embedder(settings.rag, creds.get)
         if settings.sql.connections:
+            from rein.tools.sql import SqlManager  # SQLAlchemy + sqlglot: only loaded when configured
+
             rt.services.sql = SqlManager(settings.sql.connections, root, lookup=creds.get)
         index_exists = (root / ".rein" / "knowledge.db").exists()
         # An untrusted project's index is never opened: its passages would reach the model as search results.
@@ -144,6 +147,8 @@ class Runtime:
             Task(),
         ]
         if s.sql is not None:
+            from rein.tools.sql import SqlQuery, SqlSchema
+
             tools += [SqlSchema(), SqlQuery()]
         if s.knowledge is not None:
             tools.append(KnowledgeSearch())
@@ -210,10 +215,48 @@ class Runtime:
             return f"{p.name}/{p.small_model}"
         return p.small_model
 
+    def prewarm(self, model: str) -> None:
+        """Load ``model``'s SDK in the background; call it once a frontend is waiting for input."""
+        if (
+            isinstance(self.provider, ProviderRouter)
+            and route(model, self.settings).provider.kind == "anthropic"
+        ):
+            anthropic_provider.prewarm()
+
     def key_status(self, model: str) -> KeyStatus | None:
         """API-key status for ``model``'s provider (None for injected test providers)."""
         fn = getattr(self.provider, "key_status", None)
         return fn(model) if fn is not None else None
+
+    def key_warnings(self, model: str) -> list[str]:
+        """Problems with the API key setup for ``model`` (empty for test providers)."""
+        status = self.key_status(model)
+        if status is None:
+            return []
+        out: list[str] = []
+        p = status.profile
+        if not status.ok:
+            hint = (
+                f"`rein keys set {p.name}`"
+                if p.name in ("anthropic", "openai", "gemini", "deepseek", "openrouter")
+                else f"set {' or '.join(p.key_envs)}"
+            )
+            msg = f"No API key for {p.label} ({' or '.join(p.key_envs)}): {hint}, or add it to .env."
+            if p.name == "anthropic":
+                msg += " (An `ant auth login` profile also works.)"
+            others = [s for s in self.provider.all_key_status() if s.ok and s.profile.needs_key]  # type: ignore[attr-defined]
+            if others:
+                names = ", ".join(f"{s.profile.name} ({s.env})" for s in others)
+                example = others[0].profile.default_model
+                msg += f" Keys found for: {names}" + (f"; try `rein -m {example}`." if example else ".")
+            out.append(msg)
+        creds = self.credentials
+        for path in creds.insecure_files():
+            out.append(f"{path} is readable by other users: run chmod 600 {path}")
+        env_file = self.root / ".env"
+        if env_file.is_file() and git_ignores(self.root, ".env") is False:
+            out.append(f"{display_path(env_file, self.root)} is not git-ignored: add .env to .gitignore")
+        return out
 
     # ------------------------------------------------------------------ sessions & agents
 
@@ -230,7 +273,13 @@ class Runtime:
             raise SessionNotFound("no previous session in this project")
         return self.store.load(sid)
 
-    def agent_for(self, session: Session, approver: Approver | None = None) -> Agent:
+    def agent_for(
+        self, session: Session, approver: Approver | None = None, *, replacing: Agent | None = None
+    ) -> Agent:
+        """The agent for ``session``. ``replacing``: the frontend's previous agent, which must stop
+        saving mode changes into its own session."""
+        if replacing is not None:
+            replacing.detach()
         mem = self.services.memory
         recall = self._recall_for(session) if mem is not None and self.settings.memory.auto_recall else None
         return Agent(
@@ -335,6 +384,19 @@ class Runtime:
         ):
             st["extract_turn"] = st["user_turns"]
             self._spawn(self.extract_memories(agent.session))
+
+    def memories_pending(self, session: Session) -> bool:
+        """Whether ``session`` has turns that memory extraction hasn't seen (checked at exit)."""
+        return (
+            self.services.memory is not None
+            and self.settings.memory.auto_extract
+            and len(session.messages) > int(session.state.get("memory_cursor", 0)) + 1
+        )
+
+    async def save_memories(self, session: Session, timeout: float = 20.0) -> None:
+        """Extract ``session``'s pending memories, bounded in time; failures only lose this pass."""
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(self.extract_memories(session), timeout=timeout)
 
     async def extract_memories(self, session: Session) -> list[str]:
         mem = self.services.memory

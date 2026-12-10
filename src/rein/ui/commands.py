@@ -444,9 +444,7 @@ async def cmd_doctor(app: ReinApp, arg: str) -> None:
 
 
 def _key_warnings(app: ReinApp, model: str) -> list[str]:
-    from rein.ui.app import key_warnings
-
-    return key_warnings(app.rt, model)[:1]  # the key problem only; file warnings were shown at startup
+    return app.rt.key_warnings(model)[:1]  # the key problem only; file warnings were shown at startup
 
 
 async def doctor_report(rt: Any, console: Any, model: str) -> None:

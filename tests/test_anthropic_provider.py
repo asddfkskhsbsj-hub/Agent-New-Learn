@@ -268,12 +268,12 @@ async def test_mid_stream_error_resets_partial_output():
 
     import rein.llm.anthropic_provider as ap
 
-    original = ap._backoff
-    ap._backoff = lambda attempt, ra: 0.0  # keep the test fast
+    original = ap.backoff_delay
+    ap.backoff_delay = lambda attempt, ra: 0.0  # type: ignore[assignment]  # keep the test fast
     try:
         evs = await events_of(p, request())
     finally:
-        ap._backoff = original
+        ap.backoff_delay = original
     kinds = [e.kind for e in evs]
     assert kinds.index("reset") < kinds.index("retry") < kinds.index("done")
     assert evs[-1].response.content == [{"type": "text", "text": "full answer"}]

@@ -17,16 +17,15 @@ decide for itself:
 from __future__ import annotations
 
 import asyncio
+import importlib
 import logging
-import random
+import sys
+import threading
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
-
-import anthropic
-from anthropic import AsyncAnthropic
 
 from rein.config import Settings
 from rein.core.messages import Block, Message, blocks, serialize_sdk_blocks, text_block
@@ -37,15 +36,44 @@ from rein.llm.base import (
     ModelResponse,
     ProviderError,
     StreamEvent,
+    Switches,
     TokenUsage,
+    backoff_delay,
+    parse_retry_after,
 )
 from rein.models import ModelSpec, get_model, normalize_effort
 
 if TYPE_CHECKING:
+    import anthropic
+    from anthropic import AsyncAnthropic
+
     from rein.credentials import Credentials
     from rein.providers import ProviderProfile
 
 log = logging.getLogger(__name__)
+
+# The SDK takes about a second to import: it is loaded on first use, or ahead of time by prewarm().
+_prewarm: threading.Thread | None = None
+
+
+def prewarm() -> None:
+    """Import the SDK on a background thread. Call it while the user is typing, not during startup:
+    the import holds the GIL, so it would only slow the rest of startup down."""
+    global _prewarm
+    if _prewarm is None and "anthropic" not in sys.modules:
+        _prewarm = threading.Thread(
+            target=importlib.import_module, args=("anthropic",), daemon=True, name="rein-sdk-import"
+        )
+        _prewarm.start()
+
+
+def _sdk() -> Any:
+    if _prewarm is not None:
+        _prewarm.join()  # never import the package from two threads at once
+    import anthropic
+
+    return anthropic
+
 
 BETA_FALLBACKS = "server-side-fallback-2026-07-01"
 BETA_DISPLAY_UPDATES = "thinking-display-updates-2026-08-18"
@@ -56,7 +84,7 @@ BETA_MESSAGE_EFFORT = "mid-conversation-output-config-2026-07-01"
 
 
 @dataclass
-class Features:
+class Features(Switches):
     """Per-process feature switches; each one can be disabled at most once."""
 
     fallbacks: bool = True
@@ -75,13 +103,6 @@ class Features:
     effort: bool = True
     strip_thinking: bool = False  # emergency recovery after a prefix-check 400
     disabled: dict[str, str] = field(default_factory=dict)
-
-    def disable(self, name: str, reason: str) -> bool:
-        if not getattr(self, name, False):
-            return False
-        setattr(self, name, False)
-        self.disabled[name] = reason
-        return True
 
 
 # Substrings of a 400 message that identify a feature we actually sent. Only
@@ -144,22 +165,9 @@ def _error_type(body: object) -> str | None:
     return None
 
 
-def _retry_after(e: Exception) -> float | None:
-    resp = getattr(e, "response", None)
-    if resp is None:
-        return None
-    try:
-        if ms := resp.headers.get("retry-after-ms"):
-            return float(ms) / 1000
-        if s := resp.headers.get("retry-after"):
-            return float(s)
-    except ValueError:
-        return None
-    return None
-
-
 def classify_error(e: Exception) -> tuple[bool, str]:
     """(retryable, short reason)."""
+    anthropic = _sdk()
     if isinstance(e, anthropic.APIStatusError):
         resp = e.response
         if resp is not None and resp.headers.get("x-should-retry") == "false":
@@ -181,12 +189,6 @@ def classify_error(e: Exception) -> tuple[bool, str]:
     if isinstance(e, anthropic.APIConnectionError):  # includes APITimeoutError
         return True, "connection error"
     return False, type(e).__name__
-
-
-def _backoff(attempt: int, retry_after: float | None) -> float:
-    if retry_after is not None:
-        return min(max(retry_after, 0.5), 120.0)
-    return min(60.0, 2 ** (attempt - 1)) * (0.75 + random.random() * 0.5)
 
 
 def _dump(obj: Any) -> dict[str, Any]:
@@ -224,8 +226,9 @@ def make_client(
                     "(environment, the project's .env or ~/.rein/.env)."
                 )
             kwargs["api_key"] = "unused"
+    anthropic = _sdk()
     try:
-        client = AsyncAnthropic(**kwargs)
+        client = anthropic.AsyncAnthropic(**kwargs)
     except anthropic.AnthropicError as e:  # e.g. no credentials resolvable
         raise AuthError(f"No Anthropic credentials found. {_KEY_HELP} ({e})") from e
     # The SDK only notices missing credentials when it sends a request (as a bare TypeError);
@@ -441,6 +444,7 @@ class AnthropicProvider:
         return None
 
     async def stream(self, req: ModelRequest) -> AsyncIterator[StreamEvent]:
+        anthropic = _sdk()
         attempt = 0
         renegotiations = 0
         while True:
@@ -510,7 +514,9 @@ class AnthropicProvider:
                         f"{reason}: {detail}", retryable=retryable, status=getattr(e, "status_code", None)
                     ) from e
                 attempt += 1
-                delay = _backoff(attempt, _retry_after(e))
+                delay = backoff_delay(
+                    attempt, parse_retry_after(getattr(getattr(e, "response", None), "headers", None))
+                )
                 log.warning("retrying (%s) in %.1fs, attempt %d", reason, delay, attempt)
                 if emitted:
                     yield StreamEvent("reset", text=reason)
@@ -594,6 +600,7 @@ class AnthropicProvider:
             "context_management",
             "betas",
         }
+        anthropic = _sdk()
         try:
             r = await self.client.beta.messages.count_tokens(
                 **{k: v for k, v in params.items() if k in allowed}
@@ -604,6 +611,7 @@ class AnthropicProvider:
             return None
 
     async def model_info(self, model: str) -> dict[str, Any] | None:
+        anthropic = _sdk()
         try:
             info = await self.client.beta.models.retrieve(model)
             return info.to_dict(exclude_none=True)

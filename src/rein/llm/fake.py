@@ -11,7 +11,7 @@ import asyncio
 import copy
 import itertools
 import json
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -158,7 +158,3 @@ def _is_compaction_step(step: Step) -> bool:
     if isinstance(step, list):
         return any(b.get("type") == "compaction" for b in step)
     return False
-
-
-def turns(*items: Iterable[Block]) -> list[Step]:
-    return [list(i) for i in items]

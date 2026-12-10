@@ -1,10 +1,10 @@
 # rein
 
 **A compact agent harness for Claude, OpenAI, Gemini and DeepSeek** — a terminal agent in the spirit of
-Claude Code and Codex, kept small enough to read end to end (about 13k lines of Python in 54 modules, plus 3k lines of
+Claude Code and Codex, kept small enough to read end to end (about 15k lines of Python in 63 modules, plus 6k lines of
 tests), with the pieces a real agent needs:
-streaming TUI, tools, MCP, RAG with citations, SQL, long-term memory, context management, permissions,
-hooks, sub-agents, sessions and cost tracking.
+streaming TUI and a browser UI, tools, MCP, RAG with citations, SQL, long-term memory, context management,
+permissions, hooks, sub-agents, sessions and cost tracking.
 
 ```text
  > fix the add function
@@ -235,6 +235,38 @@ to 3 s for its first byte, then reads to the end). Without an
 interactive approver, any call that would need approval is refused and reported to the model, so runs never
 hang. Exit code 0 means the turn ended normally.
 
+### Web UI
+
+```bash
+rein web                   # opens the same agent in your browser; --port N, --no-open, -c / -r ID, -m ...
+```
+
+![rein web: a finished turn with folded tool calls, a diff and a table](docs/images/web-light.png)
+
+The page streams the reply as it is written, folds tool calls into one line per group ("Read 1 file,
+searched for 1 pattern"; click to see each call, its output or diff), and asks for approvals in a card in
+the thread: **Allow**, **Always allow** where a rule fits, or **Deny**, and typing in the box while a card
+is open denies with your words as the instruction (Esc denies too). Plans from plan mode get **Start,
+accepting edits** / **Start, asking for each edit** / **Keep planning**. The sidebar lists this project's
+chats; the box below the reply shows the permission mode (click or Shift+Tab to cycle), and the model and
+effort (click to change); Esc stops a turn. Every open tab shows the same conversation, and a tab that
+reconnects gets it back, including a turn still running: the last 20 turns at once, earlier ones a page
+at a time with **Show earlier messages** (the whole transcript stays stored; nothing is dropped). Light and dark follow the
+system; it works down to phone width. In the box, `/new`, `/compact`, `/model`, `/effort` and `/mode`
+work; the other commands, `!shell` and `#memory` are in the terminal UI.
+
+It is a local page for one person: rein listens on 127.0.0.1 only and prints a link with a per-run token
+in its fragment (never sent over the network); the page keeps it in the browser's storage for that port
+and sends it with every request. A request also has to name this server as its Host (DNS rebinding) and
+its Origin (other sites), and the page renders everything the model writes as text, under a strict
+Content-Security-Policy. Treat the link like a password, and restart rein to revoke it. There are no
+new dependencies: the server is the standard library's asyncio, the page plain HTML, CSS and JavaScript.
+
+The page's own tests drive it in Chromium (`tests/test_web_browser.py`, a separate CI job): install
+`pip install -e ".[dev,browser]"` and `python -m playwright install chromium`, then run
+`REIN_BROWSER_TESTS=1 pytest tests/test_web_browser.py` (set `REIN_CHROMIUM` to use a Chromium you
+already have).
+
 ### Sessions and other subcommands
 
 Every conversation is persisted. `rein -c` continues the latest session in the project, `rein -r <id>`
@@ -259,7 +291,7 @@ rein config                # effective merged configuration as JSON
 
 ```text
            ┌──────────── frontends ─────────────┐
-           │ TUI (prompt_toolkit + rich)        │   events ▲   approvals (in-band) ▼
+           │ TUI (prompt_toolkit + rich) · web  │   events ▲   approvals (in-band) ▼
            │ headless CLI · your code (library) │
            └─────────────────┬──────────────────┘
                              │
