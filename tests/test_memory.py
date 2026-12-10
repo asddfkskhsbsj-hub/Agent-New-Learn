@@ -180,3 +180,33 @@ async def test_overlapping_memory_extractions_run_once(make_runtime: Any) -> Non
     gate.set()
     await first
     assert calls == 1
+
+
+async def test_chinese_memories_are_recalled_and_merged(db) -> None:
+    mem = MemoryStore(db, "/p")  # keywords only: no embedder
+    mid, _ = await mem.add("部署脚本在 ops/deploy.sh，周五不要部署。", kind="procedure")
+    await mem.add("用户喜欢简短的回答。", kind="preference", scope="user")
+    hits = await mem.search("部署脚本在哪里", 2)
+    assert hits and hits[0][0].id == mid
+    assert (await mem.add("部署脚本在 ops/deploy.sh，周五不要部署", kind="procedure"))[1] is False  # merged
+
+
+async def test_memories_stored_before_cjk_support_become_searchable(tmp_path) -> None:
+    from rein.storage.db import MIGRATIONS
+
+    old = Database(tmp_path / "state.db", migrations=MIGRATIONS[:3])  # the store as earlier versions left it
+    old.execute(
+        "INSERT INTO memories(scope, project, kind, content, importance, created_at, updated_at)"
+        " VALUES ('project', '/p', 'fact', '账单服务用 Go 编写。', 3, 0, 0)"
+    )
+    old.close()
+    db = Database(tmp_path / "state.db")
+    try:
+        mem = MemoryStore(db, "/p")
+        assert [m.content for m, _ in await mem.search("账单服务", 3)] == ["账单服务用 Go 编写。"]
+        mid = mem.list()[0].id
+        assert mem.update(mid, content="账单服务用 Rust 编写。")  # the triggers keep the index in step
+        assert [m.content for m, _ in await mem.search("Rust 账单", 3)] == ["账单服务用 Rust 编写。"]
+        assert mem.delete(mid) and await mem.search("账单服务", 3) == []
+    finally:
+        db.close()

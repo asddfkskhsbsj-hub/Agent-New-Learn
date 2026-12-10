@@ -2,7 +2,8 @@
 
 One file (``~/.rein/state.db``) holds sessions, transcripts, usage and long-term
 memory. WAL mode lets several rein processes share it; a process-wide lock
-serialises writes from worker threads.
+serialises writes from worker threads. Every connection has the SQL function
+``rein_fts`` (:func:`rein.storage.fts.index_text`), which full-text indexes use.
 """
 
 from __future__ import annotations
@@ -13,6 +14,8 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+from rein.storage.fts import index_text
 
 MIGRATIONS: list[str] = [
     # v1
@@ -112,6 +115,25 @@ MIGRATIONS: list[str] = [
     CREATE INDEX audit_session ON audit_log(session_id, ts);
     CREATE INDEX audit_project ON audit_log(project, ts);
     """,
+    # v4: memories are indexed through rein_fts, so Chinese, Japanese and Korean words can be found.
+    """
+    DROP TRIGGER memories_ai;
+    DROP TRIGGER memories_ad;
+    DROP TRIGGER memories_au;
+    DROP TABLE memories_fts;
+    CREATE VIRTUAL TABLE memories_fts USING fts5(content, kind, tokenize='porter unicode61');
+    INSERT INTO memories_fts(rowid, content, kind) SELECT id, rein_fts(content), kind FROM memories;
+    CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN
+        INSERT INTO memories_fts(rowid, content, kind) VALUES (new.id, rein_fts(new.content), new.kind);
+    END;
+    CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN
+        DELETE FROM memories_fts WHERE rowid = old.id;
+    END;
+    CREATE TRIGGER memories_au AFTER UPDATE OF content, kind ON memories BEGIN
+        DELETE FROM memories_fts WHERE rowid = old.id;
+        INSERT INTO memories_fts(rowid, content, kind) VALUES (new.id, rein_fts(new.content), new.kind);
+    END;
+    """,
 ]
 
 
@@ -123,6 +145,7 @@ class Database:
         self._lock = threading.RLock()
         self.conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None, timeout=10)
         self.conn.row_factory = sqlite3.Row
+        self.conn.create_function("rein_fts", 1, index_text, deterministic=True)
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA foreign_keys=ON")

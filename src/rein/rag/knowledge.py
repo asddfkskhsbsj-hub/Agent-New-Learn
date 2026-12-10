@@ -1,7 +1,8 @@
 """Project knowledge base: incremental indexing + hybrid retrieval.
 
 Storage is a per-project SQLite file (``.rein/knowledge.db``): documents,
-chunks with optional embeddings, and an FTS5 index. Retrieval fuses BM25 and
+chunks with optional embeddings, and an FTS5 index (Chinese, Japanese and Korean
+text indexed as two-character pieces, see ``rein.storage.fts``). Retrieval fuses BM25 and
 vector rankings with Reciprocal Rank Fusion (robust to their different score
 scales), then merges adjacent chunks into passages ("small-to-big").
 
@@ -15,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-import re
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable
@@ -29,6 +29,7 @@ from rein.config import RagConfig
 from rein.rag.chunking import TEXT_EXT, Chunk, chunk_document
 from rein.rag.embeddings import Embedder
 from rein.storage.db import Database
+from rein.storage.fts import index_text, match_query
 from rein.tools.walk import glob_match, looks_secret, walk_files
 
 log = logging.getLogger(__name__)
@@ -47,12 +48,16 @@ KB_MIGRATIONS = [
     CREATE INDEX chunks_doc ON chunks(doc_id, ord);
     CREATE VIRTUAL TABLE chunks_fts USING fts5(body, heading, path, tokenize='porter unicode61');
     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+    """,
+    # v2: the index holds text prepared by rein_fts (Chinese, Japanese and Korean as two-character pieces).
     """
+    DELETE FROM chunks_fts;
+    INSERT INTO chunks_fts(rowid, body, heading, path)
+        SELECT c.id, rein_fts(CASE WHEN c.context != '' THEN c.context || char(10) || c.text ELSE c.text END),
+               rein_fts(c.heading), d.path
+        FROM chunks c JOIN documents d ON d.id = c.doc_id;
+    """,
 ]
-_STOP = set(
-    "a an the and or of to in on for is are was were be by with as at it this that from how what why "
-    "when where which who does do can i you we our your my".split()
-)
 
 Contextualizer = Callable[[str, str], Awaitable[str]]
 
@@ -82,12 +87,6 @@ class IndexReport:
     embedded: int = 0
     errors: list[str] = field(default_factory=list)
     seconds: float = 0.0
-
-
-def fts_query(text: str) -> str | None:
-    toks = [t for t in re.findall(r"\w+", text.lower()) if t not in _STOP and len(t) > 1]
-    toks = list(dict.fromkeys(toks))[:32]
-    return " OR ".join(f'"{t}"' for t in toks) if toks else None
 
 
 class KnowledgeBase:
@@ -269,7 +268,7 @@ class KnowledgeBase:
                 ).lastrowid
                 c.execute(
                     "INSERT INTO chunks_fts(rowid, body, heading, path) VALUES (?,?,?,?)",
-                    (cid, f"{ctx}\n{ch.text}" if ctx else ch.text, ch.heading, rel),
+                    (cid, index_text(f"{ctx}\n{ch.text}" if ctx else ch.text), index_text(ch.heading), rel),
                 )
         rep.chunks += len(chunks)
         if row is None:
@@ -328,7 +327,7 @@ class KnowledgeBase:
     # ---------------------------------------------------------------- search
 
     def _bm25(self, query: str, n: int) -> list[int]:
-        q = fts_query(query)
+        q = match_query(query)
         if not q:
             return []
         rows = self.db.query(

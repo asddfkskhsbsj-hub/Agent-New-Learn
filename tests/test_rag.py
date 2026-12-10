@@ -16,7 +16,7 @@ from rein.core.permissions import PermissionEngine
 from rein.core.session import Session
 from rein.rag.chunking import chunk_document
 from rein.rag.embeddings import HashEmbedder
-from rein.rag.knowledge import KnowledgeBase, fts_query
+from rein.rag.knowledge import KnowledgeBase
 from rein.tools.base import FileTracker, Services, ToolContext
 from rein.tools.knowledge import KnowledgeSearch, KnowledgeSearchInput
 
@@ -43,9 +43,58 @@ def test_code_chunks_split_at_definitions():
     assert chunks[1].heading.startswith("def f")
 
 
-def test_fts_query_is_safe():
-    assert fts_query('what is "the" retry-policy? DROP TABLE') == '"retry" OR "policy" OR "drop" OR "table"'
-    assert fts_query("?? !!") is None
+CJK_DOCS = {
+    "zh.md": "# 重试策略\n\n税务服务调用失败时，系统会指数退避重试三次，然后把消息放入死信队列。\n",
+    "ja.md": "# 再試行\n\n税務サービスの呼び出しに失敗した場合、指数バックオフで三回再試行します。\n",
+    "ko.md": "# 재시도\n\n세금 서비스 호출이 실패하면 지수 백오프로 세 번 재시도합니다.\n",
+    "en.md": "# Retry policy\n\nWhen the tax provider fails, retry three times with exponential backoff.\n",
+}
+
+
+@pytest.mark.parametrize(
+    ("query", "found"),
+    [
+        ("死信队列", "zh.md"),
+        ("重试", "zh.md"),
+        ("税务服务失败怎么办", "zh.md"),
+        ("試行", "ja.md"),
+        ("재시도", "ko.md"),
+        ("exponential backoff", "en.md"),
+    ],
+)
+async def test_keyword_search_finds_words_inside_chinese_japanese_and_korean_text(
+    tmp_path: Path, query: str, found: str
+) -> None:
+    (tmp_path / "docs").mkdir()
+    for name, body in CJK_DOCS.items():
+        (tmp_path / "docs" / name).write_text(body, encoding="utf-8")
+    kb = KnowledgeBase(tmp_path, RagConfig(paths=["docs"]), db_path=tmp_path / "kb.db")  # keywords only
+    await kb.index()
+    hits = await kb.search(query, 2)
+    assert hits and hits[0].path == f"docs/{found}"
+    assert CJK_DOCS[found].split("\n\n", 1)[1].strip() in hits[0].text  # shown as written, not in pieces
+    kb.close()
+
+
+async def test_an_index_built_before_cjk_support_is_rebuilt_without_reindexing(tmp_path: Path) -> None:
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "zh.md").write_text(CJK_DOCS["zh.md"], encoding="utf-8")
+    kb = KnowledgeBase(tmp_path, RagConfig(paths=["docs"]), db_path=tmp_path / "kb.db")
+    await kb.index()
+    # What earlier versions wrote: the text as it is, in schema version 1.
+    kb.db.execute("DELETE FROM chunks_fts")
+    kb.db.execute(
+        "INSERT INTO chunks_fts(rowid, body, heading, path) SELECT c.id, c.text, c.heading, d.path"
+        " FROM chunks c JOIN documents d ON d.id = c.doc_id"
+    )
+    kb.db.execute("PRAGMA user_version=1")
+    assert await kb.search("死信队列", 2) == []
+    kb.close()
+    kb = KnowledgeBase(tmp_path, RagConfig(paths=["docs"]), db_path=tmp_path / "kb.db")
+    assert kb.db.one("PRAGMA user_version")[0] == 2
+    assert [h.path for h in await kb.search("死信队列", 2)] == ["docs/zh.md"]
+    assert (await kb.index()).unchanged == 1  # nothing was read, chunked or embedded again
+    kb.close()
 
 
 @pytest.fixture

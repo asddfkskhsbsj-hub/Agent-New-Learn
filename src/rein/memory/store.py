@@ -32,8 +32,8 @@ from rein.core.messages import Message, blocks, user_message
 from rein.core.prompts import MEMORY_EXTRACTION_PROMPT
 from rein.llm.base import ModelRequest, Provider, complete
 from rein.rag.embeddings import Embedder
-from rein.rag.knowledge import fts_query
 from rein.storage.db import Database
+from rein.storage.fts import match_query, terms
 
 log = logging.getLogger(__name__)
 
@@ -245,7 +245,7 @@ class MemoryStore:
     ) -> builtins.list[tuple[Memory, float]]:
         exclude = exclude or set()
         cands: dict[int, float] = {}
-        if (q := fts_query(query)) is not None:
+        if (q := match_query(query)) is not None:
             rows = self.db.query(
                 f"SELECT m.id FROM memories_fts f JOIN memories m ON m.id = f.rowid WHERE memories_fts MATCH ?"
                 f" AND {self._visible_sql('m')} ORDER BY bm25(memories_fts) LIMIT 30",
@@ -402,7 +402,7 @@ def _operations(text: str) -> list[Any] | None:
 
 
 def _jaccard(a: str, b: str) -> float:
-    sa, sb = set(re.findall(r"\w+", a.lower())), set(re.findall(r"\w+", b.lower()))
+    sa, sb = set(terms(a)), set(terms(b))
     return len(sa & sb) / max(1, len(sa | sb))
 
 
