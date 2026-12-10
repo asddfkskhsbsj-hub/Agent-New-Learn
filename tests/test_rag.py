@@ -256,3 +256,115 @@ async def test_rag_skips_paths_outside_the_project(project: Path, tmp_path: Path
         assert kb2.stats()["documents"] == 1
     finally:
         kb2.close()
+
+
+# ---------------------------------------------------------------------------- reranking
+
+
+def _rerank_api(answer: dict[str, Any], seen: list[Any]) -> Any:
+    import json
+
+    import httpx2
+
+    def handle(request: Any) -> Any:
+        seen.append((request.url, request.headers.get("authorization"), json.loads(request.content)))
+        return httpx2.Response(200, json=answer)
+
+    return httpx2.MockTransport(handle)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [  # Voyage's REST answer, and the Cohere/Jina/vLLM shape
+        {
+            "object": "list",
+            "data": [{"relevance_score": 0.9, "index": 1}, {"relevance_score": 0.2, "index": 0}],
+        },
+        {
+            "results": [
+                {"index": 0, "relevance_score": 0.2},
+                {"index": 1, "relevance_score": 0.9},
+                {"index": 7},
+            ]
+        },
+    ],
+)
+async def test_the_reranker_sends_the_candidates_and_reads_either_answer_shape(
+    answer: dict[str, Any],
+) -> None:
+    from rein.rag.rerank import HttpReranker
+
+    seen: list[Any] = []
+    rr = HttpReranker(
+        base_url="https://api.voyageai.com/v1/",
+        model="rerank-3-lite",
+        api_key="k-123",
+        provider="voyage",
+        transport=_rerank_api(answer, seen),
+    )
+    assert await rr.rerank("how do retries work", ["about logs", "about retries"], 2) == [(1, 0.9), (0, 0.2)]
+    url, auth, body = seen[0]
+    assert str(url) == "https://api.voyageai.com/v1/rerank" and auth == "Bearer k-123"
+    assert body == {
+        "query": "how do retries work",
+        "documents": ["about logs", "about retries"],
+        "model": "rerank-3-lite",
+        "top_k": 2,
+        "truncation": True,
+    }
+    await rr.aclose()
+
+
+def test_a_reranker_is_made_only_when_configured_and_usable() -> None:
+    from rein.rag.rerank import make_reranker
+
+    keys = {"VOYAGE_API_KEY": "v-123"}.get
+    assert make_reranker(RagConfig(), keys) is None  # off by default
+    assert make_reranker(RagConfig(rerank="voyage"), {}.get) is None  # no key: a warning, not a failure
+    assert make_reranker(RagConfig(rerank="voyage"), keys).name == "voyage:rerank-3-lite"  # type: ignore[union-attr]
+    assert make_reranker(RagConfig(rerank="http", rerank_model="m"), keys) is None  # no URL
+    http = make_reranker(
+        RagConfig(rerank="http", rerank_base_url="http://localhost:8000/v1", rerank_model="m")
+    )
+    assert http is not None and http.name == "http:m"
+
+
+class FakeReranker:
+    name = "fake"
+
+    def __init__(self, favourite: str = "", fail: bool = False) -> None:
+        self.favourite, self.fail, self.seen = favourite, fail, []
+
+    async def rerank(self, query: str, documents: list[str], top_k: int) -> list[tuple[int, float]]:
+        if self.fail:
+            raise RuntimeError("reranker down")
+        self.seen.append(documents)
+        return sorted(
+            ((i, 0.9 if self.favourite in d else 0.1) for i, d in enumerate(documents)), key=lambda t: -t[1]
+        )[:top_k]
+
+
+async def test_reranked_candidates_lead_and_a_failed_rerank_keeps_the_fused_order(tmp_path: Path) -> None:
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "a.md").write_text(
+        "# Retries\n\nretry retry retry: the client retries three times.\n"
+    )
+    (tmp_path / "docs" / "b.md").write_text(
+        "# Dead letters\n\nAfter the last retry, messages go to a queue.\n"
+    )
+    (tmp_path / "notes.md").write_text("# Notes\n\nretry notes, retry ideas\n")
+    cfg = RagConfig(paths=["docs", "notes.md"])
+    plain = KnowledgeBase(tmp_path, cfg, db_path=tmp_path / "kb.db")
+    await plain.index()
+    fused = [h.path for h in await plain.search("retry", 3)]
+    assert fused[0] != "docs/b.md"  # keyword ranking puts the passage that repeats the word first
+    plain.close()
+
+    reranker = FakeReranker("queue")
+    kb = KnowledgeBase(tmp_path, cfg, db_path=tmp_path / "kb.db", reranker=reranker)
+    assert (await kb.search("retry", 3))[0].path == "docs/b.md"
+    await kb.search("retry", 3, path_glob="docs/**")
+    assert all("notes.md" not in d for d in reranker.seen[-1])  # filtered before anything is sent
+    kb.reranker = FakeReranker(fail=True)
+    assert [h.path for h in await kb.search("retry", 3)] == fused
+    kb.close()

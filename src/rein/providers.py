@@ -223,5 +223,5 @@ def route(model_id: str, settings: Settings | None = None) -> Route:
 def all_key_envs(settings: Settings | None = None) -> set[str]:
     """Every variable that holds a provider API key (scrubbed from tool subprocesses)."""
     names = {n for p in profiles(settings).values() for n in p.key_envs}
-    names |= {"VOYAGE_API_KEY", "REIN_EMBEDDINGS_API_KEY"}
+    names |= {"VOYAGE_API_KEY", "REIN_EMBEDDINGS_API_KEY", "REIN_RERANK_API_KEY"}
     return names

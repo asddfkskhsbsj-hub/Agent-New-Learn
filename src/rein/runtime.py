@@ -41,6 +41,7 @@ from rein.paths import display_path, find_project_root, project_state_dir, state
 from rein.providers import all_key_envs, route
 from rein.rag.embeddings import make_embedder
 from rein.rag.knowledge import KnowledgeBase
+from rein.rag.rerank import make_reranker
 from rein.redact import KINDS, Redactor
 from rein.storage.db import Database
 from rein.tools.base import Services, ToolRegistry
@@ -160,6 +161,7 @@ class Runtime:
                 settings.rag,
                 embedder,
                 contextualizer=rt._contextualize if settings.rag.contextual else None,
+                reranker=make_reranker(settings.rag, creds.get),
             )
         if settings.memory.enabled:
             known = all_key_envs(settings)
@@ -546,6 +548,8 @@ class Runtime:
         if self.services.mcp is not None:
             await self.services.mcp.aclose()
         if self.services.knowledge is not None:
+            if (close_rr := getattr(self.services.knowledge.reranker, "aclose", None)) is not None:
+                await close_rr()
             self.services.knowledge.close()
         if self.services.sql is not None:
             self.services.sql.close()

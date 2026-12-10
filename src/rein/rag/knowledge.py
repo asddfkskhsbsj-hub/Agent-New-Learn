@@ -4,7 +4,8 @@ Storage is a per-project SQLite file (``.rein/knowledge.db``): documents,
 chunks with optional embeddings, and an FTS5 index (Chinese, Japanese and Korean
 text indexed as two-character pieces, see ``rein.storage.fts``). Retrieval fuses BM25 and
 vector rankings with Reciprocal Rank Fusion (robust to their different score
-scales), then merges adjacent chunks into passages ("small-to-big").
+scales), optionally re-scores the best candidates with a reranker (``rein.rag.rerank``),
+then merges adjacent chunks into passages ("small-to-big").
 
 Brute-force cosine over a cached numpy matrix is exact and fast up to a few
 hundred thousand chunks, which covers a project's docs; swap ``_vector_search``
@@ -28,6 +29,7 @@ from rein import textio
 from rein.config import RagConfig
 from rein.rag.chunking import TEXT_EXT, Chunk, chunk_document
 from rein.rag.embeddings import Embedder
+from rein.rag.rerank import Reranker
 from rein.storage.db import Database
 from rein.storage.fts import index_text, match_query
 from rein.tools.walk import glob_match, looks_secret, walk_files
@@ -98,11 +100,13 @@ class KnowledgeBase:
         *,
         db_path: Path | None = None,
         contextualizer: Contextualizer | None = None,
+        reranker: Reranker | None = None,
     ) -> None:
         self.root = root.resolve()
         self.cfg = cfg
         self.embedder = embedder
         self.contextualizer = contextualizer
+        self.reranker = reranker
         self._outside: list[str] = []  # configured paths the last collection skipped (outside the project)
         self.db = Database(db_path or (root / ".rein" / "knowledge.db"), migrations=KB_MIGRATIONS)
         self._matrix: np.ndarray | None = None
@@ -384,12 +388,19 @@ class KnowledgeBase:
                 ids,
             )
         }
+        ids = [
+            cid
+            for cid in ids
+            if cid in rows
+            and (not path_glob or glob_match(path_glob, rows[cid]["path"], basename_anywhere=True))
+        ]
+        scores = dict(fused)
+        if self.reranker is not None and ids:
+            ids = await self._rerank(query, ids, rows, scores)
         hits: list[Hit] = []
         taken: dict[tuple[int, int], Hit] = {}
         for cid in ids:
-            r = rows.get(cid)
-            if r is None or (path_glob and not glob_match(path_glob, r["path"], basename_anywhere=True)):
-                continue
+            r = rows[cid]
             # Merge with an already selected neighbour from the same document.
             prev, nxt = taken.get((r["doc_id"], r["ord"] - 1)), taken.get((r["doc_id"], r["ord"] + 1))
             neighbour = prev or nxt
@@ -401,15 +412,33 @@ class KnowledgeBase:
                     neighbour.text = f"{r['text']}\n{neighbour.text}"
                     neighbour.start_line = min(neighbour.start_line, r["start_line"])
                 neighbour.chunk_ids.append(cid)
-                neighbour.score = max(neighbour.score, fused[cid])  # best chunk, not a sum (no length bias)
+                neighbour.score = max(neighbour.score, scores[cid])  # best chunk, not a sum (no length bias)
                 taken[(r["doc_id"], r["ord"])] = neighbour
                 continue
             if len(hits) >= k:
                 continue
-            h = Hit(r["path"], r["start_line"], r["end_line"], r["heading"], r["text"], fused[cid], [cid])
+            h = Hit(r["path"], r["start_line"], r["end_line"], r["heading"], r["text"], scores[cid], [cid])
             hits.append(h)
             taken[(r["doc_id"], r["ord"])] = h
         return sorted(hits, key=lambda h: h.score, reverse=True)
+
+    async def _rerank(
+        self, query: str, ids: list[int], rows: dict[int, sqlite3.Row], scores: dict[int, float]
+    ) -> list[int]:
+        """``ids`` with the best candidates in the reranker's order, their scores above every fused one
+        (a fused score is below 0.04, a reranked one 1 + relevance). Unchanged if the reranker fails."""
+        assert self.reranker is not None
+        cands = ids[: self.cfg.rerank_candidates]
+        docs = [f"{rows[c]['path']} > {rows[c]['heading']}\n{rows[c]['text']}" for c in cands]
+        try:
+            ranked = await self.reranker.rerank(query, docs, len(cands))
+        except Exception as e:
+            log.warning("reranking failed (%s); using the fused order", e)
+            return ids
+        order = [cands[i] for i, _ in ranked]
+        for (_, relevance), cid in zip(ranked, order, strict=True):
+            scores[cid] = 1.0 + relevance
+        return [*order, *(c for c in ids if c not in set(order))]
 
     def close(self) -> None:
         self.db.close()

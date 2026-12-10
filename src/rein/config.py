@@ -124,6 +124,12 @@ class RagConfig(_Model):
     chunk_tokens: int = 450
     chunk_overlap_tokens: int = 60
     top_k: int = 6
+    # A reranker re-scores the best fused candidates (off: each search would be a paid call that sends
+    # the passages to the service). voyage uses VOYAGE_API_KEY; http any Voyage/Cohere-style /rerank.
+    rerank: Literal["off", "voyage", "http"] = "off"
+    rerank_model: str | None = None  # voyage: rerank-3-lite
+    rerank_base_url: str | None = None  # http: the base URL its /rerank lives under
+    rerank_candidates: int = Field(default=30, ge=2, le=200)
     contextual: bool = False  # Anthropic "contextual retrieval" (small model per chunk)
     max_file_kb: int = 2048
     exclude: list[str] = Field(default_factory=list)
