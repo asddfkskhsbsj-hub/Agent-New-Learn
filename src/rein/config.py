@@ -130,6 +130,9 @@ class RagConfig(_Model):
     rerank_model: str | None = None  # voyage: rerank-3-lite
     rerank_base_url: str | None = None  # http: the base URL its /rerank lives under
     rerank_candidates: int = Field(default=30, ge=2, le=200)
+    # exact: every vector is scored (a few ms for a project's docs, never misses); ann: an HNSW graph
+    # (usearch, the [ann] extra) for very large indexes: sub-millisecond, float16, approximate.
+    vector_index: Literal["exact", "ann"] = "exact"
     contextual: bool = False  # Anthropic "contextual retrieval" (small model per chunk)
     max_file_kb: int = 2048
     exclude: list[str] = Field(default_factory=list)

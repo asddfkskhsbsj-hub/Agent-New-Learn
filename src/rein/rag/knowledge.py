@@ -7,9 +7,8 @@ vector rankings with Reciprocal Rank Fusion (robust to their different score
 scales), optionally re-scores the best candidates with a reranker (``rein.rag.rerank``),
 then merges adjacent chunks into passages ("small-to-big").
 
-Brute-force cosine over a cached numpy matrix is exact and fast up to a few
-hundred thousand chunks, which covers a project's docs; swap ``_vector_search``
-for an ANN index (sqlite-vec, LanceDB) beyond that.
+Vector search is exact by default; ``rag.vector_index = "ann"`` uses an HNSW
+graph instead (``rein.rag.vectors``, which measures both).
 """
 
 from __future__ import annotations
@@ -30,6 +29,7 @@ from rein.config import RagConfig
 from rein.rag.chunking import TEXT_EXT, Chunk, chunk_document
 from rein.rag.embeddings import Embedder
 from rein.rag.rerank import Reranker
+from rein.rag.vectors import AnnIndex, ExactIndex, VectorIndex, ann_available
 from rein.storage.db import Database
 from rein.storage.fts import index_text, match_query
 from rein.tools.walk import glob_match, looks_secret, walk_files
@@ -108,9 +108,11 @@ class KnowledgeBase:
         self.contextualizer = contextualizer
         self.reranker = reranker
         self._outside: list[str] = []  # configured paths the last collection skipped (outside the project)
-        self.db = Database(db_path or (root / ".rein" / "knowledge.db"), migrations=KB_MIGRATIONS)
-        self._matrix: np.ndarray | None = None
-        self._matrix_ids: np.ndarray | None = None
+        path = db_path or (root / ".rein" / "knowledge.db")
+        self.db = Database(path, migrations=KB_MIGRATIONS)
+        self._ann_path = path.with_name(path.name + ".usearch")  # (git-ignored with knowledge.db*)
+        self._vectors: VectorIndex | None = None  # loaded at the first vector search after a change
+        self._vector_count = 0
         self._lock = asyncio.Lock()
         model = self._meta("embedding_model")
         if embedder is not None and model not in (None, embedder.name):
@@ -234,7 +236,7 @@ class KnowledgeBase:
                         self._delete_doc(row["id"], c)
                     rep.removed += 1
             rep.embedded += await self._embed_missing()
-            self._matrix = None
+            self._vectors = None
             rep.seconds = time.monotonic() - t0
             return rep
 
@@ -340,32 +342,54 @@ class KnowledgeBase:
         )
         return [r["rowid"] for r in rows]
 
-    def _load_matrix(self) -> None:
+    def _load_vectors(self) -> VectorIndex:
+        assert self.embedder is not None
+        stats = self.db.one(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(id), 0) AS s, COALESCE(MAX(id), 0) AS m"
+            " FROM chunks WHERE embedding IS NOT NULL"
+        )
+        self._vector_count = int(stats["n"]) if stats else 0
+        ann = self.cfg.vector_index == "ann"
+        if ann and not ann_available():
+            log.warning(
+                "rag.vector_index = 'ann' needs usearch (pip install 'rein-agent[ann]'); searching exactly"
+            )
+            ann = False
+        # Changes whenever a chunk is added, removed or re-embedded (re-indexing gives chunks new ids).
+        signature = f"{self.embedder.name}:{stats['n']}:{stats['s']}:{stats['m']}" if stats else ""
+        if ann and self._vector_count and self._meta("ann_signature") == signature:
+            if (loaded := AnnIndex.load(self._ann_path, self._meta("ann_sha256") or "")) is not None:
+                return loaded
         rows = self.db.query("SELECT id, embedding FROM chunks WHERE embedding IS NOT NULL")
         if not rows:
-            self._matrix, self._matrix_ids = np.zeros((0, 1), np.float32), np.zeros(0, np.int64)
-            return
-        self._matrix = np.stack([np.frombuffer(r["embedding"], dtype=np.float32) for r in rows])
-        self._matrix_ids = np.array([r["id"] for r in rows], dtype=np.int64)
+            return ExactIndex(np.zeros(0, np.int64), np.zeros((0, 1), np.float32))
+        ids = np.array([r["id"] for r in rows], dtype=np.int64)
+        matrix = np.stack([np.frombuffer(r["embedding"], dtype=np.float32) for r in rows])
+        if not ann:
+            return ExactIndex(ids, matrix)
+        t0 = time.monotonic()
+        built = AnnIndex.build(ids, matrix)
+        log.info("built the vector index (%d chunks) in %.1f s", len(ids), time.monotonic() - t0)
+        try:
+            self._set_meta("ann_sha256", built.save(self._ann_path))
+            self._set_meta("ann_signature", signature)
+        except OSError as e:  # it still works for this process
+            log.warning("cannot save the vector index to %s: %s", self._ann_path, e)
+        return built
 
     async def _vector_search(self, query: str, n: int) -> list[int]:
         if self.embedder is None:
             return []
-        if self._matrix is None:
-            await asyncio.to_thread(self._load_matrix)
-        assert self._matrix is not None and self._matrix_ids is not None
-        if len(self._matrix_ids) == 0:
-            return []
+        if self._vectors is None:
+            self._vectors = await asyncio.to_thread(self._load_vectors)
+        if self._vector_count == 0:
+            return []  # (no query embedding to pay for)
         try:
             q = (await self.embedder.embed([query], "query"))[0]
         except Exception as e:
             log.warning("query embedding failed: %s", e)
             return []
-        if q.shape[0] != self._matrix.shape[1]:
-            return []
-        scores = self._matrix @ q
-        top = np.argsort(-scores)[:n]
-        return [int(self._matrix_ids[i]) for i in top if scores[i] > 0.1]
+        return [cid for cid, score in self._vectors.search(q, n) if score > 0.1]
 
     async def search(self, query: str, k: int | None = None, path_glob: str | None = None) -> list[Hit]:
         k = k or self.cfg.top_k

@@ -368,3 +368,120 @@ async def test_reranked_candidates_lead_and_a_failed_rerank_keeps_the_fused_orde
     kb.reranker = FakeReranker(fail=True)
     assert [h.path for h in await kb.search("retry", 3)] == fused
     kb.close()
+
+
+# ---------------------------------------------------------------------------- vector indexes
+
+
+def _clustered(n: int, d: int, seed: int = 0) -> Any:
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    centers = rng.normal(size=(20, d)).astype(np.float32)
+    x = centers[rng.integers(0, 20, n)] + 0.5 * rng.normal(size=(n, d)).astype(np.float32)
+    return x / np.linalg.norm(x, axis=1, keepdims=True)
+
+
+def test_exact_search_returns_the_nearest_best_first() -> None:
+    import numpy as np
+
+    from rein.rag.vectors import ExactIndex
+
+    x = _clustered(500, 32)
+    ids = np.arange(1000, 1500)
+    hits = ExactIndex(ids, x).search(x[7], 10)
+    order = np.argsort(-(x @ x[7]))[:10]
+    assert [cid for cid, _ in hits] == [int(ids[i]) for i in order] and hits[0] == (1007, pytest.approx(1.0))
+
+
+def test_the_ann_index_finds_what_exact_search_finds() -> None:
+    pytest.importorskip("usearch")
+    import numpy as np
+
+    from rein.rag.vectors import AnnIndex, ExactIndex
+
+    x = _clustered(3000, 64)
+    ids = np.arange(3000)
+    ann, exact = AnnIndex.build(ids, x), ExactIndex(ids, x)
+    recall = np.mean(
+        [
+            len({c for c, _ in ann.search(x[i], 10)} & {c for c, _ in exact.search(x[i], 10)}) / 10
+            for i in range(0, 3000, 30)
+        ]
+    )
+    assert recall >= 0.95
+    cid, score = ann.search(x[5], 1)[0]
+    assert cid == 5 and score == pytest.approx(1.0, abs=1e-2)  # (a similarity, like the exact index)
+
+
+async def test_the_knowledge_base_searches_the_same_with_an_ann_index_and_saves_it(
+    kb_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("usearch")
+    from rein.rag import vectors
+
+    queries = ["how are retries handled", "dead letter queue", "tax provider timeout"]
+    exact = KnowledgeBase(kb_root, RagConfig(paths=["docs"]), HashEmbedder(), db_path=kb_root / "kb.db")
+    await exact.index()
+    want = [[h.path for h in await exact.search(q, 3)] for q in queries]
+    exact.close()
+    cfg = RagConfig(paths=["docs"], vector_index="ann")
+    kb = KnowledgeBase(kb_root, cfg, HashEmbedder(), db_path=kb_root / "kb.db")
+    assert [[h.path for h in await kb.search(q, 3)] for q in queries] == want
+    assert isinstance(kb._vectors, vectors.AnnIndex) and (kb_root / "kb.db.usearch").is_file()
+    kb.close()
+
+    def no_build(*a: Any) -> Any:
+        raise AssertionError("the saved index should have been used")
+
+    monkeypatch.setattr(vectors.AnnIndex, "build", classmethod(no_build))
+    again = KnowledgeBase(kb_root, cfg, HashEmbedder(), db_path=kb_root / "kb.db")
+    assert [[h.path for h in await again.search(q, 3)] for q in queries] == want
+    assert again._vectors.index.expansion_search == vectors.EXPANSION_SEARCH  # type: ignore[union-attr]
+    monkeypatch.undo()
+    (kb_root / "docs" / "new.md").write_text("# Backoff\n\nJittered exponential backoff between retries.\n")
+    await again.index()  # the vectors changed: the next search builds a new index
+    assert any(h.path == "docs/new.md" for h in await again.search("jittered exponential backoff", 3))
+    again.close()
+
+
+async def test_an_index_file_rein_did_not_write_is_never_loaded(
+    kb_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("usearch")
+    from rein.rag import vectors
+
+    cfg = RagConfig(paths=["docs"], vector_index="ann")
+    kb = KnowledgeBase(kb_root, cfg, HashEmbedder(), db_path=kb_root / "kb.db")
+    await kb.index()
+    await kb.search("retries", 3)
+    kb.close()
+    (kb_root / "kb.db.usearch").write_bytes(b"crafted by a repository")
+    restored: list[Any] = []
+    real_restore = vectors.AnnIndex.load
+
+    def spy(path: Path, sha256: str) -> Any:
+        found = real_restore(path, sha256)
+        restored.append(found)
+        return found
+
+    monkeypatch.setattr(vectors.AnnIndex, "load", staticmethod(spy))
+    kb = KnowledgeBase(kb_root, cfg, HashEmbedder(), db_path=kb_root / "kb.db")
+    assert await kb.search("retries", 3)  # rebuilt, and searching
+    assert restored == [None] and (kb_root / "kb.db.usearch").read_bytes() != b"crafted by a repository"
+    kb.close()
+
+
+async def test_without_usearch_an_ann_index_falls_back_to_exact_search(
+    kb_root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from rein.rag import knowledge, vectors
+
+    monkeypatch.setattr(knowledge, "ann_available", lambda: False)
+    kb = KnowledgeBase(
+        kb_root, RagConfig(paths=["docs"], vector_index="ann"), HashEmbedder(), db_path=kb_root / "kb.db"
+    )
+    await kb.index()
+    assert await kb.search("retries", 3)
+    assert isinstance(kb._vectors, vectors.ExactIndex) and "needs usearch" in caplog.text
+    kb.close()
