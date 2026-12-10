@@ -368,3 +368,13 @@ def test_windows_secret_files_get_an_owner_only_dacl(tmp_path: Path) -> None:
         assert os.environ.get("USERNAME", "").lower() in out.lower(), out
         assert len(aces) == 2, out  # the user and SYSTEM
         assert f.read_text() == "TOKEN=y\n"
+
+
+def test_secret_values_are_the_values_of_secret_named_variables(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("STRIPE_SECRET=from-the-file-123\nREIN_MODEL=deepseek-flash\n")
+    creds = Credentials(
+        environ={"GITHUB_TOKEN": "gh-value-12345", "HOME": "/home/u", "MY_KEY": "k-1"}, files=[env_file]
+    )
+    assert creds.secret_values() == {"gh-value-12345", "from-the-file-123"}
+    assert creds.secret_values({"MY_KEY"}) == {"gh-value-12345", "from-the-file-123", "k-1"}  # named keys too

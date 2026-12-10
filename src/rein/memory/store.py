@@ -13,10 +13,15 @@ module is the long-term store that survives across sessions:
   and a background **extractor** that reviews recent turns with a small model
   using structured outputs and emits add/update/delete operations against the
   related memories it was shown (so near-duplicates get merged, not piled up).
+* **Secrets** never get in, whoever proposes the memory: every write is checked by
+  :class:`~rein.memory.guard.SecretGuard`, the extractor sees the conversation with
+  secrets masked, and what is read back is masked too (also secrets stored by
+  earlier versions, which opening the store masks in place).
 """
 
 from __future__ import annotations
 
+import asyncio
 import builtins
 import json
 import logging
@@ -31,17 +36,14 @@ import numpy as np
 from rein.core.messages import Message, blocks, user_message
 from rein.core.prompts import MEMORY_EXTRACTION_PROMPT
 from rein.llm.base import ModelRequest, Provider, complete
+from rein.memory.guard import SecretGuard
 from rein.rag.embeddings import Embedder
-from rein.rag.knowledge import fts_query
 from rein.storage.db import Database
+from rein.storage.fts import match_query, terms
 
 log = logging.getLogger(__name__)
 
 KINDS = ("preference", "fact", "procedure", "episode")
-_SECRETISH = re.compile(
-    r"(sk-[A-Za-z0-9_\-]{16,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY|"
-    r"xox[baprs]-[A-Za-z0-9\-]{10,}|(?i:password\s*[:=]\s*\S{6,}))"
-)
 
 EXTRACTION_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -68,6 +70,13 @@ EXTRACTION_SCHEMA: dict[str, Any] = {
 }
 
 
+class ExtractionError(RuntimeError):
+    """The extractor's answer could not be used (the turns it covered are retried)."""
+
+
+EXTRACTION_FIELDS = frozenset(EXTRACTION_SCHEMA["properties"]["operations"]["items"]["required"])
+
+
 @dataclass(slots=True)
 class Memory:
     id: int
@@ -84,25 +93,47 @@ class Memory:
         return f"[#{self.id} {self.scope}/{self.kind}] {self.content}"
 
 
-def _row(r: Any) -> Memory:
-    return Memory(
-        r["id"],
-        r["scope"],
-        r["kind"],
-        r["content"],
-        r["importance"],
-        bool(r["pinned"]),
-        r["created_at"],
-        r["updated_at"],
-        r["use_count"],
-    )
-
-
 class MemoryStore:
-    def __init__(self, db: Database, project: str, embedder: Embedder | None = None) -> None:
+    def __init__(
+        self,
+        db: Database,
+        project: str,
+        embedder: Embedder | None = None,
+        *,
+        guard: SecretGuard | None = None,
+    ) -> None:
         self.db = db
         self.project = project
         self.embedder = embedder
+        self.guard = guard or SecretGuard()
+        self._stale = True  # memories may lack a vector of this model (until a refresh finds none)
+        self._embedding = asyncio.Lock()
+        self._mask_stored()
+
+    def _mask_stored(self) -> None:
+        """Mask, in place, secrets that memories already hold (stored by earlier versions, or a key
+        rotated into the environment since): they must not stay at rest, in the index or in a vector."""
+        masked = 0
+        for r in self.db.query("SELECT id, content FROM memories"):
+            clean = self.guard.mask(r["content"])
+            if clean != r["content"]:
+                self.db.execute("UPDATE memories SET content=?, embedding=NULL WHERE id=?", (clean, r["id"]))
+                masked += 1
+        if masked:
+            log.warning("masked secrets in %d stored memor%s", masked, "y" if masked == 1 else "ies")
+
+    def _row(self, r: Any) -> Memory:
+        return Memory(
+            r["id"],
+            r["scope"],
+            r["kind"],
+            self.guard.mask(r["content"]),
+            r["importance"],
+            bool(r["pinned"]),
+            r["created_at"],
+            r["updated_at"],
+            r["use_count"],
+        )
 
     # ---------------------------------------------------------------- writes
 
@@ -121,8 +152,7 @@ class MemoryStore:
         content = " ".join(content.split())
         if not content:
             raise ValueError("empty memory")
-        if _SECRETISH.search(content):
-            raise ValueError("refusing to store something that looks like a secret")
+        self.guard.check(content)
         kind = kind if kind in KINDS else "fact"
         scope = "user" if scope == "user" else "project"
         importance = max(1, min(5, int(importance)))
@@ -134,6 +164,8 @@ class MemoryStore:
                     dup.id, content=content, importance=max(importance, dup.importance), embedding=emb
                 )
                 return dup.id, False
+        if emb is None:
+            self._stale = True
         now = time.time()
         cur = self.db.execute(
             "INSERT INTO memories(scope, project, kind, content, importance, pinned, source_session, created_at,"
@@ -169,8 +201,7 @@ class MemoryStore:
             content = " ".join(content.split())
             if not content:
                 raise ValueError("empty memory")
-            if _SECRETISH.search(content):  # (every write path, not just add)
-                raise ValueError("refusing to store something that looks like a secret")
+            self.guard.check(content)  # (every write path, not just add)
             sets.append("content=?")
             params.append(content)
         if importance is not None:
@@ -180,8 +211,11 @@ class MemoryStore:
             sets.append("pinned=?")
             params.append(int(pinned))
         if embedding is not None:
-            sets.append("embedding=?")
-            params.append(embedding.tobytes())
+            sets += ["embedding=?", "embedding_model=?"]
+            params += [embedding.tobytes(), self.embedder.name if self.embedder else None]
+        elif content is not None:  # a vector of the old content would find the memory for the wrong things
+            sets += ["embedding=NULL", "embedding_model=NULL"]
+            self._stale = True
         params.append(memory_id)
         cur = self.db.execute(
             f"UPDATE memories SET {', '.join(sets)} WHERE id=? AND {self._visible_sql()}",
@@ -196,7 +230,7 @@ class MemoryStore:
         return cur.rowcount > 0
 
     async def add_episode(self, summary: str, session_id: str) -> None:
-        text = " ".join(summary.split())[:1500]
+        text = self.guard.mask(" ".join(summary.split()))[:1500]  # (a summary is kept, its secrets not)
         if text:
             await self.add(
                 f"Earlier session ({time.strftime('%Y-%m-%d')}): {text}",
@@ -229,7 +263,7 @@ class MemoryStore:
             params.append(kind)
         q += " ORDER BY pinned DESC, importance DESC, updated_at DESC LIMIT ?"
         params.append(limit)
-        return [_row(r) for r in self.db.query(q, params)]
+        return [self._row(r) for r in self.db.query(q, params)]
 
     def core(self, limit: int = 12) -> builtins.list[str]:
         """Pinned and high-importance non-episodic memories for the system prompt."""
@@ -238,14 +272,14 @@ class MemoryStore:
             " ORDER BY pinned DESC, importance DESC, updated_at DESC LIMIT ?",
             (*self._visible_params(), limit),
         )
-        return [f"[{r['scope']}/{r['kind']}] {r['content']}" for r in rows]
+        return [f"[{r['scope']}/{r['kind']}] {self.guard.mask(r['content'])}" for r in rows]
 
     async def search(
         self, query: str, k: int = 5, *, kinds: tuple[str, ...] | None = None, exclude: set[int] | None = None
     ) -> builtins.list[tuple[Memory, float]]:
         exclude = exclude or set()
         cands: dict[int, float] = {}
-        if (q := fts_query(query)) is not None:
+        if (q := match_query(query)) is not None:
             rows = self.db.query(
                 f"SELECT m.id FROM memories_fts f JOIN memories m ON m.id = f.rowid WHERE memories_fts MATCH ?"
                 f" AND {self._visible_sql('m')} ORDER BY bm25(memories_fts) LIMIT 30",
@@ -255,26 +289,33 @@ class MemoryStore:
                 cands[r["id"]] = cands.get(r["id"], 0.0) + 1.0 / (60 + rank + 1)
         qv = await self._embed(query, kind="query")
         if qv is not None:
-            rows = self.db.query(
-                f"SELECT id, embedding FROM memories WHERE embedding IS NOT NULL AND {self._visible_sql()}",
-                self._visible_params(),
-            )
+            await self._embed_stale()
+            rows = [  # only this model's vectors: another model's live in a different space
+                r
+                for r in self.db.query(
+                    f"SELECT id, embedding FROM memories WHERE embedding IS NOT NULL AND embedding_model=?"
+                    f" AND {self._visible_sql()}",
+                    (self.embedder.name if self.embedder else None, *self._visible_params()),
+                )
+                if len(r["embedding"]) == qv.nbytes
+            ]
             if rows:
                 mat = np.stack([np.frombuffer(r["embedding"], np.float32) for r in rows])
-                if mat.shape[1] == qv.shape[0]:
-                    sims = mat @ qv
-                    order = np.argsort(-sims)[:30]
-                    for rank, i in enumerate(order):
-                        if sims[i] >= 0.35:
-                            mid = rows[int(i)]["id"]
-                            cands[mid] = cands.get(mid, 0.0) + 1.0 / (60 + rank + 1)
+                sims = mat @ qv
+                order = np.argsort(-sims)[:30]
+                for rank, i in enumerate(order):
+                    if sims[i] >= 0.35:
+                        mid = rows[int(i)]["id"]
+                        cands[mid] = cands.get(mid, 0.0) + 1.0 / (60 + rank + 1)
         if not cands:
             return []
         ids = [i for i in cands if i not in exclude]
         if not ids:
             return []
         marks = ",".join("?" * len(ids))
-        mems = {r["id"]: _row(r) for r in self.db.query(f"SELECT * FROM memories WHERE id IN ({marks})", ids)}
+        mems = {
+            r["id"]: self._row(r) for r in self.db.query(f"SELECT * FROM memories WHERE id IN ({marks})", ids)
+        }
         top = max(cands.values())
         now = time.time()
         scored = []
@@ -310,14 +351,47 @@ class MemoryStore:
             log.warning("memory embedding failed: %s", e)
             return None
 
+    async def _embed_stale(self) -> None:
+        """Embed the memories whose vector is missing or comes from another model (the configured model
+        changed, an earlier embedding failed, a secret was masked). Called once a query was embedded."""
+        if not self._stale or self.embedder is None:
+            return
+        async with self._embedding:
+            if not self._stale:
+                return
+            self._stale = False  # (a write meanwhile sets it again)
+            rows = self.db.query(
+                "SELECT id, content FROM memories WHERE embedding IS NULL OR embedding_model IS NOT ?",
+                (self.embedder.name,),
+            )
+            for i in range(0, len(rows), 64):
+                batch = rows[i : i + 64]
+                try:
+                    vecs = await self.embedder.embed(
+                        [self.guard.mask(r["content"]) for r in batch], "document"
+                    )
+                except Exception as e:
+                    log.warning("memory embedding failed (%s); keyword search still works", e)
+                    self._stale = True  # (tried again by the next search)
+                    return
+                with self.db.tx() as c:
+                    for r, v in zip(batch, vecs, strict=True):
+                        c.execute(
+                            "UPDATE memories SET embedding=?, embedding_model=? WHERE id=?",
+                            (np.asarray(v, np.float32).tobytes(), self.embedder.name, r["id"]),
+                        )
+
     async def _near_duplicate(self, content: str, emb: np.ndarray | None, scope: str) -> Memory | None:
         for m, _ in await self.search(content, 3):
             if m.scope != scope or m.kind == "episode":
                 continue
             if _jaccard(m.content, content) >= 0.8:
                 return m
-            if emb is not None:
-                row = self.db.one("SELECT embedding FROM memories WHERE id=?", (m.id,))
+            if emb is not None and self.embedder is not None:
+                row = self.db.one(
+                    "SELECT embedding FROM memories WHERE id=? AND embedding_model=?",
+                    (m.id, self.embedder.name),
+                )
                 if row and row["embedding"]:
                     v = np.frombuffer(row["embedding"], np.float32)
                     if v.shape == emb.shape and float(v @ emb) >= 0.93:
@@ -329,8 +403,9 @@ class MemoryStore:
     async def extract(
         self, provider: Provider, model: str, messages: builtins.list[Message], session_id: str
     ) -> builtins.list[str]:
-        """Review recent turns and apply add/update/delete operations. Returns a change log."""
-        excerpt = render_excerpt(messages)
+        """Review recent turns and apply add/update/delete operations. Returns a change log; raises
+        ExtractionError when the model's answer can't be used."""
+        excerpt = self.guard.mask(render_excerpt(messages))  # the extractor never sees a secret
         if len(excerpt) < 200:
             return []
         related = await self.search(excerpt[-3000:], 12)
@@ -354,8 +429,7 @@ class MemoryStore:
         text = "".join(b.get("text", "") for b in resp.content if b.get("type") == "text")
         ops = _operations(text)
         if ops is None:
-            log.warning("memory extraction returned invalid JSON")
-            return []
+            raise ExtractionError("the memory extractor's answer was not the JSON it was asked for")
         visible = {m.id for m, _ in related}
         changes: builtins.list[str] = []
         for op in ops[:20]:
@@ -370,6 +444,7 @@ class MemoryStore:
                     )
                     changes.append(f"{'+' if created else '~'} #{mid} {op['content']}")
                 elif op["op"] == "update" and op.get("id") in visible:
+                    self.guard.check(op["content"])  # (before its text goes to an embedding API)
                     if self.update(
                         int(op["id"]),
                         content=op["content"],
@@ -385,9 +460,26 @@ class MemoryStore:
         return changes
 
 
-def _operations(text: str) -> list[Any] | None:
-    """The ``operations`` list from the extractor's answer, also when wrapped in a code fence
-    (common in JSON mode without a schema); None when there is no usable JSON object."""
+def _valid_operation(op: Any) -> bool:
+    """Whether ``op`` has the shape EXTRACTION_SCHEMA asks for (whether it may be applied is decided later)."""
+    if not isinstance(op, dict) or not EXTRACTION_FIELDS <= op.keys():
+        return False
+    mid, importance = op["id"], op["importance"]
+    return (
+        op["op"] in ("add", "update", "delete")
+        and (mid is None or (isinstance(mid, int) and not isinstance(mid, bool)))
+        and (op["op"] == "add" or mid is not None)
+        and isinstance(op["content"], str)
+        and op["kind"] in ("preference", "fact", "procedure")
+        and op["scope"] in ("user", "project")
+        and isinstance(importance, int)
+        and not isinstance(importance, bool)
+    )
+
+
+def _operations(text: str) -> list[dict[str, Any]] | None:
+    """The ``operations`` list from the extractor's answer, also when wrapped in a code fence (common in
+    JSON mode without a schema); None unless it is there and every operation has the expected shape."""
     candidates = [text.strip()]
     if (m := re.search(r"\{.*\}", text, re.S)) is not None:
         candidates.append(m.group(0))
@@ -396,13 +488,14 @@ def _operations(text: str) -> list[Any] | None:
             data = json.loads(c)
         except ValueError:
             continue
-        if isinstance(data, dict) and isinstance(data.get("operations", []), list):
-            return [op for op in data.get("operations", []) if isinstance(op, dict)]
+        ops = data.get("operations") if isinstance(data, dict) else None
+        if isinstance(ops, list) and all(_valid_operation(op) for op in ops):
+            return ops
     return None
 
 
 def _jaccard(a: str, b: str) -> float:
-    sa, sb = set(re.findall(r"\w+", a.lower())), set(re.findall(r"\w+", b.lower()))
+    sa, sb = set(terms(a)), set(terms(b))
     return len(sa & sb) / max(1, len(sa | sb))
 
 

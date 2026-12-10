@@ -1,21 +1,22 @@
 """Project knowledge base: incremental indexing + hybrid retrieval.
 
 Storage is a per-project SQLite file (``.rein/knowledge.db``): documents,
-chunks with optional embeddings, and an FTS5 index. Retrieval fuses BM25 and
+chunks with optional embeddings, and an FTS5 index (Chinese, Japanese and Korean
+text indexed as two-character pieces, see ``rein.storage.fts``). Retrieval fuses BM25 and
 vector rankings with Reciprocal Rank Fusion (robust to their different score
-scales), then merges adjacent chunks into passages ("small-to-big").
+scales), optionally re-scores the best candidates with a reranker (``rein.rag.rerank``),
+then merges adjacent chunks into passages ("small-to-big").
 
-Brute-force cosine over a cached numpy matrix is exact and fast up to a few
-hundred thousand chunks, which covers a project's docs; swap ``_vector_search``
-for an ANN index (sqlite-vec, LanceDB) beyond that.
+Vector search is exact by default; ``rag.vector_index = "ann"`` uses an HNSW
+graph instead (``rein.rag.vectors``, which measures both).
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
-import re
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable
@@ -28,7 +29,11 @@ from rein import textio
 from rein.config import RagConfig
 from rein.rag.chunking import TEXT_EXT, Chunk, chunk_document
 from rein.rag.embeddings import Embedder
+from rein.rag.rerank import Reranker
+from rein.rag.vectors import AnnIndex, ExactIndex, VectorIndex, ann_available
+from rein.redact import Redactor
 from rein.storage.db import Database
+from rein.storage.fts import index_text, match_query
 from rein.tools.walk import glob_match, looks_secret, walk_files
 
 log = logging.getLogger(__name__)
@@ -47,14 +52,20 @@ KB_MIGRATIONS = [
     CREATE INDEX chunks_doc ON chunks(doc_id, ord);
     CREATE VIRTUAL TABLE chunks_fts USING fts5(body, heading, path, tokenize='porter unicode61');
     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+    """,
+    # v2: the index holds text prepared by rein_fts (Chinese, Japanese and Korean as two-character pieces).
     """
+    DELETE FROM chunks_fts;
+    INSERT INTO chunks_fts(rowid, body, heading, path)
+        SELECT c.id, rein_fts(CASE WHEN c.context != '' THEN c.context || char(10) || c.text ELSE c.text END),
+               rein_fts(c.heading), d.path
+        FROM chunks c JOIN documents d ON d.id = c.doc_id;
+    """,
 ]
-_STOP = set(
-    "a an the and or of to in on for is are was were be by with as at it this that from how what why "
-    "when where which who does do can i you we our your my".split()
-)
 
 Contextualizer = Callable[[str, str], Awaitable[str]]
+# Text sent to an embedding or reranking service never carries credentials, whatever the pack.
+_CREDENTIALS = Redactor(["secrets", "assignments"])
 
 
 @dataclass(slots=True)
@@ -84,12 +95,6 @@ class IndexReport:
     seconds: float = 0.0
 
 
-def fts_query(text: str) -> str | None:
-    toks = [t for t in re.findall(r"\w+", text.lower()) if t not in _STOP and len(t) > 1]
-    toks = list(dict.fromkeys(toks))[:32]
-    return " OR ".join(f'"{t}"' for t in toks) if toks else None
-
-
 class KnowledgeBase:
     def __init__(
         self,
@@ -99,15 +104,21 @@ class KnowledgeBase:
         *,
         db_path: Path | None = None,
         contextualizer: Contextualizer | None = None,
+        reranker: Reranker | None = None,
+        redact: Callable[[str], str] | None = None,
     ) -> None:
         self.root = root.resolve()
         self.cfg = cfg
         self.embedder = embedder
         self.contextualizer = contextualizer
+        self.reranker = reranker
+        self.redact = redact  # the pack's redaction, for what leaves the machine (see _egress)
         self._outside: list[str] = []  # configured paths the last collection skipped (outside the project)
-        self.db = Database(db_path or (root / ".rein" / "knowledge.db"), migrations=KB_MIGRATIONS)
-        self._matrix: np.ndarray | None = None
-        self._matrix_ids: np.ndarray | None = None
+        path = db_path or (root / ".rein" / "knowledge.db")
+        self.db = Database(path, migrations=KB_MIGRATIONS)
+        self._ann_path = path.with_name(path.name + ".usearch")  # (git-ignored with knowledge.db*)
+        self._vectors: VectorIndex | None = None  # loaded at the first vector search after a change
+        self._vector_count = 0
         self._lock = asyncio.Lock()
         model = self._meta("embedding_model")
         if embedder is not None and model not in (None, embedder.name):
@@ -115,6 +126,13 @@ class KnowledgeBase:
             self.db.execute("UPDATE chunks SET embedding = NULL")
         if embedder is not None:
             self._set_meta("embedding_model", embedder.name)
+
+    def _egress(self, text: str) -> str:
+        """``text`` as it may be sent to an embedding or reranking service: credentials removed, and what
+        the pack redacts. (Local embedders get the same text, so vectors don't depend on where they come
+        from.)"""
+        text = _CREDENTIALS.text(text)[0]
+        return self.redact(text) if self.redact is not None else text
 
     # ---------------------------------------------------------------- metadata
 
@@ -231,7 +249,7 @@ class KnowledgeBase:
                         self._delete_doc(row["id"], c)
                     rep.removed += 1
             rep.embedded += await self._embed_missing()
-            self._matrix = None
+            self._vectors = None
             rep.seconds = time.monotonic() - t0
             return rep
 
@@ -269,7 +287,7 @@ class KnowledgeBase:
                 ).lastrowid
                 c.execute(
                     "INSERT INTO chunks_fts(rowid, body, heading, path) VALUES (?,?,?,?)",
-                    (cid, f"{ctx}\n{ch.text}" if ctx else ch.text, ch.heading, rel),
+                    (cid, index_text(f"{ctx}\n{ch.text}" if ctx else ch.text), index_text(ch.heading), rel),
                 )
         rep.chunks += len(chunks)
         if row is None:
@@ -310,7 +328,10 @@ class KnowledgeBase:
         done = 0
         for i in range(0, len(rows), 128):
             batch = rows[i : i + 128]
-            texts = [f"{r['path']} > {r['heading']}\n{r['context']}\n{r['text']}".strip() for r in batch]
+            texts = [
+                self._egress(f"{r['path']} > {r['heading']}\n{r['context']}\n{r['text']}".strip())
+                for r in batch
+            ]
             try:
                 vecs = await self.embedder.embed(texts, "document")
             except Exception as e:
@@ -327,48 +348,111 @@ class KnowledgeBase:
 
     # ---------------------------------------------------------------- search
 
-    def _bm25(self, query: str, n: int) -> list[int]:
-        q = fts_query(query)
+    def _scope(self, path_glob: str | None) -> list[int] | None:
+        """The ids of the documents ``path_glob`` keeps; None when there is no filter."""
+        if not path_glob:
+            return None
+        return [
+            r["id"]
+            for r in self.db.query("SELECT id, path FROM documents")
+            if glob_match(path_glob, r["path"], basename_anywhere=True)
+        ]
+
+    def _bm25(self, query: str, n: int, docs: list[int] | None = None) -> list[int]:
+        q = match_query(query)
         if not q:
             return []
-        rows = self.db.query(
-            "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY bm25(chunks_fts, 1.0, 2.0, 1.5) LIMIT ?",
-            (q, n),
-        )
+        if docs is None:
+            rows = self.db.query(
+                "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?"
+                " ORDER BY bm25(chunks_fts, 1.0, 2.0, 1.5) LIMIT ?",
+                (q, n),
+            )
+        else:  # the filter applies before the limit, so a narrow path still gets its best n
+            rows = self.db.query(
+                "SELECT chunks_fts.rowid FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid"
+                " WHERE chunks_fts MATCH ? AND c.doc_id IN (SELECT value FROM json_each(?))"
+                " ORDER BY bm25(chunks_fts, 1.0, 2.0, 1.5) LIMIT ?",
+                (q, json.dumps(docs), n),
+            )
         return [r["rowid"] for r in rows]
 
-    def _load_matrix(self) -> None:
+    def _scoped_vectors(self, docs: list[int]) -> ExactIndex:
+        """Exact search over the vectors of ``docs`` only (an index of everything would fill its top n with
+        chunks the filter then drops)."""
+        rows = self.db.query(
+            "SELECT id, embedding FROM chunks WHERE embedding IS NOT NULL"
+            " AND doc_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(docs),),
+        )
+        if not rows:
+            return ExactIndex(np.zeros(0, np.int64), np.zeros((0, 1), np.float32))
+        ids = np.array([r["id"] for r in rows], dtype=np.int64)
+        return ExactIndex(ids, np.stack([np.frombuffer(r["embedding"], dtype=np.float32) for r in rows]))
+
+    def _load_vectors(self) -> VectorIndex:
+        assert self.embedder is not None
+        stats = self.db.one(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(id), 0) AS s, COALESCE(MAX(id), 0) AS m"
+            " FROM chunks WHERE embedding IS NOT NULL"
+        )
+        self._vector_count = int(stats["n"]) if stats else 0
+        ann = self.cfg.vector_index == "ann"
+        if ann and not ann_available():
+            log.warning(
+                "rag.vector_index = 'ann' needs usearch (pip install 'rein-agent[ann]'); searching exactly"
+            )
+            ann = False
+        # Changes whenever a chunk is added, removed or re-embedded (re-indexing gives chunks new ids).
+        signature = f"{self.embedder.name}:{stats['n']}:{stats['s']}:{stats['m']}" if stats else ""
+        if ann and self._vector_count and self._meta("ann_signature") == signature:
+            if (loaded := AnnIndex.load(self._ann_path, self._meta("ann_sha256") or "")) is not None:
+                return loaded
         rows = self.db.query("SELECT id, embedding FROM chunks WHERE embedding IS NOT NULL")
         if not rows:
-            self._matrix, self._matrix_ids = np.zeros((0, 1), np.float32), np.zeros(0, np.int64)
-            return
-        self._matrix = np.stack([np.frombuffer(r["embedding"], dtype=np.float32) for r in rows])
-        self._matrix_ids = np.array([r["id"] for r in rows], dtype=np.int64)
+            return ExactIndex(np.zeros(0, np.int64), np.zeros((0, 1), np.float32))
+        ids = np.array([r["id"] for r in rows], dtype=np.int64)
+        matrix = np.stack([np.frombuffer(r["embedding"], dtype=np.float32) for r in rows])
+        if not ann:
+            return ExactIndex(ids, matrix)
+        t0 = time.monotonic()
+        built = AnnIndex.build(ids, matrix)
+        log.info("built the vector index (%d chunks) in %.1f s", len(ids), time.monotonic() - t0)
+        try:
+            self._set_meta("ann_sha256", built.save(self._ann_path))
+            self._set_meta("ann_signature", signature)
+        except OSError as e:  # it still works for this process
+            log.warning("cannot save the vector index to %s: %s", self._ann_path, e)
+        return built
 
-    async def _vector_search(self, query: str, n: int) -> list[int]:
+    async def _vector_search(self, query: str, n: int, docs: list[int] | None = None) -> list[int]:
         if self.embedder is None:
             return []
-        if self._matrix is None:
-            await asyncio.to_thread(self._load_matrix)
-        assert self._matrix is not None and self._matrix_ids is not None
-        if len(self._matrix_ids) == 0:
-            return []
+        index: VectorIndex
+        if docs is None:
+            if self._vectors is None:
+                self._vectors = await asyncio.to_thread(self._load_vectors)
+            index, count = self._vectors, self._vector_count
+        else:
+            scoped = await asyncio.to_thread(self._scoped_vectors, docs)
+            index, count = scoped, len(scoped.ids)
+        if count == 0:
+            return []  # (no query embedding to pay for)
         try:
-            q = (await self.embedder.embed([query], "query"))[0]
+            q = (await self.embedder.embed([self._egress(query)], "query"))[0]
         except Exception as e:
             log.warning("query embedding failed: %s", e)
             return []
-        if q.shape[0] != self._matrix.shape[1]:
-            return []
-        scores = self._matrix @ q
-        top = np.argsort(-scores)[:n]
-        return [int(self._matrix_ids[i]) for i in top if scores[i] > 0.1]
+        return [cid for cid, score in index.search(q, n) if score > 0.1]
 
     async def search(self, query: str, k: int | None = None, path_glob: str | None = None) -> list[Hit]:
         k = k or self.cfg.top_k
         pool = max(40, k * 8)
-        lexical = await asyncio.to_thread(self._bm25, query, pool)
-        semantic = await self._vector_search(query, pool)
+        docs = await asyncio.to_thread(self._scope, path_glob)
+        if docs == []:
+            return []
+        lexical = await asyncio.to_thread(self._bm25, query, pool, docs)
+        semantic = await self._vector_search(query, pool, docs)
         fused: dict[int, float] = {}
         for ranking in (lexical, semantic):
             for rank, cid in enumerate(ranking):
@@ -385,12 +469,14 @@ class KnowledgeBase:
                 ids,
             )
         }
+        ids = [cid for cid in ids if cid in rows]
+        scores = dict(fused)
+        if self.reranker is not None and ids:
+            ids = await self._rerank(query, ids, rows, scores)
         hits: list[Hit] = []
         taken: dict[tuple[int, int], Hit] = {}
         for cid in ids:
-            r = rows.get(cid)
-            if r is None or (path_glob and not glob_match(path_glob, r["path"], basename_anywhere=True)):
-                continue
+            r = rows[cid]
             # Merge with an already selected neighbour from the same document.
             prev, nxt = taken.get((r["doc_id"], r["ord"] - 1)), taken.get((r["doc_id"], r["ord"] + 1))
             neighbour = prev or nxt
@@ -402,15 +488,33 @@ class KnowledgeBase:
                     neighbour.text = f"{r['text']}\n{neighbour.text}"
                     neighbour.start_line = min(neighbour.start_line, r["start_line"])
                 neighbour.chunk_ids.append(cid)
-                neighbour.score = max(neighbour.score, fused[cid])  # best chunk, not a sum (no length bias)
+                neighbour.score = max(neighbour.score, scores[cid])  # best chunk, not a sum (no length bias)
                 taken[(r["doc_id"], r["ord"])] = neighbour
                 continue
             if len(hits) >= k:
                 continue
-            h = Hit(r["path"], r["start_line"], r["end_line"], r["heading"], r["text"], fused[cid], [cid])
+            h = Hit(r["path"], r["start_line"], r["end_line"], r["heading"], r["text"], scores[cid], [cid])
             hits.append(h)
             taken[(r["doc_id"], r["ord"])] = h
         return sorted(hits, key=lambda h: h.score, reverse=True)
+
+    async def _rerank(
+        self, query: str, ids: list[int], rows: dict[int, sqlite3.Row], scores: dict[int, float]
+    ) -> list[int]:
+        """``ids`` with the best candidates in the reranker's order, their scores above every fused one
+        (a fused score is below 0.04, a reranked one 1 + relevance). Unchanged if the reranker fails."""
+        assert self.reranker is not None
+        cands = ids[: self.cfg.rerank_candidates]
+        docs = [self._egress(f"{rows[c]['path']} > {rows[c]['heading']}\n{rows[c]['text']}") for c in cands]
+        try:
+            ranked = await self.reranker.rerank(self._egress(query), docs, len(cands))
+        except Exception as e:
+            log.warning("reranking failed (%s); using the fused order", e)
+            return ids
+        order = [cands[i] for i, _ in ranked]
+        for (_, relevance), cid in zip(ranked, order, strict=True):
+            scores[cid] = 1.0 + relevance
+        return [*order, *(c for c in ids if c not in set(order))]
 
     def close(self) -> None:
         self.db.close()

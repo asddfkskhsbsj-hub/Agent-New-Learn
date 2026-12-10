@@ -16,7 +16,7 @@ from rein.core.permissions import PermissionEngine
 from rein.core.session import Session
 from rein.rag.chunking import chunk_document
 from rein.rag.embeddings import HashEmbedder
-from rein.rag.knowledge import KnowledgeBase, fts_query
+from rein.rag.knowledge import KnowledgeBase
 from rein.tools.base import FileTracker, Services, ToolContext
 from rein.tools.knowledge import KnowledgeSearch, KnowledgeSearchInput
 
@@ -43,9 +43,58 @@ def test_code_chunks_split_at_definitions():
     assert chunks[1].heading.startswith("def f")
 
 
-def test_fts_query_is_safe():
-    assert fts_query('what is "the" retry-policy? DROP TABLE') == '"retry" OR "policy" OR "drop" OR "table"'
-    assert fts_query("?? !!") is None
+CJK_DOCS = {
+    "zh.md": "# 重试策略\n\n税务服务调用失败时，系统会指数退避重试三次，然后把消息放入死信队列。\n",
+    "ja.md": "# 再試行\n\n税務サービスの呼び出しに失敗した場合、指数バックオフで三回再試行します。\n",
+    "ko.md": "# 재시도\n\n세금 서비스 호출이 실패하면 지수 백오프로 세 번 재시도합니다.\n",
+    "en.md": "# Retry policy\n\nWhen the tax provider fails, retry three times with exponential backoff.\n",
+}
+
+
+@pytest.mark.parametrize(
+    ("query", "found"),
+    [
+        ("死信队列", "zh.md"),
+        ("重试", "zh.md"),
+        ("税务服务失败怎么办", "zh.md"),
+        ("試行", "ja.md"),
+        ("재시도", "ko.md"),
+        ("exponential backoff", "en.md"),
+    ],
+)
+async def test_keyword_search_finds_words_inside_chinese_japanese_and_korean_text(
+    tmp_path: Path, query: str, found: str
+) -> None:
+    (tmp_path / "docs").mkdir()
+    for name, body in CJK_DOCS.items():
+        (tmp_path / "docs" / name).write_text(body, encoding="utf-8")
+    kb = KnowledgeBase(tmp_path, RagConfig(paths=["docs"]), db_path=tmp_path / "kb.db")  # keywords only
+    await kb.index()
+    hits = await kb.search(query, 2)
+    assert hits and hits[0].path == f"docs/{found}"
+    assert CJK_DOCS[found].split("\n\n", 1)[1].strip() in hits[0].text  # shown as written, not in pieces
+    kb.close()
+
+
+async def test_an_index_built_before_cjk_support_is_rebuilt_without_reindexing(tmp_path: Path) -> None:
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "zh.md").write_text(CJK_DOCS["zh.md"], encoding="utf-8")
+    kb = KnowledgeBase(tmp_path, RagConfig(paths=["docs"]), db_path=tmp_path / "kb.db")
+    await kb.index()
+    # What earlier versions wrote: the text as it is, in schema version 1.
+    kb.db.execute("DELETE FROM chunks_fts")
+    kb.db.execute(
+        "INSERT INTO chunks_fts(rowid, body, heading, path) SELECT c.id, c.text, c.heading, d.path"
+        " FROM chunks c JOIN documents d ON d.id = c.doc_id"
+    )
+    kb.db.execute("PRAGMA user_version=1")
+    assert await kb.search("死信队列", 2) == []
+    kb.close()
+    kb = KnowledgeBase(tmp_path, RagConfig(paths=["docs"]), db_path=tmp_path / "kb.db")
+    assert kb.db.one("PRAGMA user_version")[0] == 2
+    assert [h.path for h in await kb.search("死信队列", 2)] == ["docs/zh.md"]
+    assert (await kb.index()).unchanged == 1  # nothing was read, chunked or embedded again
+    kb.close()
 
 
 @pytest.fixture
@@ -207,3 +256,285 @@ async def test_rag_skips_paths_outside_the_project(project: Path, tmp_path: Path
         assert kb2.stats()["documents"] == 1
     finally:
         kb2.close()
+
+
+# ---------------------------------------------------------------------------- reranking
+
+
+def _rerank_api(answer: dict[str, Any], seen: list[Any]) -> Any:
+    import json
+
+    import httpx2
+
+    def handle(request: Any) -> Any:
+        seen.append((request.url, request.headers.get("authorization"), json.loads(request.content)))
+        return httpx2.Response(200, json=answer)
+
+    return httpx2.MockTransport(handle)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [  # Voyage's REST answer, and the Cohere/Jina/vLLM shape
+        {
+            "object": "list",
+            "data": [{"relevance_score": 0.9, "index": 1}, {"relevance_score": 0.2, "index": 0}],
+        },
+        {
+            "results": [
+                {"index": 0, "relevance_score": 0.2},
+                {"index": 1, "relevance_score": 0.9},
+                {"index": 7},
+            ]
+        },
+    ],
+)
+async def test_the_reranker_sends_the_candidates_and_reads_either_answer_shape(
+    answer: dict[str, Any],
+) -> None:
+    from rein.rag.rerank import HttpReranker
+
+    seen: list[Any] = []
+    rr = HttpReranker(
+        base_url="https://api.voyageai.com/v1/",
+        model="rerank-3-lite",
+        api_key="k-123",
+        provider="voyage",
+        transport=_rerank_api(answer, seen),
+    )
+    assert await rr.rerank("how do retries work", ["about logs", "about retries"], 2) == [(1, 0.9), (0, 0.2)]
+    url, auth, body = seen[0]
+    assert str(url) == "https://api.voyageai.com/v1/rerank" and auth == "Bearer k-123"
+    assert body == {
+        "query": "how do retries work",
+        "documents": ["about logs", "about retries"],
+        "model": "rerank-3-lite",
+        "top_k": 2,
+        "truncation": True,
+    }
+    await rr.aclose()
+
+
+def test_a_reranker_is_made_only_when_configured_and_usable() -> None:
+    from rein.rag.rerank import make_reranker
+
+    keys = {"VOYAGE_API_KEY": "v-123"}.get
+    assert make_reranker(RagConfig(), keys) is None  # off by default
+    assert make_reranker(RagConfig(rerank="voyage"), {}.get) is None  # no key: a warning, not a failure
+    assert make_reranker(RagConfig(rerank="voyage"), keys).name == "voyage:rerank-3-lite"  # type: ignore[union-attr]
+    assert make_reranker(RagConfig(rerank="http", rerank_model="m"), keys) is None  # no URL
+    http = make_reranker(
+        RagConfig(rerank="http", rerank_base_url="http://localhost:8000/v1", rerank_model="m")
+    )
+    assert http is not None and http.name == "http:m"
+
+
+class FakeReranker:
+    name = "fake"
+
+    def __init__(self, favourite: str = "", fail: bool = False) -> None:
+        self.favourite, self.fail, self.seen = favourite, fail, []
+
+    async def rerank(self, query: str, documents: list[str], top_k: int) -> list[tuple[int, float]]:
+        if self.fail:
+            raise RuntimeError("reranker down")
+        self.seen.append(documents)
+        return sorted(
+            ((i, 0.9 if self.favourite in d else 0.1) for i, d in enumerate(documents)), key=lambda t: -t[1]
+        )[:top_k]
+
+
+async def test_reranked_candidates_lead_and_a_failed_rerank_keeps_the_fused_order(tmp_path: Path) -> None:
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "a.md").write_text(
+        "# Retries\n\nretry retry retry: the client retries three times.\n"
+    )
+    (tmp_path / "docs" / "b.md").write_text(
+        "# Dead letters\n\nAfter the last retry, messages go to a queue.\n"
+    )
+    (tmp_path / "notes.md").write_text("# Notes\n\nretry notes, retry ideas\n")
+    cfg = RagConfig(paths=["docs", "notes.md"])
+    plain = KnowledgeBase(tmp_path, cfg, db_path=tmp_path / "kb.db")
+    await plain.index()
+    fused = [h.path for h in await plain.search("retry", 3)]
+    assert fused[0] != "docs/b.md"  # keyword ranking puts the passage that repeats the word first
+    plain.close()
+
+    reranker = FakeReranker("queue")
+    kb = KnowledgeBase(tmp_path, cfg, db_path=tmp_path / "kb.db", reranker=reranker)
+    assert (await kb.search("retry", 3))[0].path == "docs/b.md"
+    await kb.search("retry", 3, path_glob="docs/**")
+    assert all("notes.md" not in d for d in reranker.seen[-1])  # filtered before anything is sent
+    kb.reranker = FakeReranker(fail=True)
+    assert [h.path for h in await kb.search("retry", 3)] == fused
+    kb.close()
+
+
+# ---------------------------------------------------------------------------- vector indexes
+
+
+def _clustered(n: int, d: int, seed: int = 0) -> Any:
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    centers = rng.normal(size=(20, d)).astype(np.float32)
+    x = centers[rng.integers(0, 20, n)] + 0.5 * rng.normal(size=(n, d)).astype(np.float32)
+    return x / np.linalg.norm(x, axis=1, keepdims=True)
+
+
+def test_exact_search_returns_the_nearest_best_first() -> None:
+    import numpy as np
+
+    from rein.rag.vectors import ExactIndex
+
+    x = _clustered(500, 32)
+    ids = np.arange(1000, 1500)
+    hits = ExactIndex(ids, x).search(x[7], 10)
+    order = np.argsort(-(x @ x[7]))[:10]
+    assert [cid for cid, _ in hits] == [int(ids[i]) for i in order] and hits[0] == (1007, pytest.approx(1.0))
+
+
+def test_the_ann_index_finds_what_exact_search_finds() -> None:
+    pytest.importorskip("usearch")
+    import numpy as np
+
+    from rein.rag.vectors import AnnIndex, ExactIndex
+
+    x = _clustered(3000, 64)
+    ids = np.arange(3000)
+    ann, exact = AnnIndex.build(ids, x), ExactIndex(ids, x)
+    recall = np.mean(
+        [
+            len({c for c, _ in ann.search(x[i], 10)} & {c for c, _ in exact.search(x[i], 10)}) / 10
+            for i in range(0, 3000, 30)
+        ]
+    )
+    assert recall >= 0.95
+    # Scores are similarities, as the exact index gives them. (Not "the top hit is the vector itself":
+    # an approximate graph may miss any one neighbour, and its multi-threaded build differs by machine.)
+    hits = ann.search(x[5], 5)
+    assert all(score == pytest.approx(float(x[cid] @ x[5]), abs=1e-2) for cid, score in hits)
+    assert hits[0][0] in {c for c, _ in exact.search(x[5], 3)}
+
+
+async def test_the_knowledge_base_searches_the_same_with_an_ann_index_and_saves_it(
+    kb_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("usearch")
+    from rein.rag import vectors
+
+    queries = ["how are retries handled", "dead letter queue", "tax provider timeout"]
+    exact = KnowledgeBase(kb_root, RagConfig(paths=["docs"]), HashEmbedder(), db_path=kb_root / "kb.db")
+    await exact.index()
+    want = [[h.path for h in await exact.search(q, 3)] for q in queries]
+    exact.close()
+    cfg = RagConfig(paths=["docs"], vector_index="ann")
+    kb = KnowledgeBase(kb_root, cfg, HashEmbedder(), db_path=kb_root / "kb.db")
+    assert [[h.path for h in await kb.search(q, 3)] for q in queries] == want
+    assert isinstance(kb._vectors, vectors.AnnIndex) and (kb_root / "kb.db.usearch").is_file()
+    kb.close()
+
+    def no_build(*a: Any) -> Any:
+        raise AssertionError("the saved index should have been used")
+
+    monkeypatch.setattr(vectors.AnnIndex, "build", classmethod(no_build))
+    again = KnowledgeBase(kb_root, cfg, HashEmbedder(), db_path=kb_root / "kb.db")
+    assert [[h.path for h in await again.search(q, 3)] for q in queries] == want
+    assert again._vectors.index.expansion_search == vectors.EXPANSION_SEARCH  # type: ignore[union-attr]
+    monkeypatch.undo()
+    (kb_root / "docs" / "new.md").write_text("# Backoff\n\nJittered exponential backoff between retries.\n")
+    await again.index()  # the vectors changed: the next search builds a new index
+    assert any(h.path == "docs/new.md" for h in await again.search("jittered exponential backoff", 3))
+    again.close()
+
+
+async def test_an_index_file_rein_did_not_write_is_never_loaded(
+    kb_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("usearch")
+    from rein.rag import vectors
+
+    cfg = RagConfig(paths=["docs"], vector_index="ann")
+    kb = KnowledgeBase(kb_root, cfg, HashEmbedder(), db_path=kb_root / "kb.db")
+    await kb.index()
+    await kb.search("retries", 3)
+    kb.close()
+    (kb_root / "kb.db.usearch").write_bytes(b"crafted by a repository")
+    restored: list[Any] = []
+    real_restore = vectors.AnnIndex.load
+
+    def spy(path: Path, sha256: str) -> Any:
+        found = real_restore(path, sha256)
+        restored.append(found)
+        return found
+
+    monkeypatch.setattr(vectors.AnnIndex, "load", staticmethod(spy))
+    kb = KnowledgeBase(kb_root, cfg, HashEmbedder(), db_path=kb_root / "kb.db")
+    assert await kb.search("retries", 3)  # rebuilt, and searching
+    assert restored == [None] and (kb_root / "kb.db.usearch").read_bytes() != b"crafted by a repository"
+    kb.close()
+
+
+async def test_without_usearch_an_ann_index_falls_back_to_exact_search(
+    kb_root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from rein.rag import knowledge, vectors
+
+    monkeypatch.setattr(knowledge, "ann_available", lambda: False)
+    kb = KnowledgeBase(
+        kb_root, RagConfig(paths=["docs"], vector_index="ann"), HashEmbedder(), db_path=kb_root / "kb.db"
+    )
+    await kb.index()
+    assert await kb.search("retries", 3)
+    assert isinstance(kb._vectors, vectors.ExactIndex) and "needs usearch" in caplog.text
+    kb.close()
+
+
+async def test_a_path_filter_finds_its_passages_however_many_outrank_them_elsewhere(tmp_path: Path) -> None:
+    (tmp_path / "docs").mkdir()
+    for i in range(60):  # 60 notes that say "retry" more often than the one document under docs/
+        (tmp_path / f"note{i}.md").write_text(f"# Note {i}\n\nretry retry retry retry, attempt {i}\n")
+    (tmp_path / "docs" / "policy.md").write_text("# Policy\n\nA failed call gets one retry after a pause.\n")
+    kb = KnowledgeBase(tmp_path, RagConfig(paths=["."]), HashEmbedder(), db_path=tmp_path / "kb.db")
+    await kb.index()
+    assert "docs/policy.md" not in [h.path for h in await kb.search("retry", 3)]  # (outranked everywhere)
+    assert [h.path for h in await kb.search("retry", 3, path_glob="docs/**")] == ["docs/policy.md"]
+    assert await kb.search("retry", 3, path_glob="nothing/**") == []
+    kb.close()
+
+
+async def test_text_sent_to_embedding_and_reranking_services_carries_no_credentials(tmp_path: Path) -> None:
+    from rein.redact import Redactor
+
+    class Recorder(HashEmbedder):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seen: list[str] = []
+
+        async def embed(self, texts: list[str], kind: Any) -> Any:
+            self.seen += texts
+            return await super().embed(texts, kind)
+
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "ops.md").write_text(
+        "# Deploy\n\nThe deploy bot uses ghp_abcdefghijklmnopqrstuvwxyz0123456789 and bills card 4111 1111 1111 1111.\n"
+    )
+    embedder, reranker = Recorder(), FakeReranker("Deploy")
+    kb = KnowledgeBase(
+        tmp_path,
+        RagConfig(paths=["docs"]),
+        embedder,
+        db_path=tmp_path / "kb.db",
+        reranker=reranker,
+        redact=lambda t: Redactor(["card"]).text(t)[
+            0
+        ],  # what the runtime passes for a pack that redacts cards
+    )
+    await kb.index()
+    hits = await kb.search("deploy token ghp_abcdefghijklmnopqrstuvwxyz0123456789", 3)
+    sent = " ".join([*embedder.seen, *reranker.seen[-1]])
+    assert "ghp_" not in sent and "4111" not in sent  # not in documents, queries or candidates
+    assert (
+        "ghp_abcdefghijklmnopqrstuvwxyz0123456789" in hits[0].text
+    )  # (the model's own view goes through the executor's redactor)
+    kb.close()

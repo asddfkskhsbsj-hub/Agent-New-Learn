@@ -341,16 +341,31 @@ names what it ignores. The terminal UI asks once; `rein trust` records it for he
 ## 8. Long-term memory
 
 Rows carry scope (`user` or `project` + path), kind (preference, fact, procedure, episode), importance,
-pinned, usage counters and an optional embedding. Search fuses FTS5 BM25 and cosine similarity (≥ 0.35)
-with RRF, then scores `rrf/max_rrf + 0.15·importance/5 + 0.1·recency + 0.1·pinned`, recency decaying
-over ~45 days. Auto-recall takes the top `recall_k` above 0.5 that this session has not seen yet and
-injects them as a `<recalled-memories>` block in the user turn (data, not instructions).
+pinned, usage counters and an optional embedding with the name of the model that made it. Search fuses FTS5
+BM25 and cosine similarity (≥ 0.35, over this model's vectors only: another model's live in a different space)
+with RRF, then scores `rrf/max_rrf + 0.15·importance/5 + 0.1·recency + 0.1·pinned`, recency decaying over ~45
+days. Auto-recall takes the top `recall_k` above 0.5 that this session has not seen yet and injects them as a
+`<recalled-memories>` block in the user turn (data, not instructions).
 
 The extractor runs every `extract_every_turns` turns and at exit, in the background, on messages since its
 cursor. It shows the small model the related existing memories with their ids and asks, under a strict
 JSON schema (structured outputs; forced tool use is not available on current models), for add/update/
 delete operations; updates and deletes are only accepted for ids it was shown. Near-duplicates on add are
-merged (Jaccard ≥ 0.8 or cosine ≥ 0.93). Strings that look like credentials are rejected.
+merged (Jaccard ≥ 0.8 or cosine ≥ 0.93). An answer that isn't the JSON asked for (no `operations` list,
+or an entry of another shape) raises `ExtractionError`:
+the cursor stays and those turns are tried again, up to three unusable answers in a row, after which they
+are skipped so one window can't hold memory up; a provider error never moves the cursor. New content
+without a fresh vector clears the old one, and vectors that are missing or from another model are embedded
+again once a query was embedded (so the service is up).
+
+`rein.memory.guard.SecretGuard` decides what may be stored, by structure rather than by the extractor's
+judgment: the `secrets` and `assignments` redaction detectors, credentials stated in prose ("the password
+is X", "密码是 X") when the value has the shape of one, random-looking tokens (24+ characters with mixed
+case, digits and high entropy; hex hashes and UUIDs don't qualify), and the exact values of the provider
+keys and secret-named variables rein holds (`Credentials.secret_values`). Every write path is refused on a
+match before anything is embedded; a compaction summary is stored with its secrets masked; the extractor's
+view of the conversation is masked; reads are masked; and opening the store masks, in place, secrets that
+earlier versions stored (their vectors dropped with them).
 
 ## 9. Retrieval
 
@@ -360,9 +375,28 @@ fall back to overlapping line windows. Each chunk keeps its line range. Indexing
 (mtime/size fast path, then SHA-256), per-document transactional, and removes documents that vanished
 from the indexed scope. Changing the embedding model invalidates stored vectors.
 
-Search takes the top 40+ from BM25 (`bm25()` weighted toward headings and paths) and from exact cosine
-search over a cached matrix, fuses them with RRF (k = 60), and merges adjacent chunks of the same document
-into one passage scored by its best chunk. Results become `search_result` blocks split into paragraph
+Text goes into FTS5 through `rein.storage.fts`: runs of Chinese, Japanese and Korean characters become
+overlapping two-character pieces (`unicode61` would make one token of a whole run, and a word inside it
+could never be found), at index time and in queries alike. The function is registered on every
+connection as `rein_fts`, so the memory index's triggers and the migrations that rebuilt both indexes
+prepare text the same way, inside SQLite, without re-reading or re-embedding anything.
+
+A path filter (`path_glob`) is applied inside both retrievals, before their limits, so a narrow path
+still gets its best candidates however many passages elsewhere outrank them; with a filter, vector search
+is exact over that path's vectors. Text sent to an embedding or reranking service passes `_egress` first:
+credentials removed (the `secrets` and `assignments` detectors) and the pack's redaction applied.
+
+Search takes the top 40+ from BM25 (`bm25()` weighted toward headings and paths) and from vector search,
+fuses them with RRF (k = 60), optionally reranks, and merges adjacent chunks of the same document into one
+passage scored by its best chunk. Vector search (`rein.rag.vectors`) is exact by default (a matrix
+product, linear top-k); with `rag.vector_index = "ann"` it is a usearch HNSW graph (float16, connectivity
+16, a search breadth of 512, the setting that found 99.8% of the 40 exact nearest neighbours at 100,000
+chunks where the library default found 79%). The graph is saved as `.rein/knowledge.db.usearch` with a
+signature of the vectors it holds, and loaded only when that signature still matches and the bytes hash to
+what rein wrote; loading reads those same bytes, so a file a repository commits there is never parsed.
+The reranker (`rein.rag.rerank`, `rag.rerank`) sends the best `rerank_candidates` passages, after path
+filters, to Voyage's or a compatible `/rerank` and puts them first in its order; any failure keeps the
+fused order. Results become `search_result` blocks split into paragraph
 text blocks (the citable unit), all with citations enabled (they must be uniform within a request, and
 mandatory when web search is on). A tool result carrying search results contains only search results;
 the empty case returns plain text.
@@ -433,7 +467,8 @@ The UI is an inline REPL, so the terminal's scrollback remains the transcript.
 | Shell timeout / interrupt | Process group terminated, then killed |
 | MCP server down | Its tools return errors; others keep working |
 | Embedding provider down | Keyword search only, with a log warning |
-| Background memory extraction fails | Logged; the session is unaffected |
+| Background memory extraction fails | Logged; the session is unaffected and those turns are retried |
+| Reranker down | The fused order is used, with a log warning |
 
 ## 15. Extending
 

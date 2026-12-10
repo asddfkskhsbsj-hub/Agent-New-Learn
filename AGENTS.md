@@ -38,6 +38,10 @@ module per subject), design notes in `docs/ARCHITECTURE.md`, the security model 
   Redaction detectors must stay linear in their input (`tests/test_redact.py` times them).
 - A regular expression that comes from outside rein (a pack, the model) goes through `rein/regexsafe.py`
   before it runs, and is measured or run only in its killable worker process.
+- Long-term memory stores nothing `rein/memory/guard.py` finds a secret in, on every write path, and
+  checks before any text goes to an embedding API; what it reads back is masked.
+- Text for an FTS5 index, and its queries, go through `rein/storage/fts.py` (SQL: `rein_fts`), so
+  Chinese, Japanese and Korean stay searchable; a change to it needs a migration that rebuilds the indexes.
 
 ## Conventions
 - Python 3.11+, type hints throughout, pydantic for tool inputs and config.
