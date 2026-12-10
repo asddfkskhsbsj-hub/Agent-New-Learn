@@ -36,7 +36,7 @@ jobs:
         shell: bash
         run: |
           case "$RUNNER_OS" in
-            Linux) sudo apt-get install -y -q ripgrep ;;
+            Linux) sudo apt-get update -q && sudo apt-get install -y -q ripgrep ;;
             macOS) brew install ripgrep ;;
             Windows) choco install ripgrep -y --no-progress ;;
           esac
