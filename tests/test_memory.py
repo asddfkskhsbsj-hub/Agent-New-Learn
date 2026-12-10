@@ -350,3 +350,96 @@ async def test_memories_stored_before_cjk_support_become_searchable(tmp_path) ->
         assert mem.delete(mid) and await mem.search("账单服务", 3) == []
     finally:
         db.close()
+
+
+class Spy(HashEmbedder):
+    """A hash embedder that records what it was given, and can be made to fail."""
+
+    def __init__(self, dim: int = 768) -> None:
+        super().__init__(dim)
+        self.seen: list[str] = []
+        self.fail = False
+
+    async def embed(self, texts: list[str], kind: Any) -> Any:
+        if self.fail:
+            raise RuntimeError("embedding service down")
+        self.seen += texts
+        return await super().embed(texts, kind)
+
+
+async def test_vectors_of_another_model_are_never_compared_and_are_replaced(db) -> None:
+    old = MemoryStore(db, "/p", HashEmbedder(768))
+    await old.add("Integration tests need DOCKER_HOST set.", kind="procedure")
+    new = MemoryStore(db, "/p", HashEmbedder(384))  # the configured model changed
+    await new.add("The billing service is written in Go.")  # now both sizes are stored
+    hits = await new.search("how do integration tests find docker?", 2)  # (np.stack failed on mixed sizes)
+    assert hits[0][0].content == "Integration tests need DOCKER_HOST set."
+    models = {r["embedding_model"] for r in db.query("SELECT embedding_model FROM memories")}
+    assert models == {"hash:384"}  # the old vector was replaced, not mixed in
+
+
+async def test_new_content_never_keeps_the_old_contents_vector(db) -> None:
+    spy = Spy()
+    mem = MemoryStore(db, "/p", spy)
+    mid, _ = await mem.add("Deploys happen on Fridays.")
+    spy.fail = True
+    assert mem.update(mid, content="Deploys happen on Thursdays.", embedding=await mem._embed("x"))
+    row = db.one("SELECT embedding, embedding_model FROM memories WHERE id=?", (mid,))
+    assert row["embedding"] is None and row["embedding_model"] is None
+    spy.fail = False
+    assert (await mem.search("when do deploys happen", 1))[0][0].content == "Deploys happen on Thursdays."
+    assert db.one("SELECT embedding FROM memories WHERE id=?", (mid,))["embedding"] is not None  # re-embedded
+
+
+async def test_a_refused_update_never_reaches_the_embedding_service(db) -> None:
+    spy = Spy()
+    mem = MemoryStore(db, "/p", spy)
+    mid, _ = await mem.add("Staging runs on db.internal.")
+    ops = {
+        "operations": [
+            {
+                "op": "update",
+                "id": mid,
+                "content": "The staging DB password is hunter2xyz",
+                "kind": "fact",
+                "scope": "project",
+                "importance": 3,
+            }
+        ]
+    }
+    convo = [
+        {"role": "user", "content": [{"type": "text", "text": "Notes about the staging database. " * 8}]}
+    ]
+    assert await mem.extract(FakeProvider([[text(json.dumps(ops))]]), "m", convo, "s1") == []
+    assert not any("hunter2xyz" in t for t in spy.seen)
+    assert mem.list()[0].content == "Staging runs on db.internal."
+
+
+async def test_an_unusable_extractor_answer_keeps_the_turns_for_a_retry(db) -> None:
+    from rein.memory.store import ExtractionError
+
+    mem = MemoryStore(db, "/p")
+    convo = [{"role": "user", "content": [{"type": "text", "text": "Please remember my preferences. " * 8}]}]
+    with pytest.raises(ExtractionError):
+        await mem.extract(FakeProvider([[text("I could not decide.")]]), "m", convo, "s1")
+
+
+async def test_turns_are_retried_after_unusable_answers_then_skipped(make_runtime: Any) -> None:
+    from rein.memory.store import ExtractionError
+    from rein.runtime import MAX_BAD_EXTRACTIONS
+
+    rt = await make_runtime([])
+    if rt.services.memory is None:
+        pytest.skip("memory disabled")
+    s = rt.new_session()
+    rt.store.append(s, user_message("hello " * 50))
+
+    async def unusable(provider: Any, model: str, msgs: list[Any], sid: str) -> list[str]:
+        raise ExtractionError("not JSON")
+
+    rt.services.memory.extract = unusable  # type: ignore[method-assign]
+    for _ in range(MAX_BAD_EXTRACTIONS - 1):
+        assert await rt.extract_memories(s) == []
+        assert int(s.state.get("memory_cursor", 0)) == 0  # kept: the same turns are tried again
+    assert await rt.extract_memories(s) == []
+    assert s.state["memory_cursor"] == len(s.messages) and "memory_failures" not in s.state  # skipped

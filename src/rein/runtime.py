@@ -34,7 +34,7 @@ from rein.llm.anthropic_provider import server_tool_definitions
 from rein.llm.base import ModelRequest, Provider, complete
 from rein.llm.router import KeyStatus, ProviderRouter
 from rein.memory.guard import SecretGuard
-from rein.memory.store import MemoryStore
+from rein.memory.store import ExtractionError, MemoryStore
 from rein.models import get_model
 from rein.packs import Pack, pack_prompt_block, project_runbooks, resolve_pack
 from rein.paths import display_path, find_project_root, project_state_dir, state_db_path
@@ -57,6 +57,7 @@ log = logging.getLogger(__name__)
 
 SUBAGENT_EXCLUDE = {"task", "todo_write", "exit_plan_mode", "memory_save", "memory_delete"}
 TOOL_HOOK_EVENTS = {"PreToolUse", "PostToolUse"}  # policy hooks that also apply inside sub-agents
+MAX_BAD_EXTRACTIONS = 3  # unusable extractor answers in a row before those turns are skipped
 
 
 @dataclass
@@ -476,20 +477,37 @@ class Runtime:
         end = len(session.messages)
         msgs = session.messages[cursor:end]
         self._extracting.add(session.id)
+        changes: list[str] = []
         try:
             changes = await mem.extract(self.provider, self.small_model(session.model), msgs, session.id)
+        except ExtractionError as e:
+            # An unusable answer: these turns are tried again, but a window that keeps failing is skipped
+            # so it can't hold memory up for the rest of the session.
+            failures = int(session.state.get("memory_failures", 0)) + 1
+            if failures < MAX_BAD_EXTRACTIONS:
+                session.state["memory_failures"] = failures
+                self._save_state(session)
+                log.warning("memory extraction failed (%s); retried with the next turns", e)
+                return []
+            log.warning(
+                "memory extraction failed %d times on the same turns (%s); skipping them", failures, e
+            )
         except Exception as e:
             # The cursor stays where it was: the next extraction covers these messages again.
             log.warning("memory extraction failed: %s", e)
             return []
         finally:
             self._extracting.discard(session.id)
+        session.state.pop("memory_failures", None)
         session.state["memory_cursor"] = max(end, int(session.state.get("memory_cursor", 0)))
+        self._save_state(session)
+        return changes
+
+    def _save_state(self, session: Session) -> None:
         try:
             self.store.save_state(session)
         except SessionConflict as e:  # another process took the session over; its state wins
             log.warning("%s", e)
-        return changes
 
     async def _contextualize(self, doc: str, chunk: str) -> str:
         req = ModelRequest(

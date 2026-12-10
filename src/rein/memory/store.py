@@ -21,6 +21,7 @@ module is the long-term store that survives across sessions:
 
 from __future__ import annotations
 
+import asyncio
 import builtins
 import json
 import logging
@@ -69,6 +70,10 @@ EXTRACTION_SCHEMA: dict[str, Any] = {
 }
 
 
+class ExtractionError(RuntimeError):
+    """The extractor's answer could not be used (the turns it covered are retried)."""
+
+
 @dataclass(slots=True)
 class Memory:
     id: int
@@ -98,6 +103,8 @@ class MemoryStore:
         self.project = project
         self.embedder = embedder
         self.guard = guard or SecretGuard()
+        self._stale = True  # memories may lack a vector of this model (until a refresh finds none)
+        self._embedding = asyncio.Lock()
         self._mask_stored()
 
     def _mask_stored(self) -> None:
@@ -154,6 +161,8 @@ class MemoryStore:
                     dup.id, content=content, importance=max(importance, dup.importance), embedding=emb
                 )
                 return dup.id, False
+        if emb is None:
+            self._stale = True
         now = time.time()
         cur = self.db.execute(
             "INSERT INTO memories(scope, project, kind, content, importance, pinned, source_session, created_at,"
@@ -199,8 +208,11 @@ class MemoryStore:
             sets.append("pinned=?")
             params.append(int(pinned))
         if embedding is not None:
-            sets.append("embedding=?")
-            params.append(embedding.tobytes())
+            sets += ["embedding=?", "embedding_model=?"]
+            params += [embedding.tobytes(), self.embedder.name if self.embedder else None]
+        elif content is not None:  # a vector of the old content would find the memory for the wrong things
+            sets += ["embedding=NULL", "embedding_model=NULL"]
+            self._stale = True
         params.append(memory_id)
         cur = self.db.execute(
             f"UPDATE memories SET {', '.join(sets)} WHERE id=? AND {self._visible_sql()}",
@@ -274,19 +286,24 @@ class MemoryStore:
                 cands[r["id"]] = cands.get(r["id"], 0.0) + 1.0 / (60 + rank + 1)
         qv = await self._embed(query, kind="query")
         if qv is not None:
-            rows = self.db.query(
-                f"SELECT id, embedding FROM memories WHERE embedding IS NOT NULL AND {self._visible_sql()}",
-                self._visible_params(),
-            )
+            await self._embed_stale()
+            rows = [  # only this model's vectors: another model's live in a different space
+                r
+                for r in self.db.query(
+                    f"SELECT id, embedding FROM memories WHERE embedding IS NOT NULL AND embedding_model=?"
+                    f" AND {self._visible_sql()}",
+                    (self.embedder.name if self.embedder else None, *self._visible_params()),
+                )
+                if len(r["embedding"]) == qv.nbytes
+            ]
             if rows:
                 mat = np.stack([np.frombuffer(r["embedding"], np.float32) for r in rows])
-                if mat.shape[1] == qv.shape[0]:
-                    sims = mat @ qv
-                    order = np.argsort(-sims)[:30]
-                    for rank, i in enumerate(order):
-                        if sims[i] >= 0.35:
-                            mid = rows[int(i)]["id"]
-                            cands[mid] = cands.get(mid, 0.0) + 1.0 / (60 + rank + 1)
+                sims = mat @ qv
+                order = np.argsort(-sims)[:30]
+                for rank, i in enumerate(order):
+                    if sims[i] >= 0.35:
+                        mid = rows[int(i)]["id"]
+                        cands[mid] = cands.get(mid, 0.0) + 1.0 / (60 + rank + 1)
         if not cands:
             return []
         ids = [i for i in cands if i not in exclude]
@@ -331,14 +348,47 @@ class MemoryStore:
             log.warning("memory embedding failed: %s", e)
             return None
 
+    async def _embed_stale(self) -> None:
+        """Embed the memories whose vector is missing or comes from another model (the configured model
+        changed, an earlier embedding failed, a secret was masked). Called once a query was embedded."""
+        if not self._stale or self.embedder is None:
+            return
+        async with self._embedding:
+            if not self._stale:
+                return
+            self._stale = False  # (a write meanwhile sets it again)
+            rows = self.db.query(
+                "SELECT id, content FROM memories WHERE embedding IS NULL OR embedding_model IS NOT ?",
+                (self.embedder.name,),
+            )
+            for i in range(0, len(rows), 64):
+                batch = rows[i : i + 64]
+                try:
+                    vecs = await self.embedder.embed(
+                        [self.guard.mask(r["content"]) for r in batch], "document"
+                    )
+                except Exception as e:
+                    log.warning("memory embedding failed (%s); keyword search still works", e)
+                    self._stale = True  # (tried again by the next search)
+                    return
+                with self.db.tx() as c:
+                    for r, v in zip(batch, vecs, strict=True):
+                        c.execute(
+                            "UPDATE memories SET embedding=?, embedding_model=? WHERE id=?",
+                            (np.asarray(v, np.float32).tobytes(), self.embedder.name, r["id"]),
+                        )
+
     async def _near_duplicate(self, content: str, emb: np.ndarray | None, scope: str) -> Memory | None:
         for m, _ in await self.search(content, 3):
             if m.scope != scope or m.kind == "episode":
                 continue
             if _jaccard(m.content, content) >= 0.8:
                 return m
-            if emb is not None:
-                row = self.db.one("SELECT embedding FROM memories WHERE id=?", (m.id,))
+            if emb is not None and self.embedder is not None:
+                row = self.db.one(
+                    "SELECT embedding FROM memories WHERE id=? AND embedding_model=?",
+                    (m.id, self.embedder.name),
+                )
                 if row and row["embedding"]:
                     v = np.frombuffer(row["embedding"], np.float32)
                     if v.shape == emb.shape and float(v @ emb) >= 0.93:
@@ -350,7 +400,8 @@ class MemoryStore:
     async def extract(
         self, provider: Provider, model: str, messages: builtins.list[Message], session_id: str
     ) -> builtins.list[str]:
-        """Review recent turns and apply add/update/delete operations. Returns a change log."""
+        """Review recent turns and apply add/update/delete operations. Returns a change log; raises
+        ExtractionError when the model's answer can't be used."""
         excerpt = self.guard.mask(render_excerpt(messages))  # the extractor never sees a secret
         if len(excerpt) < 200:
             return []
@@ -375,8 +426,7 @@ class MemoryStore:
         text = "".join(b.get("text", "") for b in resp.content if b.get("type") == "text")
         ops = _operations(text)
         if ops is None:
-            log.warning("memory extraction returned invalid JSON")
-            return []
+            raise ExtractionError("the memory extractor's answer was not the JSON it was asked for")
         visible = {m.id for m, _ in related}
         changes: builtins.list[str] = []
         for op in ops[:20]:
@@ -391,6 +441,7 @@ class MemoryStore:
                     )
                     changes.append(f"{'+' if created else '~'} #{mid} {op['content']}")
                 elif op["op"] == "update" and op.get("id") in visible:
+                    self.guard.check(op["content"])  # (before its text goes to an embedding API)
                     if self.update(
                         int(op["id"]),
                         content=op["content"],
