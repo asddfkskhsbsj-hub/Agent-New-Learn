@@ -1,11 +1,13 @@
 # Working on rein
 
-rein is a terminal agent harness for Claude and OpenAI-compatible APIs (OpenAI, Gemini, DeepSeek, ...). Source in `src/rein/`, tests in `tests/`, design notes in
-`docs/ARCHITECTURE.md`.
+rein is a local agent harness for Claude and OpenAI-compatible APIs (OpenAI, Gemini, DeepSeek, ...), with a
+terminal UI, a browser UI (`rein web`) and a headless mode. Source in `src/rein/`, tests in `tests/` (one
+module per subject), design notes in `docs/ARCHITECTURE.md`, the security model in `SECURITY.md`.
 
 ## Commands
 - Install for development: `pip install -e ".[dev]"`
-- Tests: `pytest -q` (offline, ~20 s). TUI test only: `pytest -m tui`.
+- Tests: `pytest -q` (offline, about a minute). TUI test only: `pytest -m tui`. Browser tests: see
+  CONTRIBUTING.md.
 - Lint and format: `ruff check src tests examples` and `ruff format src tests examples`
 - Type check: `mypy` (configured in pyproject.toml; keep it clean). Everything at once: `make check`.
 - Run against a scripted model (no API key): `REIN_FAKE_SCRIPT=path/to/script.json rein`
@@ -26,12 +28,19 @@ rein is a terminal agent harness for Claude and OpenAI-compatible APIs (OpenAI, 
   which arguments are files to vet. Commands are judged on `shell_policy.lex`, never on shlex: widen its
   subset only for syntax whose meaning bash and the classifier agree on. git commands also need
   `tools/gitcheck.repository_ok` (a repository's own config can run programs). Tests:
-  `tests/test_review2.py` (`test_r2_classifier_*`, `test_r2c_*`), `tests/test_review3.py` and
+  `tests/test_shell_policy.py` (the tables of commands that must ask and must keep running) and
   `tests/test_gitcheck.py`.
-- A project's own config files (`.rein/config.toml`, `.mcp.json`, `.env`, ...) take effect only when the
-  project is trusted (`rein/trust.py`); keep anything that can run code or redirect requests behind it.
+- A project's own config files (`.rein/config.toml`, `.mcp.json`, `.env`, `.rein/packs/`, ...) take effect
+  only when the project is trusted (`rein/trust.py`); keep anything that can run code or redirect requests
+  behind it.
+- What a tool returns, shows or saves goes through the redactor (`rein/redact.py`, applied in the
+  executor): the model's content, the UI's preview and display, the audit row, files a tool writes itself.
+  Redaction detectors must stay linear in their input (`tests/test_redact.py` times them).
+- A regular expression that comes from outside rein (a pack, the model) goes through `rein/regexsafe.py`
+  before it runs, and is measured or run only in its killable worker process.
 
 ## Conventions
 - Python 3.11+, type hints throughout, pydantic for tool inputs and config.
 - New tools: subclass `tools.base.Tool`, register them in `runtime._build_registry`, add tests.
+- A fix comes with a test in the module of the subject it fixes; shared test helpers are in `tests/conftest.py`.
 - Keep user-facing text short and concrete; tool descriptions say when to call the tool.

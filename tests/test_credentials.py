@@ -10,14 +10,17 @@ from pathlib import Path
 
 import pytest
 
-from rein import models
-from rein.config import load_settings
+from rein import models, textio
+from rein.config import Settings, load_settings
 from rein.credentials import Credentials, git_ignores, mask, parse_dotenv, remove_user_key, save_user_key
+from rein.llm.anthropic_provider import make_client
 from rein.models import get_model
-from rein.providers import route, split_provider
+from rein.providers import profiles, route, split_provider
 from rein.runtime import Runtime, configure_models
 
-from .conftest import write_config
+from .conftest import (
+    write_config,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -267,3 +270,101 @@ def test_cli_keys_set_list_unset(project: Path, rein_home: Path):
     assert r.returncode == 0 and "DEEPSEEK_API_KEY" not in f.read_text()
     r = _rein(["keys", "set", "nonsense-provider"], env, project, stdin="x\n")
     assert r.returncode == 2
+
+
+def test_anthropic_key_comes_from_dotenv_not_os_environ(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    f = tmp_path / ".env"
+    f.write_text("ANTHROPIC_API_KEY=sk-ant-from-dotenv-0123456789\n")
+    client = make_client(Settings(), Credentials(environ={}, files=[f]), profiles()["anthropic"])
+    assert client.api_key == "sk-ant-from-dotenv-0123456789"
+    assert "ANTHROPIC_API_KEY" not in os.environ
+
+
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16"])
+def test_dotenv_with_bom_or_utf16_is_read(tmp_path: Path, encoding: str) -> None:
+    from rein.credentials import Credentials
+
+    (tmp_path / ".env").write_text("ANTHROPIC_API_KEY=sk-ant-abc\nOTHER=1\n", encoding=encoding)
+    creds = Credentials(tmp_path, environ={}, files=[tmp_path / ".env"])
+    assert creds.get("ANTHROPIC_API_KEY") == "sk-ant-abc" and creds.get("OTHER") == "1"
+
+
+def test_keys_set_and_unset_keep_the_env_files_encoding(tmp_path: Path) -> None:
+    from rein.credentials import _rewrite
+
+    f = tmp_path / ".env"
+    f.write_bytes("OPENAI_API_KEY=old\r\nOTHER=1\r\n".encode("utf-16"))  # PowerShell 5's `>`: BOM + UTF-16
+    assert _rewrite(f, "OPENAI_API_KEY", "new")
+    d = textio.read_text(f)
+    assert d.bom and "OPENAI_API_KEY='new'" in d.text and "old" not in d.text and "OTHER=1\r\n" in d.text
+    g = tmp_path / "bom.env"
+    g.write_bytes(b"\xef\xbb\xbfFIRST=1\nSECOND=2\n")
+    assert _rewrite(g, "FIRST", None)  # the BOM no longer hides the first key
+    assert g.read_bytes() == b"\xef\xbb\xbfSECOND=2\n"
+
+
+def test_scrub_env_helpers() -> None:
+    from rein.procutil import is_credential_name, scrub_env
+
+    for name in (
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_ACCESS_KEY_ID",
+        "NPM_TOKEN",
+        "DATABASE_PASSWORD",
+        "OPENAI_API_KEY",
+        "SSH_AUTH_SOCK",
+        "NPM_CONFIG__AUTH",
+        "STRIPE_SECRET",
+    ):
+        assert is_credential_name(name), name
+    for name in ("PATH", "HOME", "GIT_AUTHOR_NAME", "LANG", "VIRTUAL_ENV", "PYTHONPATH", "TERM"):
+        assert not is_credential_name(name), name
+    env = {"PATH": "/bin", "GH_TOKEN": "x", "MY_CUSTOM": "y", "AWS_PROFILE": "p"}
+    assert scrub_env(dict(env), credentials=True) == {"PATH": "/bin", "MY_CUSTOM": "y", "AWS_PROFILE": "p"}
+    assert scrub_env(dict(env), patterns=["aws_*", "MY_*"]) == {"PATH": "/bin", "GH_TOKEN": "x"}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+def test_new_secret_files_are_owner_only(tmp_path: Path) -> None:
+    from rein.tools.fs import _atomic_write
+
+    _atomic_write(tmp_path / ".env", "TOKEN=x\n")
+    _atomic_write(tmp_path / "notes.md", "hi\n")
+    assert stat.S_IMODE((tmp_path / ".env").stat().st_mode) & 0o077 == 0
+    assert stat.S_IMODE((tmp_path / "notes.md").stat().st_mode) & 0o044  # ordinary files unchanged
+    existing = tmp_path / "id_rsa"
+    existing.write_text("old")
+    existing.chmod(0o640)
+    _atomic_write(existing, "new")
+    assert stat.S_IMODE(existing.stat().st_mode) == 0o640  # existing files keep their mode
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACLs")
+def test_windows_secret_files_get_an_owner_only_dacl(tmp_path: Path) -> None:
+    import subprocess
+
+    from rein.tools.fs import _atomic_write
+
+    icacls = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "icacls.exe")
+    for name in (".env", "id_rsa"):
+        f = tmp_path / name
+        _atomic_write(f, "TOKEN=x\n")
+        _atomic_write(f, "TOKEN=y\n")  # rewriting an existing one keeps it protected
+        out = subprocess.run([icacls, str(f)], capture_output=True, text=True, check=True).stdout
+        aces = [ln.strip() for ln in out.splitlines()[:-2] if ln.strip()]  # (last lines: summary)
+        assert "(I)" not in out, out  # nothing inherited from the folder
+        for broad in (
+            "Everyone",
+            "BUILTIN\\Users",
+            "Authenticated Users",
+            "BUILTIN\\Administrators",
+            "OWNER RIGHTS",
+        ):
+            assert broad not in out, out
+        assert os.environ.get("USERNAME", "").lower() in out.lower(), out
+        assert len(aces) == 2, out  # the user and SYSTEM
+        assert f.read_text() == "TOKEN=y\n"

@@ -12,7 +12,7 @@ import httpx2
 import pytest
 
 import rein.llm.openai_compat as oc
-from rein.config import Settings
+from rein.config import Settings, load_settings
 from rein.core.events import ThinkingEnded, TurnEnded
 from rein.core.messages import validate_history
 from rein.credentials import Credentials
@@ -28,7 +28,9 @@ from rein.models import get_model
 from rein.providers import profiles
 from rein.runtime import Runtime
 
-from .conftest import collect
+from .conftest import (
+    collect,
+)
 
 KEY = "sk-test-0123456789abcdefghij"
 
@@ -537,7 +539,6 @@ async def test_missing_key_fails_before_any_request():
 async def make_rt(project: Path, api: MockAPI, model: str, env: dict[str, str]) -> Runtime:
     settings_over = {"model": {"name": model}}
     creds = Credentials(environ=env, files=[])
-    from rein.config import load_settings
 
     settings = load_settings(project, settings_over, env=creds.get)
     router = ProviderRouter(settings, creds, http_transport=httpx2.MockTransport(api))
@@ -602,7 +603,6 @@ async def test_router_dispatches_by_model_and_prefix(project: Path):
     env = {"OPENAI_API_KEY": KEY, "OPENROUTER_API_KEY": KEY, "LOCAL_KEY": "local-secret-123"}
     over = {"providers": {"local": {"base_url": "http://127.0.0.1:8000/v1", "api_key_env": "LOCAL_KEY"}}}
     creds = Credentials(environ=env, files=[])
-    from rein.config import load_settings
 
     settings = load_settings(project, over, env=creds.get)
     from rein.runtime import configure_models
@@ -626,3 +626,72 @@ async def test_router_dispatches_by_model_and_prefix(project: Path):
         assert router.key_status("gpt-5.4-mini").source == "environment"
     finally:
         await router.close()
+
+
+async def test_server_answering_without_streaming() -> None:
+    from rein.llm.openai_compat import OpenAICompatProvider
+    from rein.providers import profiles
+
+    def api(request: httpx2.Request) -> httpx2.Response:
+        body = {"choices": [{"message": {"content": "plain"}, "finish_reason": "stop"}], "model": "m"}
+        return httpx2.Response(200, json=body)
+
+    s = Settings()
+    p = OpenAICompatProvider(profiles(s)["ollama"], s, api_key=None, transport=httpx2.MockTransport(api))
+    req = ModelRequest(model="ollama/llama3", system=[], messages=[{"role": "user", "content": "hi"}])
+    events = [ev async for ev in p.stream(req)]
+    assert events[-1].response is not None and events[-1].response.content == [
+        {"type": "text", "text": "plain"}
+    ]
+    await p.close()
+
+
+async def test_router_closes_every_backend() -> None:
+    from rein.llm.router import ProviderRouter
+
+    closed: list[str] = []
+
+    class B:
+        def __init__(self, name: str, fail: bool) -> None:
+            self.name, self.fail = name, fail
+
+        async def close(self) -> None:
+            closed.append(self.name)
+            if self.fail:
+                raise RuntimeError("boom")
+
+    r = ProviderRouter(Settings())
+    r._backends = {"a": B("a", True), "b": B("b", False)}
+    await r.close()
+    assert closed == ["a", "b"]
+
+
+async def test_413_compacts_and_json_labelled_sse_streams() -> None:
+    from rein.llm.openai_compat import OpenAICompatProvider
+    from rein.providers import profiles
+
+    s = Settings()
+    req = ModelRequest(model="ollama/llama3", system=[], messages=[{"role": "user", "content": "hi"}])
+
+    def too_large(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(413, text="<html>Request Entity Too Large</html>")
+
+    p = OpenAICompatProvider(
+        profiles(s)["ollama"], s, api_key=None, transport=httpx2.MockTransport(too_large)
+    )
+    with pytest.raises(ContextOverflowError):
+        [ev async for ev in p.stream(req)]
+    await p.close()
+
+    def mislabelled(request: httpx2.Request) -> httpx2.Response:
+        body = (
+            'data: {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}\n\ndata: [DONE]\n\n'
+        )
+        return httpx2.Response(200, headers={"content-type": "application/json"}, content=body.encode())
+
+    p = OpenAICompatProvider(
+        profiles(s)["ollama"], s, api_key=None, transport=httpx2.MockTransport(mislabelled)
+    )
+    events = [ev async for ev in p.stream(req)]
+    assert events[-1].response is not None and events[-1].response.content == [{"type": "text", "text": "ok"}]
+    await p.close()

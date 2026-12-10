@@ -10,6 +10,8 @@ import pytest
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 
 from rein.config import Settings
+from rein.core.messages import tool_result_block
+from rein.credentials import Credentials
 from rein.llm.anthropic_provider import (
     BETA_BLOCK_BINDING,
     BETA_COMPACTION,
@@ -17,10 +19,13 @@ from rein.llm.anthropic_provider import (
     BETA_DISPLAY_UPDATES,
     BETA_FALLBACKS,
     AnthropicProvider,
+    Features,
+    make_client,
     server_tool_definitions,
 )
 from rein.llm.base import ModelRequest, ProviderError, complete
 from rein.models import get_model
+from rein.providers import profiles
 
 
 def sse(events: list[dict[str, Any]]) -> bytes:
@@ -417,3 +422,109 @@ async def test_betas_master_switch():
     await events_of(provider_for(api, api={"betas": False}), request())
     assert api.betas() == set()
     assert api.body()["thinking"] == {"type": "adaptive", "display": "summarized"}
+
+
+async def test_rejected_system_messages_are_negotiated_off():
+    api = MockAPI(
+        error(400, "invalid_request_error", "messages.1: role 'system' is not supported for this model"),
+        sse(message([{"type": "text", "text": "ok"}])),
+    )
+    p = provider_for(api)
+    history = [
+        {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+        {"role": "system", "content": "Plan mode is now active."},
+    ]
+    events = [ev async for ev in p.stream(request(messages=history))]
+    assert events[-1].kind == "done"
+    assert any(m.get("role") == "system" for m in api.body(0)["messages"])
+    resent = api.body(1)["messages"]
+    assert all(m.get("role") != "system" for m in resent)
+    assert "system-reminder" in resent[-1]["content"][0]["text"]
+    assert "system_messages" in p.features.disabled
+
+
+async def test_unknown_model_thinking_and_effort_are_negotiated_off():
+    api = MockAPI(
+        error(
+            400, "invalid_request_error", "thinking.type: adaptive thinking is not supported on this model"
+        ),
+        error(400, "invalid_request_error", "output_config.effort: not supported on this model"),
+        sse(message([{"type": "text", "text": "ok"}])),
+    )
+    p = provider_for(api)
+    events = [ev async for ev in p.stream(request(model="claude-future-9"))]
+    assert events[-1].kind == "done"
+    assert "thinking" in api.body(0) and "thinking" not in api.body(2)
+    assert "output_config" in api.body(1) and "output_config" not in api.body(2)
+
+
+async def collect_stream(p: Any, req: Any) -> list[Any]:
+    return [ev async for ev in p.stream(req)]
+
+
+async def test_other_providers_blocks_never_reach_the_messages_api():
+    api = MockAPI(sse(message([{"type": "text", "text": "ok"}])))
+    p = provider_for(api)
+    history = [
+        {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "reasoning", "text": "deepseek thoughts", "provider": "deepseek"},
+                {
+                    "type": "tool_use",
+                    "id": "call_1",
+                    "name": "read_file",
+                    "input": {},
+                    "extra_content": {"google": {}},
+                },
+            ],
+        },
+        {"role": "user", "content": [tool_result_block("call_1", "data")]},
+    ]
+    await collect_stream(p, request(messages=history))
+    assistant = api.body()["messages"][1]
+    assert assistant["content"] == [{"type": "tool_use", "id": "call_1", "name": "read_file", "input": {}}]
+
+
+def test_features_defaults():
+    f = Features()
+    assert f.thinking and f.effort and f.system_messages
+
+
+def test_missing_key_fails_in_words_not_a_traceback(monkeypatch: pytest.MonkeyPatch):
+    # SDK 2.x only noticed this when sending, as a bare TypeError that crashed `rein -p`.
+    for var in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "ANTHROPIC_CONFIG_DIR"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HOME", "/nonexistent-home-for-test")  # no `ant auth login` profile either
+    from rein.llm.base import AuthError
+
+    with pytest.raises(AuthError, match="ANTHROPIC_API_KEY"):
+        make_client(Settings(), Credentials(environ={}, files=[]), profiles()["anthropic"])
+
+
+async def test_auth_error_points_to_keys_for_other_providers(monkeypatch: pytest.MonkeyPatch):
+    from rein.llm.base import AuthError, ModelRequest
+    from rein.llm.router import ProviderRouter
+
+    router = ProviderRouter(
+        Settings(), Credentials(environ={"DEEPSEEK_API_KEY": "sk-ds-0123456789abcdef"}, files=[])
+    )
+    monkeypatch.setattr(
+        "rein.llm.anthropic_provider.make_client",
+        lambda *a, **k: (_ for _ in ()).throw(AuthError("No Anthropic credentials found.")),
+    )
+    req = ModelRequest(model="claude-opus-5-5", system=[], messages=[{"role": "user", "content": "hi"}])
+    with pytest.raises(AuthError) as info:
+        [ev async for ev in router.stream(req)]
+    assert "DeepSeek (DEEPSEEK_API_KEY)" in str(info.value) and "rein -m deepseek-flash" in str(info.value)
+
+
+def test_rejected_schema_does_not_disable_effort() -> None:
+    from rein.llm.anthropic_provider import AnthropicProvider
+
+    p = AnthropicProvider(Settings())
+    params = {"output_config": {"effort": "low", "format": {"type": "json_schema", "schema": {}}}}
+    msg = "output_config.format.schema: unsupported keyword 'patternProperties'"
+    assert p._feature_from_error(msg, {"effort"}, params) is None
+    assert p._feature_from_error("output_config: effort is not supported", {"effort"}, params) == "effort"

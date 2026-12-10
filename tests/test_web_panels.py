@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,9 @@ from rein.web import panels
 from rein.web.controller import WebController
 from rein.web.workbench import Workbench
 
-from .conftest import collect
+from .conftest import (
+    collect,
+)
 from .test_web import Client, until
 
 
@@ -39,6 +42,7 @@ async def bench(project: Path) -> Any:
 
     first = await factory(project)
     b = Workbench(WebController(first), factory)
+    b.made = made  # type: ignore[attr-defined]  # (tests count the runtimes it built)
     yield b
     await b.aclose()
     for rt in made:
@@ -326,3 +330,126 @@ async def test_a_pack_template_runs_from_the_web_box(project: Path) -> None:
         assert any(e and e.get("type") == "User" and e["text"].startswith("/triage") for e in seen)
     finally:
         await rt.aclose()
+
+
+def _link(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target)
+    except OSError:  # Windows without the symlink privilege
+        pytest.skip("symlinks are not available here")
+
+
+async def test_artifacts_ignore_links_out_of_the_project(
+    make_runtime: Any, project: Path, tmp_path: Path
+) -> None:
+    from rein.web import panels
+    from rein.web.controller import WebController
+
+    (project / ".rein" / "outputs").mkdir(parents=True)
+    (project / ".rein" / "outputs" / "ok.md").write_text("fine\n")
+    (tmp_path / "elsewhere.md").write_text("x\n")
+    _link(project / ".rein" / "outputs" / "away.md", tmp_path / "elsewhere.md")
+    rt = await make_runtime()
+    ctl = WebController(rt, None)
+    try:
+        paths = [a["path"] for a in panels.artifacts(ctl)["items"]]
+    finally:
+        await ctl.aclose()
+    assert paths == [".rein/outputs/ok.md"]
+
+
+async def test_revoking_trust_fails_closed(
+    bench: Any, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rein import trust
+    from rein.config import ConfigError
+
+    monkeypatch.setattr(trust, "is_trusted", trust.real_is_trusted)
+    d = project / ".rein" / "packs" / "team"
+    d.mkdir(parents=True)
+    (d / "pack.toml").write_text('name = "team"\ntitle = "Team"\n')
+    await bench.set_trust(True)
+    await bench.set_pack("team")
+    trusted_rt = bench.active.rt
+    assert trusted_rt.pack.name == "team"
+    with pytest.raises(ConfigError, match="Trust revoked"):
+        await bench.set_trust(False)  # the project pack can't load untrusted: rebuilt with no pack
+    assert not trust.real_is_trusted(project)
+    assert bench.active.rt is not trusted_rt and bench.active.rt.pack is None
+    assert trusted_rt not in bench.owned  # the trusted runtime was shut down
+
+
+async def test_a_failed_pack_change_changes_nothing(bench: Any, project: Path) -> None:
+    from rein import projects
+
+    async def broken(path: Path, pack: str | None = None) -> Any:
+        raise RuntimeError("cannot build")
+
+    before = bench.active
+    bench.factory = broken
+    with pytest.raises(RuntimeError):
+        await bench.set_pack("finance")
+    assert bench.active is before and projects.get(project).pack is None
+
+
+async def test_opening_one_folder_twice_at_once_builds_one_runtime(bench: Any, tmp_path: Path) -> None:
+    other = tmp_path / "other"
+    (other / ".git").mkdir(parents=True)
+    n = len(bench.made)
+    await asyncio.gather(bench.open(str(other)), bench.open(str(other)))
+    assert len(bench.made) == n + 1
+
+
+async def test_a_subfolder_opens_its_repository(bench: Any, tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / "api").mkdir()
+    await bench.open(str(repo / "api"))
+    keys = [p["path"] for p in bench.projects_state()]
+    assert str(repo.resolve()) in keys and str((repo / "api").resolve()) not in keys
+    await bench.open(str(repo))
+    assert bench.active.rt.root == repo.resolve()
+
+
+async def test_removing_a_project_closes_its_runtime(bench: Any, project: Path, tmp_path: Path) -> None:
+    other = tmp_path / "other"
+    (other / ".git").mkdir(parents=True)
+    await bench.open(str(other))
+    opened = bench.active.rt
+    await bench.open(str(project))
+    await bench.remove(str(other))
+    assert opened not in bench.owned and str(other.resolve()) not in bench.controllers
+
+
+def test_a_malformed_registry_is_kept_and_bad_fields_tolerated(rein_home: Path, tmp_path: Path) -> None:
+    from rein import projects
+
+    folder = tmp_path / "f"
+    folder.mkdir()
+    f = projects.registry_file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text('{"projects": [{"path": "/x", "added": "yesterday", "opened": null}]}')
+    assert projects.load()[0].added == 0.0  # a bad number doesn't stop rein from starting
+    f.write_text('{"projects": [{"path": "/kept"')  # truncated
+    projects.register(folder)
+    backups = list(f.parent.glob("projects.json.bad-*"))
+    assert len(backups) == 1 and "/kept" in backups[0].read_text()
+    assert [p.path for p in projects.load()] == [str(folder.resolve())]
+
+
+async def test_revoking_a_grant_keeps_the_same_rule_from_config(
+    make_runtime: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rein.core.permissions import Rule
+    from rein.web import panels
+    from rein.web.controller import WebController
+
+    rt = await make_runtime(overrides={"permissions": {"allow": ["bash(make:*)"]}})
+    rt.permissions.allow.append(Rule.parse("bash(make:*)"))  # the same rule, granted with Always allow
+    monkeypatch.setattr(panels, "revoke_allow_rule", lambda root, rule: True)  # (the grant file: elsewhere)
+    ctl = WebController(rt, None)
+    try:
+        panels.revoke(ctl, "bash(make:*)")
+    finally:
+        await ctl.aclose()
+    assert [r.raw for r in rt.permissions.allow].count("bash(make:*)") == 1  # the config's copy stays

@@ -1,28 +1,45 @@
+"""The file tools (read, write, edit, glob, grep): encodings, secrets, special files and paths."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
 import os
 import stat
+import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from rein.config import Settings
-from rein.core.permissions import PermissionEngine
-from rein.core.session import Session
+from rein import textio
+from rein.core.permissions import Decision
+from rein.paths import expand_user
 from rein.tools import fs
-from rein.tools.base import FileTracker, Services, ToolContext
+from rein.tools.base import ToolContext
+from rein.tools.fs import (
+    EditFile,
+    EditFileInput,
+    Grep,
+    GrepInput,
+    ReadFile,
+    ReadFileInput,
+    WriteFile,
+    WriteFileInput,
+)
 from rein.tools.walk import glob_match
+
+from .conftest import (
+    POSIX,
+    runtime_ctx,
+    tool_ctx,
+    workspace,
+)
 
 
 @pytest.fixture
 def ctx(tmp_path: Path) -> ToolContext:
-    s = Settings()
-    return ToolContext(
-        root=tmp_path,
-        settings=s,
-        session=Session("s", str(tmp_path), "m", 0.0),
-        files=FileTracker(),
-        services=Services(),
-        permissions=PermissionEngine(s, tmp_path, persist=False),
-    )
+    return tool_ctx(tmp_path)
 
 
 async def test_read_with_line_numbers_and_ranges(tmp_path, ctx):
@@ -141,3 +158,298 @@ def test_glob_translation():
     assert glob_match("**/*.py", "a/b/c.py") and glob_match("**/*.py", "c.py")
     assert glob_match("src/{a,b}/*.ts", "src/b/x.ts") and not glob_match("src/{a,b}/*.ts", "src/c/x.ts")
     assert not glob_match("*.py", "a/b.py") and glob_match("*.py", "a/b.py", basename_anywhere=True)
+
+
+@pytest.mark.parametrize("use_rg", [True, False])
+async def test_grep_skips_secret_files(make_runtime: Any, monkeypatch: pytest.MonkeyPatch, use_rg: bool):
+    rt = await make_runtime([])
+    ctx = runtime_ctx(rt)
+    (rt.root / ".env").write_text("OPENAI_API_KEY=sk-hunter2-secret\n")
+    (rt.root / "app.py").write_text("print('hunter2')\n")
+    import rein.tools.fs as fs
+
+    if not use_rg:
+        monkeypatch.setattr(fs, "which", lambda name, **kw: None)
+    elif fs.which("rg") is None:
+        pytest.skip("ripgrep not installed")
+    res = await Grep().run(GrepInput(pattern="hunter2", output_mode="content"), ctx)
+    assert "app.py" in res.content and "sk-hunter2" not in res.content and ".env" not in res.content
+    # Reading the file explicitly is still possible, with approval.
+    check = ReadFile().permission(ReadFileInput(path=".env"), ctx)
+    assert check.decision is Decision.ASK
+
+
+async def test_edit_snippet_shows_the_edited_region(make_runtime: Any):
+    rt = await make_runtime([])
+    ctx = runtime_ctx(rt)
+    body = [
+        "def f():",
+        "    return a + b",
+        *[f"# filler {i}" for i in range(40)],
+        "def g():",
+        "    return a - b",
+        "",
+    ]
+    f = rt.root / "calc.py"
+    f.write_text("\n".join(body))
+    await ReadFile().run(ReadFileInput(path="calc.py"), ctx)
+    res = await EditFile().run(
+        EditFileInput(path="calc.py", old_string="    return a - b", new_string="    return a + b"), ctx
+    )
+    assert "    44\t    return a + b" in res.content  # the edited line, not the identical line 2
+    assert "     2\t" not in res.content
+
+
+async def test_edit_keeps_a_cp932_file_intact(tmp_path: Path, cp932_locale: None) -> None:
+    f = tmp_path / "legacy.txt"
+    original = "名前 = 'テスト'\nvalue = 1\n".encode("cp932")
+    f.write_bytes(original)
+    ctx = tool_ctx(tmp_path)
+    read = await ReadFile().run(ReadFileInput(path="legacy.txt"), ctx)
+    assert "名前" in read.content and "cp932" in read.content  # decoded, and the encoding is named
+    r = await EditFile().run(
+        EditFileInput(path="legacy.txt", old_string="value = 1", new_string="value = 2"), ctx
+    )
+    assert not r.is_error, r.content
+    assert f.read_bytes() == original.replace(b"value = 1", b"value = 2")
+    r = await EditFile().run(EditFileInput(path="legacy.txt", old_string="テスト", new_string="本番"), ctx)
+    assert not r.is_error, r.content
+    assert f.read_bytes().decode("cp932") == "名前 = '本番'\nvalue = 2\n"  # still cp932
+
+
+async def test_unknown_encoding_allows_only_lossless_ascii_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(textio, "legacy_encodings", lambda: [])  # (Windows' cp1252 would decode the bytes)
+    f = tmp_path / "blob.txt"
+    original = b"caf\xe9 \xff\xfe marker\nkeep = 1\n"  # not UTF-8, and no legacy codec configured
+    f.write_bytes(original)
+    ctx = tool_ctx(tmp_path)
+    shown = await ReadFile().run(ReadFileInput(path="blob.txt"), ctx)
+    assert "\ufffd" in shown.content and "unknown encoding" in shown.content
+    r = await EditFile().run(
+        EditFileInput(path="blob.txt", old_string="keep = 1", new_string="keep = 2"), ctx
+    )
+    assert not r.is_error, r.content
+    assert f.read_bytes() == original.replace(b"keep = 1", b"keep = 2")  # other bytes untouched
+    r = await EditFile().run(EditFileInput(path="blob.txt", old_string="keep = 2", new_string="clé = 2"), ctx)
+    assert r.is_error and "ASCII-only" in r.content
+    r = await WriteFile().run(WriteFileInput(path="blob.txt", content="caf\ufffd rewritten\n"), ctx)
+    assert r.is_error and "U+FFFD" in r.content
+    assert f.read_bytes() == original.replace(b"keep = 1", b"keep = 2")
+
+
+async def test_bom_and_crlf_survive_an_edit(tmp_path: Path) -> None:
+    f = tmp_path / "bom.txt"
+    f.write_bytes(b"\xef\xbb\xbfline one\r\nline two\r\n")
+    ctx = tool_ctx(tmp_path)
+    await ReadFile().run(ReadFileInput(path="bom.txt"), ctx)
+    r = await EditFile().run(EditFileInput(path="bom.txt", old_string="line one", new_string="first"), ctx)
+    assert not r.is_error, r.content
+    assert f.read_bytes() == b"\xef\xbb\xbffirst\r\nline two\r\n"
+
+
+async def test_write_keeps_the_legacy_encoding_or_refuses(tmp_path: Path, cp932_locale: None) -> None:
+    f = tmp_path / "jp.txt"
+    f.write_bytes("古い\n".encode("cp932"))
+    ctx = tool_ctx(tmp_path)
+    await ReadFile().run(ReadFileInput(path="jp.txt"), ctx)
+    r = await WriteFile().run(WriteFileInput(path="jp.txt", content="新しい\n"), ctx)
+    assert not r.is_error, r.content
+    assert f.read_bytes() == "新しい\n".encode("cp932")
+    r = await WriteFile().run(WriteFileInput(path="jp.txt", content="emoji 🙂\n"), ctx)
+    assert r.is_error and "cp932" in r.content
+    assert f.read_bytes() == "新しい\n".encode("cp932")
+
+
+async def test_large_files_are_streamed_not_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import rein.tools.fs as fs
+
+    monkeypatch.setattr(fs, "WHOLE_READ_BYTES", 1000)
+    f = tmp_path / "big.log"
+    f.write_text("".join(f"line {i}\n" for i in range(1, 5001)), encoding="utf-8")
+    r = await ReadFile().run(ReadFileInput(path="big.log", offset=10, limit=3), tool_ctx(tmp_path))
+    assert "line 10" in r.content and "line 12" in r.content and "line 13" not in r.content
+    assert "large file" in r.content
+    r = await ReadFile().run(ReadFileInput(path="big.log", offset=4999, limit=10), tool_ctx(tmp_path))
+    assert "line 5000" in r.content and "of 5000" in r.content
+
+
+def test_unresolvable_tildes_are_unknown_not_errors(tmp_path: Path) -> None:
+    assert expand_user("~-/x") is None and expand_user("~+") is None
+    assert expand_user("~/x") == Path.home() / "x"
+    with pytest.raises(ValueError, match="cannot resolve"):
+        tool_ctx(tmp_path).resolve("~-/x")
+
+
+def test_python_grep_stops_when_told(tmp_path: Path) -> None:
+    for i in range(5):
+        (tmp_path / f"f{i}.txt").write_text("needle\n")
+    stop = threading.Event()
+    stop.set()
+    lines, stopped = Grep()._py(GrepInput(pattern="needle"), tmp_path, tool_ctx(tmp_path), stop)  # type: ignore[misc]
+    assert stopped and lines == []
+    lines, stopped = Grep()._py(GrepInput(pattern="needle"), tmp_path, tool_ctx(tmp_path), None)  # type: ignore[misc]
+    assert not stopped and len(lines) == 5
+
+
+async def test_grep_tool_glob_cannot_reinclude_secrets(tmp_path: Path) -> None:
+    from rein.procutil import which
+
+    if which("rg") is None:
+        pytest.skip("ripgrep not installed")
+    root = workspace(tmp_path)
+    for g in (".env", "*", ".ENV"):
+        r = await Grep().run(GrepInput(pattern="SECRET", glob=g, output_mode="content"), tool_ctx(root))
+        assert "SECRET=1" not in r.content, g
+
+
+async def test_cp932_duplicate_codes_keep_their_bytes(tmp_path: Path, cp932_locale: None) -> None:
+    f = tmp_path / "spec.txt"
+    original = b"\x87\x90 \xee\xf9 \xfb\xfc\nvalue = 1\n"  # NEC and IBM-extension codes Windows itself writes
+    f.write_bytes(original)
+    ctx = tool_ctx(tmp_path)
+    await ReadFile().run(ReadFileInput(path="spec.txt"), ctx)
+    r = await EditFile().run(EditFileInput(path="spec.txt", old_string="value = 1", new_string="値 = 2"), ctx)
+    assert not r.is_error, r.content
+    assert f.read_bytes() == original.replace(b"value = 1", "値 = 2".encode("cp932"))
+
+
+async def test_utf16_big_endian_stays_big_endian(tmp_path: Path) -> None:
+    f = tmp_path / "be.txt"
+    f.write_bytes(b"\xfe\xff" + "alpha\nbeta\n".encode("utf-16-be"))
+    ctx = tool_ctx(tmp_path)
+    await ReadFile().run(ReadFileInput(path="be.txt"), ctx)
+    r = await EditFile().run(EditFileInput(path="be.txt", old_string="beta", new_string="gamma"), ctx)
+    assert not r.is_error, r.content
+    assert f.read_bytes() == b"\xfe\xff" + "alpha\ngamma\n".encode("utf-16-be")
+
+
+@POSIX
+def test_python_grep_does_not_follow_links_out_of_the_project(tmp_path: Path) -> None:
+    root = workspace(tmp_path)
+    outside = tmp_path / "private.txt"
+    outside.write_text("OUTSIDE needle\n")
+    (root / "docs").mkdir()
+    os.symlink(outside, root / "docs" / "notes.txt")
+    lines, _ = Grep()._py(GrepInput(pattern="needle"), root, tool_ctx(root))  # type: ignore[misc]
+    assert lines == []
+
+
+@POSIX
+async def test_new_files_get_the_usual_permissions(tmp_path: Path) -> None:
+    from rein.tools.fs import _UMASK
+
+    await WriteFile().run(WriteFileInput(path="new.txt", content="x\n"), tool_ctx(tmp_path))
+    assert (tmp_path / "new.txt").stat().st_mode & 0o777 == 0o666 & ~_UMASK
+
+
+async def test_streamed_long_lines_are_cut(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import rein.tools.fs as fs
+
+    monkeypatch.setattr(fs, "WHOLE_READ_BYTES", 1000)
+    monkeypatch.setattr(fs, "STREAM_LINE_CHARS", 100)
+    (tmp_path / "one.json").write_text("[" + "1," * 5000 + "1]\nsecond\n")
+    r = await ReadFile().run(ReadFileInput(path="one.json"), tool_ctx(tmp_path))
+    assert "[line truncated]" in r.content and "second" in r.content
+
+
+@contextlib.contextmanager
+def _fifo_watchdog(fifo: Path, after: float = 2.0) -> Any:
+    """Keep opening ``fifo`` for writing once ``after`` seconds have passed: that releases a reader
+    blocked on it, so a regression fails the test instead of hanging it."""
+    stop = threading.Event()
+
+    def rescue() -> None:
+        if stop.wait(after):
+            return
+        while not stop.is_set():
+            with contextlib.suppress(OSError):
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            stop.wait(0.1)
+
+    t = threading.Thread(target=rescue, daemon=True)
+    t.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        t.join()
+        for _ in range(20):  # release a reader that is still blocked, so no thread is left behind
+            with contextlib.suppress(OSError):
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            threading.Event().wait(0.05)
+
+
+async def _check_fifo_refusals(fifo: Path, ctx: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    r = await asyncio.wait_for(ReadFile().run(ReadFileInput(path=str(fifo)), ctx), timeout=5)
+    assert r.is_error and "not a regular file" in r.content
+    with pytest.raises(OSError):
+        textio.read_text(fifo)
+    edit = EditFileInput(path=str(fifo), old_string="a", new_string="b")
+    await asyncio.wait_for(asyncio.to_thread(EditFile().permission, edit, ctx), timeout=5)  # its diff preview
+    ctx.files.record(fifo)  # (edits need a read first; pretend there was one)
+    r = await asyncio.wait_for(EditFile().run(edit, ctx), timeout=5)
+    assert r.is_error and "not a regular file" in r.content
+    monkeypatch.setattr("rein.tools.fs.find_rg", lambda root: None)  # the Python search walks past it
+    r = await asyncio.wait_for(Grep().run(GrepInput(pattern="x"), ctx), timeout=10)
+    assert "a.txt" in r.content
+
+
+@POSIX
+async def test_fifos_are_refused_not_waited_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fifo = tmp_path / "pipe.txt"
+    os.mkfifo(fifo)
+    (tmp_path / "a.txt").write_text("x\n")
+    ctx = tool_ctx(tmp_path)
+    with _fifo_watchdog(fifo):
+        await _check_fifo_refusals(fifo, ctx, monkeypatch)
+
+
+async def test_read_only_files_are_refused_not_replaced(tmp_path: Path) -> None:
+    f = tmp_path / "locked.txt"
+    f.write_text("keep\n")
+    f.chmod(0o444)
+    ctx = tool_ctx(tmp_path)
+    try:
+        r = await WriteFile().run(WriteFileInput(path=str(f), content="new\n"), ctx)
+        assert r.is_error and "read-only" in r.content
+        ctx.files.record(f)
+        r = await EditFile().run(EditFileInput(path=str(f), old_string="keep", new_string="x"), ctx)
+        assert r.is_error and "read-only" in r.content
+        assert f.read_text() == "keep\n" and [p.name for p in tmp_path.iterdir()] == ["locked.txt"]
+    finally:
+        f.chmod(0o644)
+
+
+def test_windows_spellings_of_secret_and_protected_names(tmp_path: Path) -> None:
+    from rein.tools.fs import is_protected
+    from rein.tools.walk import looks_secret
+
+    for name in (".env.", ".env ", ".env::$DATA", ".ENV. ", "server.pem.", "id_rsa "):
+        assert looks_secret(name), name
+    assert not looks_secret("README.md.") and not looks_secret(".env.example")
+    ctx = tool_ctx(tmp_path)
+    for rel in (
+        ".mcp.json.",
+        ".mcp.json ",
+        ".mcp.json::$DATA",
+        ".rein./config.toml",
+        ".rein /x",
+        ".git./config",
+    ):
+        assert is_protected(tmp_path / rel, ctx), rel
+    assert not is_protected(tmp_path / "src" / "app.py", ctx)
+
+
+def test_a_write_that_will_be_refused_is_not_put_to_the_user(tmp_path: Path) -> None:
+    f = tmp_path / "locked.txt"
+    f.write_text("keep\n")
+    f.chmod(0o444)
+    ctx = tool_ctx(tmp_path)
+    ctx.files.record(f)  # read first, so it is the read-only check (not freshness) that decides
+    try:
+        check = WriteFile().permission(WriteFileInput(path=str(f), content="x\n"), ctx)
+        assert check.decision is Decision.ALLOW  # run() refuses it without side effects
+    finally:
+        f.chmod(0o644)

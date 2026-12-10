@@ -23,16 +23,6 @@ from typing import Any
 
 from rein.storage.db import Database
 
-DECISIONS = (
-    "allowed",
-    "approved",
-    "approved_always",
-    "denied",
-    "denied_by_user",
-    "blocked",
-    "needs_approval",
-    "invalid",
-)
 _MAX_INPUT = 4000
 
 

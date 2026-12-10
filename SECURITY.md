@@ -1,0 +1,112 @@
+# Security
+
+rein is a coding and operations agent for one person on their own machine. This page says what it
+protects, how, and what it does not protect against. Read it before pointing rein at a repository you
+did not write, at production systems, or at data you must not send to a model provider.
+
+## Reporting a vulnerability
+
+Please report security problems privately through GitHub's **Report a vulnerability** (the Security tab
+of this repository), not in a public issue. Include what you ran, what happened and what you expected; a
+command line or a small repository that reproduces it helps most.
+
+## The boundary
+
+rein has **no operating-system sandbox**. Every command it runs, every hook and every MCP server runs as
+you, with your privileges: whatever your account can read on disk (`~/.aws/credentials`, an SSH key,
+`~/.config/gh/hosts.yml`), an approved command can read too. What rein adds is a policy in front of that:
+it decides which actions need your approval, keeps keys and configured secrets away from what it runs and
+from the model, and records what happened. Run it in a container or VM for untrusted code, unattended
+runs, or anything shared.
+
+## What runs without asking
+
+Anything with side effects asks first, unless a rule you wrote or a permission mode you chose allows it.
+The exception is the bash tool's **read-only classifier** (`tools/shell_policy.py`): a command it can
+prove read-only runs without a prompt, also in plan mode and in sub-agents. It reads commands with a strict
+lexer that accepts only an unambiguous subset of bash, and allows a program only from an allowlist that
+lists, per program, the exact options that can't run programs, write files or read files other than the
+ones named; file arguments are vetted like `read_file` paths, and any expansion it can't evaluate means
+"ask". git commands also need the repository's own configuration to be provably inert (an allowlist of
+settings) and its git directory inside the workspace, and they run with transports, lazy fetches, LFS
+downloads and credential prompts turned off; in a repository that tracks a secret-named file, git commands
+that could print files they don't name ask. A file that was committed and later removed from the index is
+no longer known to be there, so `git log -p` can still print it. `tests/test_shell_policy.py` holds the
+commands that must ask and those that must keep running; a classifier change has to keep both tables green.
+
+The classifier only decides which prompts to skip. It is not a security boundary: an approved command can
+do anything you can.
+
+**Permission modes.** `default` asks before side effects. `accept-edits` applies file edits inside the
+project without asking, except edits to `.git/`, `.rein/` and `.mcp.json`, which can make programs run
+later. `plan` allows read-only tools only. `bypass` asks for nothing, though deny rules still apply; it does
+not belong on a production host.
+
+## Keys and secrets
+
+- API keys are read from the environment, then `<project>/.env` (in a trusted project only), then
+  `~/.rein/.env`. Values from `.env` files go to the provider clients directly and are never exported to
+  rein's environment, so they never reach commands the agent runs. `rein keys set` writes
+  `~/.rein/.env` owner-only (mode 0600; on Windows a protected DACL for you and SYSTEM).
+- Files that look like secrets (`.env*`, keys, `credentials.json`, ...) ask before they are read, and the
+  web UI lists them without ever showing or attaching them.
+- rein's log redacts keys; `rein keys` and the startup banner warn when a `.env` is readable by others or
+  not git-ignored.
+
+What a child process inherits from rein's environment:
+
+| Child | Environment |
+|---|---|
+| `bash`, command auto-approved as read-only | yours, minus provider keys, minus every credential-like name (`*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*API_KEY*`, `*ACCESS_KEY*`, `*PRIVATE_KEY*`, `*CREDENTIAL*`, `SSH_AUTH_SOCK`, `KUBECONFIG`, ...), minus `shell.scrub_env_extra` |
+| `bash`, command you approved (or a rule allowed) | yours, minus provider keys (`shell.scrub_env`) and `shell.scrub_env_extra`: other credentials stay, since `gh` or `aws` may need them |
+| hooks | yours, minus provider keys and `shell.scrub_env_extra` |
+| stdio MCP servers | the MCP SDK's short list (`HOME`, `PATH`, `SHELL`, `USER`, ...; on Windows `APPDATA`, `USERPROFILE`, ...) plus the server's own `env` table |
+
+This is environment hygiene, not isolation: a credential in a variable named `FOO` passes. Add such names
+to `shell.scrub_env_extra` (fnmatch patterns such as `"AWS_*"`).
+
+## Repositories you just cloned
+
+A repository can ship files that change what rein does by itself: `.rein/config.toml` (hooks, permission
+rules, provider endpoints), `.rein/permissions.local.json`, `.mcp.json` (servers started at launch), `.env`
+(`REIN_*` settings, `ANTHROPIC_BASE_URL`), `.rein/packs/` (domain packs), `.rein/runbooks/` and
+`.rein/knowledge.db`. These take effect only once you **trust** the project: the first interactive start
+asks, `rein trust` records it for headless runs, `rein trust --remove` withdraws it. Trust pins the
+contents of the configuration files, so after a `git pull` that changes one of them (a new MCP server, a
+hook) the project counts as untrusted again. Until then rein says which files it ignores, and "don't ask
+again" lasts for the session only. `AGENTS.md` and `.rein/commands/` are read regardless: they are text
+for the model, not settings, and a project command never replaces one of yours with the same name.
+
+## The web UI
+
+`rein web` listens on 127.0.0.1 only. It prints a link with a per-run token in its fragment (never sent
+over the network); the page keeps the token for that port and sends it with every request, and every
+request must also name this server as its Host (against DNS rebinding) and its Origin (against other
+sites). Writes are JSON-only POSTs; trusting a project needs an explicit confirmation. The page builds its
+DOM from text (no `innerHTML`) under a Content-Security-Policy that allows only its own scripts and styles.
+Treat the link like a password; restarting rein revokes it.
+
+## Domain packs: redaction and the audit trail
+
+A pack (`ops`, `finance`, `healthcare` or your own) can redact values before they reach the model: tool
+results, what the UI shows of them, the audit trail, bash's saved output and `@` attachments. The built-in
+packs also withhold images and PDFs, which text patterns can't check. Redaction is pattern matching: it
+lowers what leaves the machine and is not a guarantee. Values it doesn't recognize get through, and the
+packs do not make rein compliant with PCI DSS, HIPAA or anything else. Regular expressions from a pack
+(and the model's `log_search` pattern) are checked before they run, and a search with the model's pattern
+runs in a separate process that is killed at a deadline.
+
+The audit trail records every tool call with how it was authorized and how it ended, its input redacted.
+It is an operator's record written on a best-effort basis, not a tamper-proof log.
+
+## Known gaps, and why they stay
+
+| Gap | Why |
+|---|---|
+| No OS sandbox | The fix is a separate execution plane (containers or VMs, network policy, a credential broker): a product decision, not a patch. Until it exists, don't run rein unattended on untrusted code or as a shared service. |
+| Retrieved text can steer the model (prompt injection) | No deterministic fix keeps an agent useful. What limits the damage is approval for side effects, the trust gate and the environment scrub, not a provenance system. |
+| MCP trust is per server | `"trust": true` is an opt-in you write; without it every MCP tool asks, and `mcp__server__tool` rules give finer control. A server's `readOnlyHint` only lets calls the model issued together run in parallel; it grants no permission. |
+| No MCP OAuth client | Static headers (with `${VAR}` expansion) work for token-based servers; servers that need OAuth discovery or refresh are not supported. |
+| Memory can learn what the conversation says | The extractor sees user and assistant prose, never tool results; secrets are refused on every write path; memories can be listed and deleted. |
+| Remote embeddings when a Voyage key is set | Used only with `VOYAGE_API_KEY` and `rag.paths` configured; `rag.embeddings = "fastembed"` or `"none"` keeps everything local. |
+| Single user | No accounts, tenants or spend ceiling: rein is not a service. |

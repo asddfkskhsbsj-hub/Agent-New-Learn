@@ -3,6 +3,32 @@
 This document explains how rein is put together and, more importantly, why. It assumes you have read the
 README's overview.
 
+## Principles
+
+The points where this harness deliberately differs from a textbook agent loop.
+
+1. **The harness owns the loop, the SDK owns the wire.** Streaming accumulation, typed errors and request
+   serialization come from the SDK's `beta.messages.stream()` helper; the loop, approvals, context policy
+   and rendering are rein's. No agent framework sits in between.
+2. **The transcript is append-only.** On current Claude models, editing an earlier turn (deleting old tool
+   results, rebuilding the system prompt, keep-tail compaction) invalidates later thinking blocks and the
+   prompt cache. So the system prompt and tool list are frozen per session (and replayed byte-for-byte on
+   resume), mode/date/effort changes are *appended* as mid-conversation system messages, reminders are
+   text blocks after tool results, history repairs are appends, and pruning happens server-side.
+3. **Server-side features first, local fallbacks second.** Compaction, tool-result clearing, refusal
+   fallbacks, web search/fetch and citations are API features; rein uses them and degrades gracefully.
+4. **Feature negotiation instead of hard failures.** If the API (or a gateway in front of it) rejects a
+   beta feature with a 400 that names it, that feature is switched off for the session and the request is
+   re-sent; only features actually sent are considered, and each can be disabled once.
+5. **Approvals travel in-band.** Tools run in a task separate from the UI; a permission request is queued
+   behind the events emitted before it and resolved by the event pump, so prompts always appear in order
+   and nothing prints over an open dialog.
+6. **Defense in depth where it matters.** SQL is checked by a parser *and* enforced read-only by the
+   database; shell commands are classified per simple command and killed as a process group; file edits
+   check staleness; secrets are protected on read, in memory and in logs.
+7. **SQLite everywhere.** Sessions, usage, memory and the knowledge index are single files (WAL mode,
+   versioned migrations): no services to run, easy to inspect, easy to delete.
+
 ## 1. Layers
 
 ```text
@@ -19,12 +45,12 @@ storage        storage/db.py: ~/.rein/state.db (sessions, usage, memory) · .rei
 composition    runtime.py builds all of the above from config.py
 ```
 
-The core never prints and never reads the keyboard. Everything observable is an `Event`; the only
-two-way interaction (approval) is an injected `approver` coroutine. That is what makes the same loop
-usable from the TUI, from `rein -p`, from tests, and from other programs. The browser frontend (`web/`) is a second
-consumer of the same two seams: its controller forwards events to every open tab over Server-Sent Events
-and resolves approvals from a POST, and a tab that (re)connects gets the stored transcript replayed as the
-same events, so the page has one rendering path for live and past turns.
+The core never prints and never reads the keyboard. Everything observable is an `Event`; the only two-way
+interaction (approval) is an injected `approver` coroutine. That is what makes the same loop usable from the
+TUI, from `rein -p`, from tests, and from other programs. The browser frontend (`web/`) is a second consumer
+of the same two seams: its controller forwards events to every open tab over Server-Sent Events and resolves
+approvals from a POST, and a tab that (re)connects gets the stored transcript replayed as the same events, so
+the page has one rendering path for live and past turns.
 
 ## 2. A turn, end to end
 
@@ -219,10 +245,10 @@ Consecutive concurrency-safe calls (reads, searches, sub-agents, read-only SQL) 
 else runs alone, in the order issued. Approvals are serialized.
 
 **Why approvals are in-band.** Tool tasks run concurrently with the consumer that renders events. If a tool
-called the approver directly, the dialog could open before earlier events were rendered, and events
-emitted meanwhile would print over it (a real-terminal run during development showed exactly this). Instead the executor enqueues an
-approval marker and awaits a future; the agent's event pump resolves it only after yielding everything
-queued before it, and yields nothing else until the approver returns.
+called the approver directly, the dialog could open before earlier events were rendered, and events emitted
+meanwhile would print over it (a real-terminal run during development showed exactly this). Instead the
+executor enqueues an approval marker and awaits a future; the agent's event pump resolves it only after
+yielding everything queued before it, and yields nothing else until the approver returns.
 
 **Shell classification.** `shlex` is not a bash parser (comments, `f() (…)`, `$'…'`, nested braces and a
 carriage return all split differently), so approval decisions are made on `shell_policy.lex`, a strict lexer
@@ -464,7 +490,7 @@ each pattern can only start at the beginning of a run of the characters it consu
 bounded, and the two that need judgment (cards, `key = value`) find candidates with such a pattern and decide
 in Python. Cards are found as whole digit groups, so a card next to an expiry or a CVV is still a card; a
 value that looks like code (`api_key=None`, `password = os.environ.get(...)`, an identifier, a call) is not
-treated as a secret, so a source file reads the same with or without the pack. `tests/test_pr2_review.py`
+treated as a secret, so a source file reads the same with or without the pack. `tests/test_redact.py`
 times every detector on hostile input. All of them together take about 0.4 s per MB of ordinary log, so a
 result over 64 KB is redacted in a worker thread rather than on the event loop.
 
@@ -486,15 +512,15 @@ has been measured, and the measuring itself happens where it can be stopped:
 - a pack's patterns, once they pass, run in rein's process for redaction, one line of at most 8,192
   characters at a time, so their cost grows with the text.
 
-Verdicts are cached per process, so a pack's patterns are measured once. The audit's free-text fields (label, reason, summary) and the summary the UI shows are
-redacted like the rest.
+Verdicts are cached per process, so a pack's patterns are measured once. The audit's free-text fields (label,
+reason, summary) and the summary the UI shows are redacted like the rest.
 
 The audit trail (`core/audit.py`, table `audit_log` from migration v3) gets one row per tool call from the
-same `_finish`: the authorization decision and its reason (allowed by a rule or the classifier, approved
-once or always, denied by the user or a rule, blocked, invalid input), the outcome, a one-line summary,
-and the label and input after redaction, truncated past 4,000 characters. A call interrupted after it
-started is recorded too (as an error, summary "interrupted"): it may have had effects. Writing it is best-effort (a failure is
-logged and the call's result is unaffected): it is an operator's record, not a security boundary.
+same `_finish`: the authorization decision and its reason (allowed by a rule or the classifier, approved once
+or always, denied by the user or a rule, blocked, invalid input), the outcome, a one-line summary, and the
+label and input after redaction, truncated past 4,000 characters. A call interrupted after it started is
+recorded too (as an error, summary "interrupted"): it may have had effects. Writing it is best-effort (a
+failure is logged and the call's result is unaffected): it is an operator's record, not a security boundary.
 
 The incident board lives in `session.state["incident"]` (persisted with the session, outside the
 transcript); the `incident` tool changes it and emits `IncidentUpdated`, which frontends render. Its export
@@ -502,15 +528,16 @@ is a Markdown postmortem under `.rein/incidents/`.
 
 ## 17. The web workbench
 
-`rein web` serves a `Workbench`: one `WebController` (and `Runtime`) per open project, one of them
-active, keyed by the project root (a sub-folder of a repository opens the repository). Opening, removing
-and rebuilding run under one lock, so two quick opens build one runtime. A pack change is saved only once a
+`rein web` serves a `Workbench`: one `WebController` (and `Runtime`) per open project, one of them active,
+keyed by the project root (a sub-folder of a repository opens the repository). Opening, removing and
+rebuilding run under one lock, so two quick opens build one runtime. A pack change is saved only once a
 runtime with it is built. Revoking trust fails closed: if the project can't be rebuilt as it is (its pack
-lived in its own `.rein/packs`), it is rebuilt with no pack, and failing that, shut down; the trusted
-runtime never outlives the revocation. The registry (`projects.py`) is changed under a lock file shared by
-rein processes, tolerates bad fields, and sets an unreadable file aside instead of overwriting it. Tabs (SSE streams) belong to the active controller and move with it on a switch, and each gets a
-fresh `Hello`, so a page never mixes two projects. A turn keeps running in a project you switch away from;
-its approvals wait in that controller until you come back. Runtimes the workbench opened close with it.
+lived in its own `.rein/packs`), it is rebuilt with no pack, and failing that, shut down; the trusted runtime
+never outlives the revocation. The registry (`projects.py`) is changed under a lock file shared by rein
+processes, tolerates bad fields, and sets an unreadable file aside instead of overwriting it. Tabs (SSE
+streams) belong to the active controller and move with it on a switch, and each gets a fresh `Hello`, so a
+page never mixes two projects. A turn keeps running in a project you switch away from; its approvals wait in
+that controller until you come back. Runtimes the workbench opened close with it.
 
 The views and the activity panel are read-only projections (`web/panels.py`) of state that already
 exists: the session transcript (changes are diffs recomputed from `edit_file` and `write_file` inputs), the

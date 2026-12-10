@@ -1,9 +1,14 @@
+"""The agent loop end to end with a scripted model: tool rounds, stop reasons, interrupts and repairs,
+compaction, effort and mode changes, sub-agents."""
+
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
+import json
 import time
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import pytest
 from pydantic import BaseModel
@@ -12,9 +17,12 @@ from rein.core import events as E
 from rein.core.agent import CONTINUE_AFTER_LIMIT, TRUNCATED_CALL
 from rein.core.hooks import HookResult
 from rein.core.messages import blocks, validate_history
-from rein.llm.base import ProviderError
+from rein.llm.base import ContextOverflowError, ModelRequest, ProviderError
 from rein.llm.fake import FakeProvider, FakeTurn, text, tool
 from rein.tools.base import Tool, ToolResult
+from rein.tools.fs import (
+    ReadFileInput,
+)
 
 from .conftest import Approvals, collect
 
@@ -371,3 +379,306 @@ async def test_context_overflow_compacts_and_retries(make_runtime):
     assert any(isinstance(e, E.CompactionFinished) and e.ok for e in evs)
     assert evs[-1].text == "answered after compaction"
     assert blocks(session.window()[0])[0]["type"] == "compaction"
+
+
+class _Exploding(Tool):
+    name = "explode"
+    description = "Permission check raises."
+    Input = ReadFileInput
+
+    def permission(self, args: Any, ctx: Any) -> Any:
+        raise PermissionError("cannot read file")
+
+
+async def test_failure_outside_tool_run_becomes_an_error_result(make_runtime: Any):
+    rt = await make_runtime([[tool("explode", path="x")], [text("recovered")]])
+    rt.registry.add(_Exploding())
+    agent = rt.agent_for(rt.new_session(), approver=Approvals())
+    events = await collect(agent.run("go"))
+    assert events[-1].text == "recovered"
+    result = agent.session.window()[2]["content"][0]
+    assert result["is_error"] and "PermissionError" in result["content"]
+    assert validate_history(agent.session.window()) == []
+
+
+async def test_crash_mid_round_leaves_a_repairable_transcript(
+    make_runtime: Any, monkeypatch: pytest.MonkeyPatch
+):
+    rt = await make_runtime([[tool("read_file", path="README.md")], [text("second turn ok")]])
+    agent = rt.agent_for(rt.new_session(), approver=Approvals())
+
+    async def boom(*a: Any, **k: Any) -> Any:
+        raise RuntimeError("executor bug")
+
+    monkeypatch.setattr(agent.executor, "run_all", boom)
+    with pytest.raises(RuntimeError):
+        await collect(agent.run("first"))
+    assert validate_history(agent.session.window()) == []  # dangling call answered on the way out
+    monkeypatch.undo()
+    events = await collect(agent.run("again"))
+    assert events[-1].text == "second turn ok"
+
+
+async def test_dangling_call_from_an_older_crash_is_answered_first(make_runtime: Any):
+    fake = FakeProvider([[text("fine")]])
+    rt = await make_runtime(provider=fake)
+    agent = rt.agent_for(rt.new_session(), approver=Approvals())
+    # Simulate a process that died after the model asked for a tool.
+    rt.store.append(agent.session, {"role": "user", "content": [{"type": "text", "text": "old"}]})
+    rt.store.append(
+        agent.session,
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "t9", "name": "bash", "input": {}}]},
+    )
+    await collect(agent.run("new message"))
+    assert validate_history(agent.session.window()) == []
+    sent = fake.requests[-1].messages
+    assert sent[2]["content"][0]["tool_use_id"] == "t9"
+
+
+async def test_large_multi_block_results_are_bounded(make_runtime: Any):
+    class Big(Tool):
+        name = "big"
+        description = "Returns blocks."
+        Input = ReadFileInput
+        read_only = True
+
+        async def run(self, args: Any, ctx: Any) -> ToolResult:
+            img = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA"}}
+            return ToolResult(
+                [{"type": "text", "text": "x" * 60_000}, img, {"type": "text", "text": "y" * 60_000}]
+            )
+
+    rt = await make_runtime([[tool("big", path="p")], [text("ok")]])
+    rt.registry.add(Big())
+    agent = rt.agent_for(rt.new_session(), approver=Approvals())
+    await collect(agent.run("go"))
+    content = agent.session.window()[2]["content"][0]["content"]
+    assert sum(len(b.get("text", "")) for b in content) < 45_000
+    assert any(b["type"] == "image" for b in content)
+
+
+async def test_a_replaced_agent_no_longer_saves_mode_changes(make_runtime: Any) -> None:
+    from rein.ui.app import ReinApp
+
+    rt = await make_runtime([])
+    app = ReinApp.__new__(ReinApp)  # the session-switching part of the TUI, without a terminal
+    app.rt = rt
+    app.use_session(rt.new_session())
+    a = app.agent
+    app.use_session(rt.new_session())  # what /clear and /resume do
+    app.agent.set_mode("bypass")
+    assert a.session.state.get("permission_mode") == "default"
+    assert app.agent.session.state["permission_mode"] == "bypass"
+    assert rt.store.load(a.session.id).state.get("permission_mode") != "bypass"
+
+
+class _Features:
+    def __init__(self) -> None:
+        self.message_effort, self.system_messages, self.compaction = True, True, False
+
+
+async def test_effort_follows_a_switch_to_another_provider(make_runtime: Any) -> None:
+    rt = await make_runtime([], overrides={"model": {"name": "claude-opus-5-5", "effort": "medium"}})
+    agent = rt.agent_for(rt.new_session())
+    features = agent.provider.features = _Features()  # type: ignore[attr-defined]
+    agent.set_effort("high")
+    assert agent.request().effort == "medium"  # Claude: the per-message marker carries "high"
+    assert agent._pending["effort"]["output_config"] == {"effort": "high"}
+    features.system_messages = False  # negotiated off: the provider drops markers...
+    assert agent.request().effort == "high"  # ...so the effort travels top-level
+    features.system_messages = True
+    agent.set_model("deepseek-flash")
+    assert agent.request().effort == "high"  # no marker support: top-level effort follows the change
+    agent.set_effort("low")  # on a model without markers a marker is still queued...
+    assert agent._pending["effort"]["output_config"] == {"effort": "low"}
+    agent.set_model("claude-opus-5-5")  # ...so it overrides the older marker after switching back
+    assert agent.current_effort == "low"
+
+
+async def test_compaction_makes_the_per_message_effort_top_level(make_runtime: Any) -> None:
+    rt = await make_runtime(
+        [[text("hi")], [text("Summary.")]],
+        overrides={"model": {"name": "claude-opus-5-5", "effort": "medium"}},
+    )
+    agent = rt.agent_for(rt.new_session())
+    agent.provider.features = _Features()  # type: ignore[attr-defined]
+    agent.settings.context.compaction = "client"
+    agent.set_effort("max")
+    await collect(agent.run("go"))
+    await collect(agent.compact())  # the marker is in the summarized range now
+    assert agent.request().effort == "max" and "effort_current" not in agent.session.state
+
+
+class _FailingCompaction(FakeProvider):
+    def __init__(self, script: list[Any]) -> None:
+        super().__init__(script)
+        self.compactions = 0
+
+    async def stream(self, request: ModelRequest):  # type: ignore[override]
+        if request.purpose == "compaction":
+            self.compactions += 1
+            raise ContextOverflowError("prompt is too long")
+        async for ev in super().stream(request):
+            yield ev
+
+
+async def test_failed_auto_compaction_is_not_retried_every_round(make_runtime: Any) -> None:
+    provider = _FailingCompaction([[tool("todo_write", todos=[])] for _ in range(4)] + [[text("done")]])
+    rt = await make_runtime(provider=provider, overrides={"context": {"compaction": "client"}})
+    agent = rt.agent_for(rt.new_session(), approver=Approvals())
+    agent.context.should_compact = lambda: True  # type: ignore[method-assign]
+    evs = await collect(agent.run("go"))
+    assert sum(isinstance(e, E.CompactionStarted) for e in evs) == 1
+    # Turn start: 2 attempts (full window, then clipped); no more for the rest of the turn.
+    assert provider.compactions == 2
+    assert validate_history(agent.session.window()) == []
+
+
+async def test_overflowing_window_is_summarized_from_a_clipped_copy(make_runtime: Any) -> None:
+    class Picky(FakeProvider):
+        async def stream(self, request: ModelRequest):  # type: ignore[override]
+            if request.purpose == "compaction" and "x" * 10_000 in json.dumps(request.messages):
+                raise ContextOverflowError("prompt is too long")
+            async for ev in super().stream(request):
+                yield ev
+
+    big = "x" * 50_000
+    provider = Picky(
+        [[tool("echo_big")], [text("first answer")], [text("Summary: big output seen.")], [text("ok")]]
+    )
+
+    class NoInput(BaseModel):
+        pass
+
+    class EchoBig(Tool):
+        name, description, read_only = "echo_big", "test", True
+        Input = NoInput
+
+        async def run(self, args: Any, ctx: Any) -> ToolResult:
+            return ToolResult(big)
+
+    rt = await make_runtime(
+        provider=provider,
+        overrides={"context": {"compaction": "client", "tool_result_max_chars": 1_000_000}},
+    )
+    rt.registry.add(EchoBig())
+    agent = rt.agent_for(rt.new_session())
+    await collect(agent.run("first"))
+    res = await agent.context.compact(agent.request())
+    assert res.ok, res.error
+    assert "big output" in res.summary
+
+
+async def test_mode_note_after_mid_turn_compaction_is_sent_in_the_same_turn(make_runtime: Any) -> None:
+    rt = await make_runtime(
+        [[tool("todo_write", todos=[])], [text("Summary.")], [text("done")]],
+        overrides={"context": {"compaction": "client"}},
+    )
+    agent = rt.agent_for(rt.new_session(), approver=Approvals())
+    agent.set_mode("plan")
+    agent.context.should_compact = lambda: len(agent.session.messages) > 3  # type: ignore[method-assign]
+    await collect(agent.run("go"))
+    window = agent.session.window()
+    assert any(m.get("role") == "system" and "Plan mode" in str(m.get("content")) for m in window)
+    assert validate_history(window) == []
+
+
+async def test_model_switch_updates_server_tools(make_runtime: Any) -> None:
+    from rein.llm.anthropic_provider import server_tool_definitions
+    from rein.models import get_model
+
+    rt = await make_runtime([], overrides={"model": {"name": "deepseek-flash"}})
+    agent = rt.agent_for(rt.new_session())
+    assert agent.server_tools == []
+    agent.set_model(
+        "claude-opus-5-5", server_tools=server_tool_definitions(rt.settings, get_model("claude-opus-5-5"))
+    )
+    assert {t["name"] for t in agent.server_tools} == {"web_search", "web_fetch"}
+
+
+async def test_user_shell_output_answers_a_dangling_round_first(make_runtime: Any) -> None:
+    rt = await make_runtime([])
+    agent = rt.agent_for(rt.new_session())
+    agent._append({"role": "user", "content": [{"type": "text", "text": "go"}]})
+    agent._append({"role": "assistant", "content": [tool("read_file", path="x")]})  # killed mid-round
+    await agent.add_bash_output("git status", "clean")
+    assert validate_history(agent.session.window()) == []
+
+
+async def test_subagents_get_no_plan_mode_note_after_compaction(make_runtime: Any) -> None:
+    rt = await make_runtime([[text("Summary.")]], overrides={"context": {"compaction": "client"}})
+    child = rt._build_subagent(rt.new_session())
+    child._append({"role": "user", "content": [{"type": "text", "text": "research"}]})
+    child._append({"role": "assistant", "content": [{"type": "text", "text": "found"}]})
+    await collect(child.compact())
+    assert child._compaction_ok and "mode" not in child._pending
+
+
+async def test_successful_compaction_lifts_the_back_off(make_runtime: Any) -> None:
+    rt = await make_runtime(
+        [[text("hi")], [text("Summary.")]], overrides={"context": {"compaction": "client"}}
+    )
+    agent = rt.agent_for(rt.new_session())
+    await collect(agent.run("go"))
+    agent._auto_compact_blocked = True
+    await collect(agent.compact())
+    assert agent._compaction_ok and not agent._auto_compact_blocked
+
+
+async def test_summary_request_never_ends_in_user_system_user(make_runtime: Any) -> None:
+    provider = FakeProvider([[text("hi")], [text("Summary.")]])
+    rt = await make_runtime(provider=provider, overrides={"context": {"compaction": "client"}})
+    agent = rt.agent_for(rt.new_session())
+    await collect(agent.run("go"))
+    agent._append({"role": "user", "content": [{"type": "text", "text": "next"}]})
+    agent._append({"role": "system", "content": "The current date is now 2026-11-22."}, kind="meta")
+    await collect(agent.compact())
+    roles = [m["role"] for m in provider.requests[-1].messages[-3:]]
+    assert roles == ["system", "assistant", "user"]
+
+
+async def test_an_interrupt_after_a_complete_answer_quotes_nothing(make_runtime: Any) -> None:
+    from rein.llm.fake import text, tool
+
+    rt = await make_runtime(
+        [[text("I'll run the slow suite now."), tool("bash", command="sleep 30")], [text("ok")]],
+        overrides={"permissions": {"allow": ["bash"]}},
+    )
+    agent = rt.agent_for(rt.new_session())
+
+    async def consume() -> None:
+        async for _ in agent.run("run the tests"):
+            pass
+
+    task = asyncio.create_task(consume())
+    await asyncio.sleep(1.0)  # the bash call runs; the assistant's text is already in the transcript
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    async for _ in agent.run("what happened?"):
+        pass
+    notes = [
+        b["text"]
+        for m in agent.session.window()
+        if m["role"] == "user" and isinstance(m["content"], list)
+        for b in m["content"]
+        if b.get("type") == "text" and "interrupted" in b["text"]
+    ]
+    assert notes == ["[The user interrupted your previous response.]"]
+
+
+def test_summary_shrinking_clips_large_tool_inputs_too() -> None:
+    from rein.core.context import shrink_for_summary
+
+    big = "x" * 50_000
+    call = {"type": "tool_use", "id": "t1", "name": "write_file", "input": {"path": "a.py", "content": big}}
+    msgs: list[dict[str, Any]] = [
+        {"role": "user", "content": "write it"},
+        {"role": "assistant", "content": [{"type": "text", "text": "ok"}, call]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "done"}]},
+    ]
+    out = shrink_for_summary(msgs, limit=4000)  # type: ignore[arg-type]
+    clipped = out[1]["content"][1]
+    assert len(clipped["input"]["content"]) < 5000 and clipped["input"]["path"] == "a.py"
+    assert clipped["id"] == "t1" and out[1]["content"][0] == {"type": "text", "text": "ok"}
+    assert call["input"]["content"] == big  # the transcript itself is untouched

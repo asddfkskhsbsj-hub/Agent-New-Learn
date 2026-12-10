@@ -10,7 +10,6 @@ from __future__ import annotations
 import difflib
 import os
 import platform
-import sys
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -499,7 +498,3 @@ def memory_delete(ctl: WebController, mid: Any) -> dict[str, Any]:
     if not mem.delete(mid):
         raise ValueError("no such memory")
     return {"deleted": mid}
-
-
-def about() -> dict[str, Any]:
-    return {"rein": rein.__version__, "python": sys.version.split()[0]}
