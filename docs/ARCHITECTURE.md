@@ -537,12 +537,13 @@ times every detector on hostile input. All of them together take about 0.4 s per
 result over 64 KB is redacted in a worker thread rather than on the event loop.
 
 Column rules (`redact.columns`) run before the value detectors. They scan line by line: a line whose cells,
-split at a tab, comma, semicolon or pipe (double quotes respected, at most 512 cells), include a header matching
+split at a tab, comma, semicolon or pipe (double quotes respected, at most 4,096 cells, a header of any length), include a header matching
 a rule's glob starts a table, and in each following row the cells at those positions are redacted. A row
 with the header's width and no quotes is handled by counting separators and walking to the wanted cells; any
 other row gets the full split, and a ragged one has every cell its column could have shifted into redacted.
 Text without one of the literals every matching header must contain (`mrn` for `*_mrn`) is skipped whole.
-Each line is split a bounded number of times, so the cost is linear: about 0.1 s per MB of table.
+Each line is split a bounded number of times and the globs are one regex, so the cost is linear: about
+0.1 s per MB of table, 0.25 s on hostile text in which every other line is a header.
 
 Regular expressions that come from outside rein, a pack's `redact_patterns` and the model's `log_search`
 pattern, go through `rein/regexsafe.py`, because Python's `re` backtracks and can't be interrupted

@@ -258,7 +258,7 @@ _PEM_LINE = r"[ \t]*(?:\d+\t)?[A-Za-z0-9+/]{60,76}={0,2}[ \t]*\r?\n"
 _LINE_NO = re.compile(r" {0,12}\d{1,12}\t")  # read_file's line-number prefix
 _MD_SEPARATOR = re.compile(r"\|[ :|-]*-[ :|-]*\|?[ \t]*$")
 _HEADER_CELL_MAX = 64
-_MAX_COLUMNS = 512
+_MAX_COLUMNS = 4096  # wider rows are not tables (each row's cell list is bounded by this)
 _SEPARATORS = ("\t", ",", ";", "|")
 
 
@@ -357,13 +357,14 @@ def _literal_hint(names: list[str]) -> re.Pattern[str] | None:
 
 def columns(names: Iterable[str]) -> Kind:
     """A kind that redacts the cells of the columns whose header matches one of ``names`` (lowercase
-    globs; spaces, dots and dashes in a header count as underscores). Linear: each line is split once."""
+    globs; spaces, dots and dashes in a header count as underscores). Linear: a line is split once per
+    separator it is tried with, and every header cell is matched against all the globs in one regex."""
     lowered = [n.lower() for n in names]
-    globs = [re.compile(fnmatch.translate(n)) for n in lowered]
+    header_glob = re.compile("|".join(f"(?:{fnmatch.translate(n)})" for n in lowered)) if lowered else None
     hint = _literal_hint(lowered)
 
     def header(text: str, start: int, end: int) -> tuple[str, bool, int, list[int]] | None:
-        if end - start > LINE_MAX:
+        if header_glob is None:
             return None
         markdown = text.startswith("|", start)
         for sep in ("|",) if markdown else _SEPARATORS:
@@ -375,15 +376,14 @@ def columns(names: Iterable[str]) -> Kind:
             hits = [
                 j
                 for j, span in enumerate(cells)
-                if span[1] - span[0] <= _HEADER_CELL_MAX
-                and any(g.match(_header_name(text, span)) for g in globs)
+                if span[1] - span[0] <= _HEADER_CELL_MAX and header_glob.match(_header_name(text, span))
             ]
             if hits:
                 return sep, markdown, len(cells), hits
         return None
 
     def find(text: str) -> Iterator[Span]:
-        if hint is not None and hint.search(text) is None:
+        if header_glob is None or (hint is not None and hint.search(text) is None):
             return
         table: tuple[str, bool, int, list[int]] | None = None
         numbered = False  # the table came from read_file: its rows carry a line-number prefix too

@@ -228,6 +228,15 @@ def test_a_table_ends_at_a_blank_line_and_prose_is_left_alone() -> None:
     assert out.endswith("The mrn and dob columns, as discussed, matter.\nA1234567 again")
 
 
+def test_a_wide_export_keeps_its_column_redaction() -> None:
+    # 1,500 columns: a header far longer than the 8,192 characters a pack's own pattern sees at once.
+    header = ",".join(f"measurement_{i}" for i in range(1500)) + ",mrn"
+    row = ",".join("1.5" for _ in range(1500)) + ",A1234567"
+    out, counts = Redactor(table_columns=HEALTH_COLUMNS).text(f"{header}\n{row}\n{row}\n")
+    assert len(header) > 8192
+    assert "A1234567" not in out and counts == {"mrn": 2}
+
+
 def test_column_redaction_is_linear_on_hostile_tables() -> None:
     import time
 
@@ -242,6 +251,8 @@ def test_column_redaction_is_linear_on_hostile_tables() -> None:
         "mrn," + "a," * 200 + "\n" + ("b," * 199 + "\n") * 2000,  # every row ragged: the full split
         "mrn," + "a," * 200 + "\n" + ('"b",' * 200 + "\n") * 2000,  # every row quoted: the full split
         ("mrn," + "a," * 200 + "\n") * 2000,  # every line could be a header
+        ("mrn," * 50 + "\nx\n") * 4000,  # every other line is a header
+        ("mrn," * 4000 + "\nx\n") * 50,  # ... a very wide one
     ]
     for attack in attacks:
         t0 = time.perf_counter()
