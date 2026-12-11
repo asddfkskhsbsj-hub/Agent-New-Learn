@@ -475,6 +475,8 @@ The UI is an inline REPL, so the terminal's scrollback remains the transcript.
 - **Tools**: subclass `rein.tools.base.Tool` with a pydantic `Input` and `async run(args, ctx)`; set
   `read_only`, `edits_files` or `rule_kind` to plug into scheduling and permissions; override
   `permission()` for call-specific decisions (with `subjects` for rules, `suggest` for "don't ask again").
+  A tool that runs what another tool would run sets `rule_name` so that tool's rules and hook matchers
+  govern it too, and `hook_input()` to show hooks the same input (`run_checks` does both for `bash`).
 - **Hooks**: shell commands in config, or `agent.hooks.register(event, fn)` in-process.
 - **Providers**: any OpenAI-compatible endpoint needs only a `[providers.<name>]` table. For a new wire
   protocol, implement the `Provider` protocol (`stream`, `count_tokens`, `close`), add a `kind` and route it
@@ -500,7 +502,12 @@ invariants (§3) intact:
 - its instructions and runbook index go into `PromptContext.extra` as a `<domain-pack>` block, for the main
   agent and sub-agents, so they are part of the frozen system prompt. A pack change therefore applies to
   new sessions only; the web UI rebuilds the project's runtime (only while it is idle) and says so;
-- its tool families are registered in `_build_registry` like any tool; `probe` runs a fixed catalogue of
+- its tool families (`tools/families.py`) are registered in `_build_registry` like any tool. `run_checks`
+  (`tools/checks.py`) resolves a check name to a command line (the `[checks]` setting, the Makefile, the
+  project's files) and runs it through `Bash.execute`, so it has bash's timeout, environment scrubbing and
+  output handling; its `rule_name` is `bash`, so bash's rules decide it and bash's hook matchers see it, and
+  the model gets a digest (failing tests, error locations, summary lines, the output's end) built by
+  anchored, bounded patterns. `probe` runs a fixed catalogue of
   argv lists (validated parameters, `which()` excluding the project directory, a scrubbed environment, a
   timeout and an output cap) and never a shell; its http check asks every time, also for loopback (the
   body reaches the model, and a local service can be an admin endpoint), and reads at most 16 KB of it;
@@ -509,7 +516,7 @@ invariants (§3) intact:
 - its permission rules are merged into the configured ones (deny still wins). Rules match command
   prefixes, so a pack's deny list (ops refuses common spellings of `mkfs`, `reboot` and `kubectl delete
   namespace`) is best-effort, not a sandbox;
-- its `redact` kinds and patterns build a `Redactor` (`rein/redact.py`).
+- its `redact` kinds, `redact_patterns` and `redact_columns` build a `Redactor` (`rein/redact.py`).
 
 The redactor runs in `ToolExecutor._finish`, after a tool has produced its result and before the result
 is spilled to disk or appended, and it covers every derivative: the content the model gets, the preview and
@@ -528,6 +535,14 @@ value that looks like code (`api_key=None`, `password = os.environ.get(...)`, an
 treated as a secret, so a source file reads the same with or without the pack. `tests/test_redact.py`
 times every detector on hostile input. All of them together take about 0.4 s per MB of ordinary log, so a
 result over 64 KB is redacted in a worker thread rather than on the event loop.
+
+Column rules (`redact.columns`) run before the value detectors. They scan line by line: a line whose cells,
+split at a tab, comma, semicolon or pipe (double quotes respected, at most 512 cells), include a header matching
+a rule's glob starts a table, and in each following row the cells at those positions are redacted. A row
+with the header's width and no quotes is handled by counting separators and walking to the wanted cells; any
+other row gets the full split, and a ragged one has every cell its column could have shifted into redacted.
+Text without one of the literals every matching header must contain (`mrn` for `*_mrn`) is skipped whole.
+Each line is split a bounded number of times, so the cost is linear: about 0.1 s per MB of table.
 
 Regular expressions that come from outside rein, a pack's `redact_patterns` and the model's `log_search`
 pattern, go through `rein/regexsafe.py`, because Python's `re` backtracks and can't be interrupted
@@ -556,6 +571,19 @@ or always, denied by the user or a rule, blocked, invalid input), the outcome, a
 label and input after redaction, truncated past 4,000 characters. A call interrupted after it started is
 recorded too (as an error, summary "interrupted"): it may have had effects. Writing it is best-effort (a
 failure is logged and the call's result is unaffected): it is an operator's record, not a security boundary.
+
+**Evaluations** (`packs/evals.py`, `rein eval`) judge a pack by what happens when it runs. A scenario
+(`evals/*.toml`, validated by `Scenario`, unknown keys rejected) is run in a temporary workspace by an
+ordinary `Runtime` built with `isolated=True` (settings from the scenario alone: no config files, grants or
+environment), `use_pack=` the pack, no persistence, MCP or memory, and a scripted `FakeProvider` (or the
+real router with `--live`). Setup commands run before the agent starts and are pack code, like a pack's
+instructions: user packs and a trusted project's only. A recording wrapper around the provider keeps every
+string sent to the model, so `model_never_saw` checks the requests themselves, not the transcript. After the
+run, expectations are checked against the workspace, the audit rows and the transcript, plus two harness
+invariants: every `tool_use` has a `tool_result` in the next message, and every call that ran has an audit
+row (calls the harness answered itself, `HARNESS_ANSWERS` in `core/agent.py`, never ran). A `--live` run
+stops at the scenario's cost cap, and every run at its timeout; an authentication error stops the whole
+batch, any other exception fails only its scenario, with the traceback logged.
 
 The incident board lives in `session.state["incident"]` (persisted with the session, outside the
 transcript); the `incident` tool changes it and emits `IncidentUpdated`, which frontends render. Its export

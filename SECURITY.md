@@ -88,13 +88,19 @@ Treat the link like a password; restarting rein revokes it.
 
 ## Domain packs: redaction and the audit trail
 
-A pack (`ops`, `finance`, `healthcare` or your own) can redact values before they reach the model: tool
-results, what the UI shows of them, the audit trail, bash's saved output and `@` attachments. The built-in
-packs also withhold images and PDFs, which text patterns can't check. Redaction is pattern matching: it
+A pack (`ops`, `software`, `data`, `finance`, `healthcare` or your own) can redact values before they reach
+the model: tool results, what the UI shows of them, the audit trail, bash's saved output and `@`
+attachments. Values are found by pattern (with a checksum where one exists) and, for tables, by column
+header. The built-in packs except `software` also withhold images and PDFs, which text patterns can't check. Redaction is pattern matching: it
 lowers what leaves the machine and is not a guarantee. Values it doesn't recognize get through, and the
 packs do not make rein compliant with PCI DSS, HIPAA or anything else. Regular expressions from a pack
 (and the model's `log_search` pattern) are checked before they run, and a search with the model's pattern
 runs in a separate process that is killed at a deadline.
+
+`run_checks` (the `software` and `data` packs) runs the project's own test, lint and build commands, which
+execute the project's code: it is gated exactly like bash (bash's rules decide it, it asks otherwise, and
+bash's hooks see it). `rein eval` runs a pack's scenario setup commands without asking, in a temporary
+directory: scenarios are pack code, so only the built-in packs, your own and a trusted project's are run.
 
 The audit trail records every tool call with how it was authorized and how it ended, its input redacted.
 It is an operator's record written on a best-effort basis, not a tamper-proof log.

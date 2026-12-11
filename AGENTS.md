@@ -43,6 +43,10 @@ module per subject), design notes in `docs/ARCHITECTURE.md`, the security model 
 - Text for an FTS5 index, and its queries, go through `rein/storage/fts.py` (SQL: `rein_fts`), so
   Chinese, Japanese and Korean stay searchable; a change to it needs a migration that rebuilds the indexes.
 
+- A domain pack's claims are proven by its scenarios (`packs/builtin/<pack>/evals/*.toml`, run by
+  `rein eval` and by `tests/test_evals.py`): a pack change comes with a scenario that fails without it.
+  Tool families a pack can name are in `tools/families.py`.
+
 ## Conventions
 - Python 3.11+, type hints throughout, pydantic for tool inputs and config.
 - New tools: subclass `tools.base.Tool`, register them in `runtime._build_registry`, add tests.
