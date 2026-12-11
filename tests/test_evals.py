@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 from collections.abc import AsyncIterator
@@ -121,6 +122,23 @@ async def test_a_failing_setup_command_is_reported_and_nothing_runs(tmp_path: Pa
     assert result.stop == "error" and not result.passed
     assert result.error == "setup `echo broken >&2; exit 3` failed (exit 3): broken"
     assert result.checks == []
+
+
+@POSIX
+async def test_a_command_is_stopped_with_its_background_children(tmp_path: Path) -> None:
+    import time
+
+    from rein.packs.evals import _sh
+
+    # A child that keeps the output pipe open can't hang the run past the timeout...
+    t0 = time.monotonic()
+    code, out = await _sh("sleep 30 & echo started", tmp_path, timeout=0.5)
+    assert code == 124 and "timed out" in out and time.monotonic() - t0 < 5
+    # ...and one that doesn't is stopped when its command ends, instead of outliving the scenario.
+    code, out = await _sh("(sleep 0.5; touch late) >/dev/null 2>&1 & echo started", tmp_path, timeout=5)
+    assert (code, out) == (0, "started")
+    await asyncio.sleep(1.0)
+    assert not (tmp_path / "late").exists()
 
 
 class _Priced(FakeProvider):

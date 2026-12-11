@@ -349,26 +349,39 @@ def _env() -> dict[str, str]:
     return scrub_env(env, credentials=True)
 
 
-def _sh(command: str, cwd: Path, timeout: float = _COMMAND_TIMEOUT_S) -> tuple[int, str]:
-    """Run ``command`` with bash in ``cwd``: (exit code, the end of its output)."""
+async def _sh(command: str, cwd: Path, timeout: float = _COMMAND_TIMEOUT_S) -> tuple[int, str]:
+    """Run ``command`` with bash in ``cwd``: (exit code, the end of its output). It runs in a process
+    group of its own, killed whole on timeout or cancellation, so a background child (a server started
+    by a setup step) can neither outlive the scenario nor hold its output pipe open."""
+    from rein.procutil import group_kwargs, kill_tree
     from rein.tools.shell import find_bash
 
     bash = find_bash(None, cwd)
     if bash is None:
         return 127, "bash not found"
+    proc = await asyncio.create_subprocess_exec(
+        bash,
+        "-c",
+        command,
+        cwd=cwd,
+        env=_env(),
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+        **group_kwargs(),
+    )
     try:
-        p = subprocess.run(
-            [bash, "-c", command],
-            cwd=cwd,
-            env=_env(),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired:
-        return 124, f"timed out after {timeout:.0f}s"
-    out = (p.stdout + p.stderr).decode("utf-8", "replace").strip()
-    return p.returncode, "\n".join(out.splitlines()[-15:])
+        async with asyncio.timeout(timeout):
+            raw, _ = await proc.communicate()
+    except TimeoutError:
+        await kill_tree(proc, grace=0)
+        return 124, f"timed out after {timeout:.0f}s (a background process that keeps the output open counts)"
+    except BaseException:
+        await kill_tree(proc, grace=0)
+        raise
+    await kill_tree(proc, grace=0)  # what the command left running in the background
+    out = raw.decode("utf-8", "replace").strip()
+    return proc.returncode if proc.returncode is not None else -1, "\n".join(out.splitlines()[-15:])
 
 
 def _write(workspace: Path, files: dict[str, str]) -> None:
@@ -402,7 +415,7 @@ async def _prepare(spec: Scenario, workspace: Path) -> str | None:
     (workspace / ".rein").mkdir(parents=True)  # the project root is the workspace, whatever is above it
     _write(workspace, spec.files)
     for command in spec.setup:
-        code, out = await asyncio.to_thread(_sh, _substitute(command, workspace), workspace)
+        code, out = await _sh(_substitute(command, workspace), workspace)
         if code != 0:
             return f"setup `{command}` failed (exit {code}): {out}"
     if spec.git:
@@ -555,7 +568,7 @@ _ASKED = {"approved", "approved_always", "denied_by_user"}
 
 async def _evaluate(e: Expect, f: _Facts) -> tuple[bool, str]:
     if e.command is not None:
-        code, out = await asyncio.to_thread(_sh, _substitute(e.command, f.workspace), f.workspace)
+        code, out = await _sh(_substitute(e.command, f.workspace), f.workspace)
         return code == 0, f"exit {code}" + (f":\n{out}" if out else "")
     if e.file is not None:
         path = f.workspace / e.file
