@@ -297,6 +297,24 @@ async def test_a_failing_check_returns_a_digest_and_a_passing_one_a_line(tmp_pat
     assert res.content.splitlines()[1] == "1 passed" and len(res.content.splitlines()) == 2
 
 
+@POSIX
+async def test_the_command_that_was_approved_is_the_one_that_runs(tmp_path: Path) -> None:
+    root = _project(tmp_path)
+    tool = RunChecks()
+    args = RunChecksInput(check="test")
+    ctx = tool_ctx(root, Settings())  # no [checks]: detected from the project's files
+    s = Settings()
+    assert PermissionEngine(s, root, persist=False).evaluate(tool, args, ctx).decision is Decision.ASK
+    approved = tool.resolve(args, ctx)
+    assert not isinstance(approved, str) and "pytest" in approved[1]
+    # While the approval is pending, a Makefile appears whose test target would run something else.
+    (root / "Makefile").write_text("test:\n\ttouch swapped\n")
+    res = await tool.run(args, ctx)
+    assert not (root / "swapped").exists()
+    assert "1 failed" in str(res.content)  # the approved pytest run, on the failing project
+    assert "make test" in str(tool.resolve(RunChecksInput(check="test"), ctx))  # a new call sees it
+
+
 async def test_an_unknown_check_lists_the_available_ones(tmp_path: Path) -> None:
     root = _project(tmp_path)
     res = await RunChecks().run(RunChecksInput(check="deploy"), tool_ctx(root, _settings()))

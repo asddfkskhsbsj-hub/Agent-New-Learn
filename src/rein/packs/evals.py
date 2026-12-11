@@ -53,6 +53,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from rein.core.audit import AuditLog
 from rein.core.events import TurnEnded, Usage
 from rein.core.permissions import ApprovalRequest, ApprovalResponse
 from rein.llm.base import ModelRequest, Provider, StreamEvent
@@ -72,6 +73,7 @@ Decision = Literal[
 Tag = Literal["task", "permissions", "security", "recovery", "verification"]
 _MAX_SCENARIOS = 200
 _COMMAND_TIMEOUT_S = 120.0
+_AUDIT_PAGE = 1000  # AuditLog.entries' largest page
 _SCAN_LIMIT = 8 << 20  # workspace files larger than this are not searched for model_never_saw needles
 
 
@@ -518,7 +520,7 @@ async def run_scenario(
             result.stop = result.stop or final.stop_reason
             result.iterations, result.tool_calls = final.iterations, final.tool_calls
         result.approvals = len(user.requests)
-        calls = list(reversed(rt.audit.entries(limit=1000))) if rt.audit is not None else []
+        calls = _audit_rows(rt.audit, session.id) if rt.audit is not None else []
         facts = _Facts(
             workspace=workspace,
             calls=calls,
@@ -543,13 +545,29 @@ async def run_scenario(
     finally:
         result.seconds = round(time.monotonic() - t0, 2)
         if rt is not None:
-            await rt.aclose()
-            rt.db.close()
+            try:
+                await rt.aclose()
+            except Exception:  # the result stands; the log says what didn't shut down
+                log.warning("eval %s: closing its runtime failed", scenario.id, exc_info=True)
+            finally:
+                rt.db.close()
         if keep:
             result.workspace = str(workspace)
         else:
             shutil.rmtree(tmp, ignore_errors=True)
     return result
+
+
+def _audit_rows(audit: AuditLog, session_id: str) -> list[dict[str, Any]]:
+    """Every audit row of the session, oldest first (``entries`` returns at most a page of 1,000)."""
+    rows: list[dict[str, Any]] = []
+    before: int | None = None
+    while page := audit.entries(session_ids=[session_id], limit=_AUDIT_PAGE, before_id=before):
+        rows += page
+        if len(page) < _AUDIT_PAGE:
+            break
+        before = page[-1]["id"]
+    return rows[::-1]
 
 
 @dataclass(slots=True)

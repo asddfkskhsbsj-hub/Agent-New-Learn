@@ -141,6 +141,19 @@ async def test_a_command_is_stopped_with_its_background_children(tmp_path: Path)
     assert not (tmp_path / "late").exists()
 
 
+def test_the_invariants_see_every_audit_row_of_a_long_run() -> None:
+    from rein.core.audit import AuditLog
+    from rein.packs.evals import _audit_rows
+    from rein.storage.db import Database
+
+    audit = AuditLog(Database(":memory:"), "/p")
+    for i in range(2345):  # more than two pages
+        audit.record("s1", {"call_id": f"c{i}", "tool": "glob", "decision": "allowed"})
+    audit.record("s2", {"call_id": "other", "tool": "glob", "decision": "allowed"})
+    rows = _audit_rows(audit, "s1")
+    assert [r["call_id"] for r in rows] == [f"c{i}" for i in range(2345)]  # all of them, oldest first
+
+
 class _Priced(FakeProvider):
     """Prices each call the way the real providers do (the scripted provider reports no cost)."""
 

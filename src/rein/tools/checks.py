@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from rein.core.permissions import Decision, PermissionCheck
 from rein.tools.base import Tool, ToolContext, ToolResult, error
@@ -295,6 +295,9 @@ class RunChecksInput(BaseModel):
         "run part of a suite while iterating. Run the whole check before you call the work done.",
     )
     timeout: float | None = Field(None, description="Timeout in seconds (default 300, max 600).")
+    # What this call resolved to, the first time it was asked: the command the user approves is the one
+    # that runs, even if the project's files change while the approval is pending.
+    _resolved: tuple[CheckCommand, str] | str | None = PrivateAttr(None)
 
 
 class RunChecks(Tool):
@@ -314,7 +317,12 @@ class RunChecks(Tool):
         self._bash = Bash()
 
     def resolve(self, args: RunChecksInput, ctx: ToolContext) -> tuple[CheckCommand, str] | str:
-        """(the check, the command line) or why there is none."""
+        """(the check, the command line) or why there is none; worked out once per call."""
+        if args._resolved is None:
+            args._resolved = self._resolve(args, ctx)
+        return args._resolved
+
+    def _resolve(self, args: RunChecksInput, ctx: ToolContext) -> tuple[CheckCommand, str] | str:
         checks = project_checks(ctx.root, ctx.settings.checks)
         by_name = {c.name: c for c in checks}
         chosen = by_name.get(args.check.strip())
