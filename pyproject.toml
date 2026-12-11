@@ -32,10 +32,9 @@ dependencies = [
 
 [project.optional-dependencies]
 pdf = ["pypdf>=5"]
-voyage = ["voyageai>=0.3"]
 local-embeddings = ["fastembed>=0.5"]
 ann = ["usearch>=2.26,<3"]  # rag.vector_index = "ann": an HNSW vector index
-all = ["rein-agent[pdf,voyage,local-embeddings,ann]"]
+all = ["rein-agent[pdf,local-embeddings,ann]"]
 dev = [
   "pytest>=8", "pytest-asyncio>=0.24", "pexpect>=4.9", "pyte>=0.8", "ruff>=0.6", "mypy>=1.10",
   "usearch>=2.26,<3",  # (so the ann vector index is tested)

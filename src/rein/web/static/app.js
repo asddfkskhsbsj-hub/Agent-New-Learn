@@ -766,7 +766,7 @@
     const done = todos.filter((t) => t.status === "completed").length;
     const current = todos.find((t) => t.status === "in_progress");
     $("tasks-ring").style.setProperty("--p", String(done / todos.length));
-    $("tasks-label").textContent = current ? current.content : done === todos.length ? `All ${todos.length} tasks done` : `${done} of ${todos.length} tasks done`;
+    $("tasks-label").textContent = current ? current.active_form || current.content : done === todos.length ? `All ${todos.length} tasks done` : `${done} of ${todos.length} tasks done`;
     $("tasks-list").replaceChildren(...todos.map((t) => el("li", t.status || "pending", t.content || "")));
   }
 

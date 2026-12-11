@@ -43,7 +43,7 @@ rein -m deepseek-flash           # interactive session; or set REIN_MODEL=deepse
 `rein keys` shows which keys were found and where (masked). Without `-m`, rein uses `model.name` from the
 configuration (default `claude-opus-5-5`).
 
-Optional extras: `pip install -e ".[pdf]"` (PDF reading/indexing), `".[voyage]"`, `".[local-embeddings]"`
+Optional extras: `pip install -e ".[pdf]"` (PDF reading/indexing), `".[local-embeddings]"`
 (fastembed, offline embeddings), `".[dev]"` (tests and lint).
 
 ### The bundled demo

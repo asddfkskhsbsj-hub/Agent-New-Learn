@@ -185,6 +185,21 @@ def test_connects_and_an_allowed_command_runs(page: Any, serve: Any, project: Pa
     assert (project / "made.txt").exists()
 
 
+def test_the_task_label_shows_what_is_in_progress(page: Any, serve: Any) -> None:
+    todos = [
+        {"content": "Run the tests", "status": "completed"},
+        {"content": "Fix the parser", "status": "in_progress", "active_form": "Fixing the parser"},
+        {"content": "Update the docs", "status": "pending"},
+    ]
+    s = serve([[tool("todo_write", todos=todos)], [text("Working on it.")]])
+    page.goto(s.url)
+    send(page, "fix it")
+    page.wait_for_selector("text=Working on it.")
+    idle(page)
+    assert page.inner_text("#tasks-label") == "Fixing the parser"  # active_form, the model's own wording
+    assert page.locator("#tasks-list li").count() == 3
+
+
 def test_typing_while_asked_denies_with_your_words(page: Any, serve: Any, project: Path) -> None:
     s = serve([[tool("bash", command="rm -rf build")], [text("OK, keeping build/.")]])
     (project / "build").mkdir()
@@ -374,7 +389,14 @@ def test_views_library_artifacts_projects_and_plugins(page: Any, serve: Any, pro
     page.click('.side-nav [data-view="projects"]')
     page.wait_for_selector(f'.project-card:has-text("{project.name}")')
     page.click('.side-nav [data-view="plugins"]')
-    for title in ("Ops troubleshooting", "Finance analysis", "Healthcare data", "No domain pack"):
+    for title in (
+        "Ops troubleshooting",
+        "Software engineering",
+        "Data engineering and analytics",
+        "Financial data analysis",
+        "Healthcare data handling",
+        "No domain pack",
+    ):
         page.wait_for_selector(f'.pack-card:has-text("{title}")')
     page.click("#new-chat")
     page.wait_for_selector("#chat:not([hidden])")
