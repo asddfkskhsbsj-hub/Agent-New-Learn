@@ -45,11 +45,11 @@ from rein.rag.rerank import make_reranker
 from rein.redact import KINDS, Redactor
 from rein.storage.db import Database
 from rein.tools.base import Services, ToolRegistry
+from rein.tools.families import tool_families
 from rein.tools.fs import EditFile, Glob, Grep, ReadFile, WriteFile
 from rein.tools.knowledge import KnowledgeSearch
 from rein.tools.mcp import McpManager, load_mcp_specs
 from rein.tools.memory_tools import MemoryDelete, MemorySave, MemorySearch
-from rein.tools.ops import tool_families
 from rein.tools.planning import ExitPlanMode, TodoWrite
 from rein.tools.shell import Bash
 from rein.tools.task import SubagentRunner, Task
@@ -92,12 +92,15 @@ class Runtime:
         persist: bool = True,
         start_mcp: bool = True,
         credentials: Credentials | None = None,
+        isolated: bool = False,
     ) -> Runtime:
+        """``isolated``: settings from ``overrides`` alone, no config file or REIN_* variable (pack
+        evaluations, see :func:`rein.config.load_settings`); API keys still come from ``credentials``."""
         cwd = (cwd or Path.cwd()).resolve()
         root = find_project_root(cwd)
         trusted = trust.is_trusted(root)
         creds = credentials if credentials is not None else Credentials(root, trusted=trusted)
-        settings = load_settings(root, overrides, env=creds.get, trusted=trusted)
+        settings = load_settings(root, overrides, env=creds.get, trusted=trusted, isolated=isolated)
         pack = _choose_pack(root, settings, overrides, trusted=trusted)
         unknown = sorted(
             {k for k in [*settings.redact, *(pack.spec.redact if pack else [])] if k not in KINDS}
@@ -215,6 +218,10 @@ class Runtime:
 
     def resources(self) -> list[str]:
         s, lines = self.services, []
+        if self.registry.get("run_checks") is not None:
+            from rein.tools.checks import describe_checks
+
+            lines += describe_checks(self.root, self.settings.checks)
         if s.knowledge is not None:
             st = s.knowledge.stats()
             paths = ", ".join(self.settings.rag.paths) or "(indexed paths)"

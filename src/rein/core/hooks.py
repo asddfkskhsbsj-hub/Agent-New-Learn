@@ -96,12 +96,22 @@ class HookManager:
     def has(self, event: str) -> bool:
         return any(h.event == event for h in self._hooks)
 
-    async def run(self, event: str, payload: dict[str, Any], tool_name: str | None = None) -> HookResult:
+    async def run(
+        self,
+        event: str,
+        payload: dict[str, Any],
+        tool_name: str | None = None,
+        *,
+        also_matches: str | None = None,
+    ) -> HookResult:
+        """``also_matches``: a second name the matcher is tried on (a tool's ``rule_name``: a hook that
+        guards ``bash`` also sees the commands run_checks runs)."""
         result = HookResult()
+        names = [n for n in (tool_name, also_matches) if n]
         for h in self._hooks:
             if h.event != event:
                 continue
-            if h.matcher is not None and not (tool_name and h.matcher.search(tool_name)):
+            if h.matcher is not None and not any(h.matcher.search(n) for n in names):
                 continue
             body = {"hook_event_name": event, "session_id": self.session_id, "cwd": str(self.root), **payload}
             try:

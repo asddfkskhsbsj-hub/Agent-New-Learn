@@ -33,6 +33,7 @@ import re
 import shlex
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -72,6 +73,18 @@ __all__ = [
     "suggest_rule",
     "wrap_command",
 ]
+
+
+@dataclass(slots=True)
+class Execution:
+    """What running a command produced (see :meth:`Bash.execute`)."""
+
+    output: str  # head and tail of stdout+stderr, with a pointer to the full log when it was cut
+    code: int | None
+    timed_out: bool
+    timeout: float
+    seconds: float
+    cwd: Path  # the working directory it started in
 
 
 class BashInput(BaseModel):
@@ -145,6 +158,31 @@ class Bash(Tool):
         return f"bash({c[:100] + '…' if len(c) > 100 else c})"
 
     async def run(self, args: BashInput, ctx: ToolContext) -> ToolResult:
+        ran = await self.execute(args, ctx)
+        if isinstance(ran, ToolResult):  # it could not start
+            return ran
+        output, code, timeout = ran.output, ran.code, ran.timeout
+        parts = [output if output.strip() else "(no output)"]
+        if ran.timed_out:
+            parts.append(f"[Command timed out after {timeout:.0f}s and was terminated.]")
+        elif code not in (0, None):
+            parts.append(f"Exit code: {code}")
+        if ctx.cwd != ran.cwd:
+            parts.append(f"[Working directory is now {ctx.cwd}]")
+        last = [ln for ln in output.strip().splitlines() if ln.strip()]
+        if ran.timed_out:
+            summary = f"timed out after {timeout:.0f}s"
+        elif code:
+            summary = f"exit {code}" + (f" · {last[-1][:80]}" if last else "")
+        else:
+            summary = f"{len(last)} line{'s' if len(last) != 1 else ''} of output · {ran.seconds:.1f}s"
+        return ToolResult(
+            "\n".join(parts), is_error=ran.timed_out, summary=summary, preview="\n".join(last[-5:])
+        )
+
+    async def execute(self, args: BashInput, ctx: ToolContext) -> Execution | ToolResult:
+        """Run the command (no permission check: the executor did that): its captured output and exit
+        status, or an error result when it could not start."""
         cfg = ctx.settings.shell
         timeout = min(args.timeout or cfg.timeout_s, cfg.max_timeout_s)
         cwd = ctx.cwd if ctx.cwd.is_dir() else ctx.root
@@ -219,25 +257,7 @@ class Bash(Tool):
             new_cwd = _read_marker(marker)
         if new_cwd and new_cwd.is_dir():
             ctx.cwd = new_cwd
-        output = capture.render()
-        code = proc.returncode
-        parts = [output if output.strip() else "(no output)"]
-        if timed_out:
-            parts.append(f"[Command timed out after {timeout:.0f}s and was terminated.]")
-        elif code not in (0, None):
-            parts.append(f"Exit code: {code}")
-        if ctx.cwd != cwd:
-            parts.append(f"[Working directory is now {ctx.cwd}]")
-        last = [ln for ln in output.strip().splitlines() if ln.strip()]
-        if timed_out:
-            summary = f"timed out after {timeout:.0f}s"
-        elif code:
-            summary = f"exit {code}" + (f" · {last[-1][:80]}" if last else "")
-        else:
-            summary = (
-                f"{len(last)} line{'s' if len(last) != 1 else ''} of output · {time.monotonic() - t0:.1f}s"
-            )
-        return ToolResult("\n".join(parts), is_error=timed_out, summary=summary, preview="\n".join(last[-5:]))
+        return Execution(capture.render(), proc.returncode, timed_out, timeout, time.monotonic() - t0, cwd)
 
 
 def _redact_file(path: Path, redactor: Any) -> None:

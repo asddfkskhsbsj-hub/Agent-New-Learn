@@ -717,15 +717,3 @@ def _tail_lines(path: Path) -> list[str]:
             if size > READ_TAIL:
                 data = data.split(b"\n", 1)[-1]  # drop the partial first line
     return data.decode("utf-8", "replace").splitlines()
-
-
-def tool_families(families: list[str]) -> list[Tool]:
-    from rein.tools.incident import Incident, Runbooks
-
-    made: dict[str, Tool] = {
-        "probe": Probe(),
-        "log_search": LogSearch(),
-        "incident": Incident(),
-        "runbook": Runbooks(),
-    }
-    return [made[f] for f in dict.fromkeys(families) if f in made]

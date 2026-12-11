@@ -257,6 +257,19 @@ class Settings(_Model):
     pack: str | None = None
     # Redaction kinds applied to tool results and attachments, on top of the pack's (rein.redact.KINDS).
     redact: list[str] = Field(default_factory=list)
+    # ``[checks]``: the project's verification commands by name (test = "pytest -q"), for the run_checks
+    # tool; they take precedence over the ones rein detects (rein.tools.checks).
+    checks: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("checks")
+    @classmethod
+    def _check_names(cls, v: dict[str, str]) -> dict[str, str]:
+        for name, command in v.items():
+            if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", name):
+                raise ValueError(f"check name {name!r}: lowercase letters, digits, - and _ (at most 32)")
+            if not command.strip():
+                raise ValueError(f"check {name!r} has an empty command")
+        return v
 
 
 class ConfigError(Exception):
@@ -333,18 +346,24 @@ def load_settings(
     *,
     env: Lookup | None = None,
     trusted: bool | None = None,
+    isolated: bool = False,
 ) -> Settings:
     """``env`` resolves environment variables (default: ``os.environ``; the runtime passes
     :meth:`rein.credentials.Credentials.get` so ``.env`` files count too). The project's own files
-    apply only when it is ``trusted`` (default: as recorded by :mod:`rein.trust`)."""
+    apply only when it is ``trusted`` (default: as recorded by :mod:`rein.trust`).
+
+    ``isolated``: built-in defaults and ``overrides`` only; no config file, REIN_* variable or saved
+    grant. Pack evaluations use it so a scenario measures the same thing on every machine (your
+    ``permissions.mode = "bypass"`` or one of your hooks must not change the outcome)."""
     if trusted is None:
         trusted = trust.is_trusted(project_root)
     data: dict[str, Any] = {}
-    for f in config_files(project_root) if trusted else config_files(project_root)[:1]:
-        data = _merge(data, _read_toml(f))
-    data = _merge(data, _env_layer(env or os.environ.get))
-    if trusted:
-        data = _merge(data, _granted_permissions(project_root))
+    if not isolated:
+        for f in config_files(project_root) if trusted else config_files(project_root)[:1]:
+            data = _merge(data, _read_toml(f))
+        data = _merge(data, _env_layer(env or os.environ.get))
+        if trusted:
+            data = _merge(data, _granted_permissions(project_root))
     if overrides:
         data = _merge(data, overrides)
     try:

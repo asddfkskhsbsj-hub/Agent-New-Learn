@@ -122,6 +122,9 @@ class Tool:
     Input: ClassVar[type[BaseModel]]
     read_only: ClassVar[bool] = False
     rule_kind: ClassVar[str] = "literal"  # how rule patterns match: command | path | domain | literal
+    # Rules written for another tool that also govern this one: run_checks runs shell commands, so
+    # `bash(...)` allow and deny rules apply to it exactly as to bash (its own name works too).
+    rule_name: ClassVar[str | None] = None
     edits_files: ClassVar[bool] = False
     plan_safe: ClassVar[bool] = False  # usable in plan mode even though not read-only
 
@@ -147,6 +150,10 @@ class Tool:
         from rein.core.permissions import Decision, PermissionCheck
 
         return PermissionCheck(Decision.ALLOW if self.read_only else Decision.ASK)
+
+    def hook_input(self, args: Any, raw: Any, ctx: ToolContext) -> Any:
+        """The ``tool_input`` Pre/PostToolUse hooks see (default: the model's input as sent)."""
+        return raw
 
     def label(self, args: Any) -> str:
         first = next(iter(args.model_dump(exclude_none=True).values()), "")

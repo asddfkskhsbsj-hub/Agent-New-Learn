@@ -28,12 +28,12 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from rein import textio
 from rein.paths import is_within, rein_home
+from rein.tools.families import ToolFamily
 
 log = logging.getLogger(__name__)
 
 BUILTIN_DIR = Path(__file__).parent / "builtin"
 NAME = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
-ToolFamily = Literal["probe", "log_search", "incident", "runbook"]
 Origin = Literal["builtin", "user", "project"]
 _MAX_TEXT = 40_000
 

@@ -181,13 +181,13 @@ class PermissionEngine:
         check = tool.permission(args, ctx)
         kind, subjects = tool.rule_kind, check.subjects
         deny_subjects = check.deny_subjects if check.deny_subjects is not None else subjects
+        names = (tool.name, tool.rule_name) if tool.rule_name else (tool.name,)
+
+        def matches(r: Rule, subject: str | None) -> bool:
+            return any(r.matches(n, kind, subject, self.root) for n in names)
 
         for r in self.deny:
-            hit = (
-                r.matches(tool.name, kind, None, self.root)
-                if not deny_subjects
-                else any(r.matches(tool.name, kind, s, self.root) for s in deny_subjects)
-            )
+            hit = matches(r, None) if not deny_subjects else any(matches(r, s) for s in deny_subjects)
             if hit:
                 return PermissionCheck(Decision.DENY, reason=f"Denied by permission rule `{r.raw}`.")
         if check.decision is Decision.DENY:
@@ -202,9 +202,9 @@ class PermissionEngine:
         if self.mode == "bypass" or check.decision is Decision.ALLOW:
             return PermissionCheck(Decision.ALLOW, subjects=subjects)
         if subjects:
-            if all(any(r.matches(tool.name, kind, s, self.root) for r in self.allow) for s in subjects):
+            if all(any(matches(r, s) for r in self.allow) for s in subjects):
                 return PermissionCheck(Decision.ALLOW, subjects=subjects)
-        elif any(r.matches(tool.name, kind, None, self.root) for r in self.allow):
+        elif any(matches(r, None) for r in self.allow):
             return PermissionCheck(Decision.ALLOW)
         if self.mode == "accept-edits" and tool.edits_files and check.warning is None:
             return PermissionCheck(Decision.ALLOW, subjects=subjects)

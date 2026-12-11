@@ -150,11 +150,12 @@ class ToolExecutor:
                 "PostToolUse",
                 {
                     "tool_name": name,
-                    "tool_input": raw,
+                    "tool_input": tool.hook_input(args, raw, ctx),
                     "tool_response": _as_text(res.content)[:20_000],
                     "is_error": res.is_error,
                 },
                 tool_name=name,
+                also_matches=tool.rule_name,
             )
             extra = [*hr.context, *([f"[hook] {hr.reason}"] if hr.blocked else [])]
             feedback = "\n".join(f"<hook-feedback>{x}</hook-feedback>" for x in extra)
@@ -175,7 +176,10 @@ class ToolExecutor:
             return error(check.reason or "Not permitted.", summary="denied"), "denied", check.reason or ""
         if self.hooks.has("PreToolUse"):
             hr = await self.hooks.run(
-                "PreToolUse", {"tool_name": tool.name, "tool_input": raw}, tool_name=tool.name
+                "PreToolUse",
+                {"tool_name": tool.name, "tool_input": tool.hook_input(args, raw, ctx)},
+                tool_name=tool.name,
+                also_matches=tool.rule_name,
             )
             if hr.blocked:
                 msg = f"Blocked by a PreToolUse hook: {hr.reason}"
