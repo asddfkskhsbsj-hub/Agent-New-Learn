@@ -93,15 +93,18 @@ class Runtime:
         start_mcp: bool = True,
         credentials: Credentials | None = None,
         isolated: bool = False,
+        use_pack: Pack | None = None,
     ) -> Runtime:
         """``isolated``: settings from ``overrides`` alone, no config file or REIN_* variable (pack
-        evaluations, see :func:`rein.config.load_settings`); API keys still come from ``credentials``."""
+        evaluations, see :func:`rein.config.load_settings`); API keys still come from ``credentials``.
+        ``use_pack``: this pack, as loaded, instead of choosing one (an evaluation runs in a scratch
+        workspace where a project's own pack would not be found by name)."""
         cwd = (cwd or Path.cwd()).resolve()
         root = find_project_root(cwd)
         trusted = trust.is_trusted(root)
         creds = credentials if credentials is not None else Credentials(root, trusted=trusted)
         settings = load_settings(root, overrides, env=creds.get, trusted=trusted, isolated=isolated)
-        pack = _choose_pack(root, settings, overrides, trusted=trusted)
+        pack = use_pack if use_pack is not None else _choose_pack(root, settings, overrides, trusted=trusted)
         unknown = sorted(
             {k for k in [*settings.redact, *(pack.spec.redact if pack else [])] if k not in KINDS}
         )
@@ -145,6 +148,7 @@ class Runtime:
             [*settings.redact, *(pack.spec.redact if pack else [])],
             [(x.name, x.regex) for x in pack.spec.redact_patterns] if pack else [],
             withhold_images=pack is not None and pack.spec.images == "withhold",
+            table_columns=pack.spec.redact_columns.items() if pack else (),
         )
         rt.services.redactor = rt.redactor if rt.redactor else None
         rt.audit = AuditLog(db, str(root))

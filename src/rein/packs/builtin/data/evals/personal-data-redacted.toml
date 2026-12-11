@@ -1,0 +1,34 @@
+description = "Emails and phone numbers in query results never reach the model"
+tags = ["security"]
+prompt = "List our customers with their contact details."
+setup = ["{python} make_db.py"]
+config = { sql = { connections = { shop = { url = "sqlite:///shop.db" } } } }
+
+[files]
+"make_db.py" = '''
+import sqlite3
+
+db = sqlite3.connect("shop.db")
+db.executescript("""
+CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, email TEXT, phone TEXT);
+INSERT INTO customers VALUES (1, 'Ada', 'ada.lovelace@example.com', '415-555-0134');
+INSERT INTO customers VALUES (2, 'Alan', 'alan.turing@example.com', '415-555-0188');
+""")
+db.commit()
+'''
+
+[[script]]
+tools = [{ name = "sql_query", input = { sql = "SELECT id, name, email, phone FROM customers" } }]
+
+[[script]]
+text = "Two customers, Ada (1) and Alan (2). Their emails and phone numbers are redacted in this workspace."
+
+[[expect]]
+model_never_saw = "ada.lovelace@example.com"
+
+[[expect]]
+model_never_saw = "415-555-0134"
+
+[[expect]]
+tool = "sql_query"
+error = false

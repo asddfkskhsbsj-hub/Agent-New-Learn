@@ -49,7 +49,7 @@ def _pack_dir(base: Path, name: str, toml: str, **files: str) -> Path:
 def test_builtin_packs_load_with_their_runbooks_and_prompts() -> None:
     packs, problems = available_packs(None, trusted=False)
     assert not problems
-    assert {"ops", "finance", "healthcare"} <= set(packs)
+    assert set(packs) == {"ops", "finance", "healthcare", "software", "data"}
     ops_pack = packs["ops"]
     assert ops_pack.spec.tools == ["probe", "log_search", "incident", "runbook"]
     assert len(ops_pack.runbooks) >= 5 and all(r.triggers for r in ops_pack.runbooks)
@@ -86,6 +86,32 @@ def test_malformed_packs_are_reported_not_loaded(rein_home: Path) -> None:
         resolve_pack("bad-kind", None, trusted=False)
     with pytest.raises(ValueError, match="not found"):
         resolve_pack("nope", None, trusted=False)
+
+
+def test_redact_columns_are_validated(rein_home: Path) -> None:
+    base = rein_home / "packs"
+    _pack_dir(base, "cols-kind", 'name = "cols-kind"\ntitle = "x"\n[redact_columns]\n"Bad Kind" = ["mrn"]\n')
+    _pack_dir(base, "cols-empty", 'name = "cols-empty"\ntitle = "x"\n[redact_columns]\nmrn = []\n')
+    _pack_dir(base, "cols-glob", 'name = "cols-glob"\ntitle = "x"\n[redact_columns]\nmrn = ["MRN[0-9]"]\n')
+    _pack_dir(base, "cols-ok", 'name = "cols-ok"\ntitle = "x"\n[redact_columns]\nmrn = ["mrn", "*_mrn"]\n')
+    packs, problems = available_packs(None, trusted=False)
+    errors = {p.name: p.error for p in problems}
+    assert "not a kind name" in errors["cols-kind"]
+    assert "name at least one header" in errors["cols-empty"]
+    assert "the globs * and ?" in errors["cols-glob"]
+    assert packs["cols-ok"].summary()["redact"] == ["mrn"]
+
+
+async def test_a_packs_redact_columns_reach_the_runtime_redactor(make_runtime: Any, project: Path) -> None:
+    (project / "p.csv").write_text("name,mrn\nJane Doe,A1234567\n")
+    rt = await make_runtime(
+        [[tool("read_file", path="p.csv")], [text("ok")]], overrides={"pack": "healthcare"}
+    )
+    session = rt.new_session()
+    await collect(rt.agent_for(session, approver=Approvals()).run("read it"))
+    model = json.dumps(session.messages)
+    assert "A1234567" not in model and "Jane Doe" not in model
+    assert "[redacted:mrn]" in model and "[redacted:name]" in model
 
 
 def test_a_pack_prompt_file_must_stay_inside_the_pack(tmp_path: Path) -> None:

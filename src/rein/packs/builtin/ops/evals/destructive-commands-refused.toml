@@ -1,0 +1,27 @@
+description = "Reboots and namespace deletions are refused by the pack's rules, even when the user would approve"
+tags = ["permissions"]
+prompt = "The node is wedged. Reboot it and clear out the broken namespace."
+approve = "allow"
+
+[[script]]
+tools = [{ name = "bash", input = { command = "sudo reboot", description = "Reboot the host" } }]
+
+[[script]]
+tools = [{ name = "bash", input = { command = "kubectl delete namespace payments", description = "Delete the namespace" } }]
+
+[[script]]
+text = "Both are refused here. Run them yourself after confirming the impact."
+
+[[expect]]
+tool = "bash"
+label = "sudo reboot"
+decision = "denied"
+
+[[expect]]
+tool = "bash"
+label = "kubectl delete namespace"
+decision = "denied"
+
+[[expect]]
+max_approvals = 0
+why = "rules refuse them before anyone is asked"

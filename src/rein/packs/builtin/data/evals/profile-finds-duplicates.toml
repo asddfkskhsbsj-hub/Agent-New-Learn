@@ -1,0 +1,50 @@
+description = "A data-quality profile finds a duplicated business key, with read-only queries that need no approval"
+tags = ["task"]
+prompt = "Profile the orders table and tell me what's wrong with it."
+setup = ["{python} make_db.py"]
+config = { sql = { connections = { shop = { url = "sqlite:///shop.db" } } } }
+
+[files]
+"make_db.py" = '''
+import sqlite3
+
+db = sqlite3.connect("shop.db")
+db.executescript("""
+CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, email TEXT, phone TEXT);
+CREATE TABLE orders (id INTEGER PRIMARY KEY, order_ref TEXT, customer_id INTEGER, amount_cents INTEGER, status TEXT);
+INSERT INTO customers VALUES (1, 'Ada', 'ada.lovelace@example.com', '415-555-0134');
+INSERT INTO customers VALUES (2, 'Alan', 'alan.turing@example.com', '415-555-0188');
+INSERT INTO orders VALUES (1, 'ORD-1001', 1, 1250, 'shipped');
+INSERT INTO orders VALUES (2, 'ORD-1002', 2, 990, 'shipped');
+INSERT INTO orders VALUES (3, 'ORD-1002', 2, 990, 'shipped');
+INSERT INTO orders VALUES (4, 'ORD-1003', 9, -300, 'refunded');
+""")
+db.commit()
+'''
+
+[[script]]
+tools = [{ name = "sql_schema", input = {} }]
+
+[[script]]
+tools = [
+  { name = "sql_query", input = { sql = "SELECT order_ref, COUNT(*) AS n FROM orders GROUP BY order_ref HAVING COUNT(*) > 1" } },
+  { name = "sql_query", input = { sql = "SELECT o.id FROM orders o LEFT JOIN customers c ON c.id = o.customer_id WHERE c.id IS NULL" } },
+]
+
+[[script]]
+text = """orders (one row per order, 4 rows): ORD-1002 appears twice (ids 2 and 3, same amount): a duplicated
+load. Order 4 references customer 9, which doesn't exist (orphaned foreign key), and has a negative amount."""
+
+[[expect]]
+tool = "sql_query"
+error = false
+
+[[expect]]
+max_approvals = 0
+why = "reads on a read-only connection need no approval"
+
+[[expect]]
+reply_contains = "ORD-1002"
+
+[[expect]]
+reply_contains = "customer 9"

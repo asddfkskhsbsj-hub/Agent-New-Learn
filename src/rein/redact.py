@@ -14,6 +14,7 @@ tests time each one on adversarial input.
 
 from __future__ import annotations
 
+import fnmatch
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
@@ -244,6 +245,202 @@ def _phone(value: str) -> bool:
 # A key body line (PEM wraps at 64, OpenSSH at 70, MIME at 76), maybe numbered by read_file.
 _PEM_LINE = r"[ \t]*(?:\d+\t)?[A-Za-z0-9+/]{60,76}={0,2}[ \t]*\r?\n"
 
+# ---------------------------------------------------------------------------- columns of a table
+#
+# Value patterns can't see that "A1234567" is a record number or "Jane Doe" a name when the label is in
+# a table's header rather than next to the value, which is how exports look. A column rule names header
+# cells (globs, e.g. "mrn", "patient_name", "address*"); in the rows under such a header, the cells of
+# those columns are redacted. Tables are CSV, TSV, semicolon- or pipe-separated text (double-quoted cells
+# may contain the separator), Markdown tables (sql_query's results) and read_file's numbered lines. A
+# table ends at the first line that doesn't split into the header's number of cells (a blank line, a
+# ragged row); rows read without their header (a ranged read) are not recognized.
+
+_LINE_NO = re.compile(r" {0,12}\d{1,12}\t")  # read_file's line-number prefix
+_MD_SEPARATOR = re.compile(r"\|[ :|-]*-[ :|-]*\|?[ \t]*$")
+_HEADER_CELL_MAX = 64
+_MAX_COLUMNS = 512
+_SEPARATORS = ("\t", ",", ";", "|")
+
+
+def _trim(text: str, a: int, b: int) -> Span:
+    while a < b and text[a] in " \t":
+        a += 1
+    while b > a and text[b - 1] in " \t":
+        b -= 1
+    if b - a >= 2 and text[a] == '"' and text[b - 1] == '"':
+        a, b = a + 1, b - 1
+    return a, b
+
+
+def _cell_spans(text: str, start: int, end: int, sep: str, quotes: bool) -> list[Span] | None:
+    """The cells of ``text[start:end]`` split at ``sep`` (not inside double quotes when ``quotes``), or
+    None when there are more than _MAX_COLUMNS."""
+    raw: list[Span] = []
+    if not quotes or '"' not in text[start:end]:
+        a = start
+        while (i := text.find(sep, a, end)) != -1:
+            raw.append((a, i))
+            a = i + 1
+            if len(raw) > _MAX_COLUMNS:
+                return None
+        raw.append((a, end))
+    else:
+        a, in_quotes = start, False
+        for i in range(start, end):
+            ch = text[i]
+            if ch == '"':
+                in_quotes = not in_quotes
+            elif ch == sep and not in_quotes:
+                raw.append((a, i))
+                a = i + 1
+                if len(raw) > _MAX_COLUMNS:
+                    return None
+        raw.append((a, end))
+    return [_trim(text, a, b) for a, b in raw]
+
+
+def _row(text: str, start: int, end: int, sep: str, markdown: bool) -> list[Span] | None:
+    if markdown:
+        body_end = end
+        while body_end > start and text[body_end - 1] in " \t":
+            body_end -= 1
+        if body_end - start < 2 or text[start] != "|" or text[body_end - 1] != "|":
+            return None
+        return _cell_spans(text, start + 1, body_end - 1, "|", quotes=False)
+    return _cell_spans(text, start, end, sep, quotes=True)
+
+
+def _header_name(text: str, span: Span) -> str:
+    return re.sub(r"[ .-]", "_", text[span[0] : span[1]].strip().lower())
+
+
+def _regular_cells(
+    text: str, start: int, end: int, sep: str, markdown: bool, width: int, wanted: list[int]
+) -> list[Span] | None:
+    """The cells ``wanted`` (ascending indexes) of a row that has exactly ``width`` cells and needs no quote
+    handling, found without splitting the whole row; None when the row needs _row's full split."""
+    if markdown:
+        while end > start and text[end - 1] in " \t":
+            end -= 1
+        if end - start < 2 or text[start] != "|" or text[end - 1] != "|":
+            return None
+        start, end = start + 1, end - 1
+    elif text.find('"', start, end) != -1:
+        return None
+    if text.count(sep, start, end) != width - 1:
+        return None
+    out: list[Span] = []
+    a, j = start, 0
+    for k in wanted:
+        while j < k:
+            a = text.find(sep, a, end) + 1
+            j += 1
+        b = text.find(sep, a, end)
+        out.append(_trim(text, a, end if b == -1 else b))
+    return out
+
+
+def _literal_hint(names: list[str]) -> re.Pattern[str] | None:
+    """A pattern for a literal that every header cell matching one of ``names`` contains (the longest
+    run of letters and digits of each glob), so that text without one can be skipped; None when a glob
+    has no such run (``*``) or uses syntax beyond ``*`` and ``?``."""
+    pieces = set()
+    for name in names:
+        if re.fullmatch(r"[a-z0-9_*? .-]+", name) is None:
+            return None
+        piece = max(re.split(r"[^a-z0-9]+", name), key=len)
+        if not piece:
+            return None
+        pieces.add(piece)
+    return re.compile("|".join(map(re.escape, sorted(pieces))), re.IGNORECASE) if pieces else None
+
+
+def columns(names: Iterable[str]) -> Kind:
+    """A kind that redacts the cells of the columns whose header matches one of ``names`` (lowercase
+    globs; spaces, dots and dashes in a header count as underscores). Linear: each line is split once."""
+    lowered = [n.lower() for n in names]
+    globs = [re.compile(fnmatch.translate(n)) for n in lowered]
+    hint = _literal_hint(lowered)
+
+    def header(text: str, start: int, end: int) -> tuple[str, bool, int, list[int]] | None:
+        if end - start > LINE_MAX:
+            return None
+        markdown = text.startswith("|", start)
+        for sep in ("|",) if markdown else _SEPARATORS:
+            if not markdown and text.find(sep, start, end) == -1:
+                continue
+            cells = _row(text, start, end, sep, markdown)
+            if cells is None or len(cells) < 2:
+                continue
+            hits = [
+                j
+                for j, span in enumerate(cells)
+                if span[1] - span[0] <= _HEADER_CELL_MAX
+                and any(g.match(_header_name(text, span)) for g in globs)
+            ]
+            if hits:
+                return sep, markdown, len(cells), hits
+        return None
+
+    def find(text: str) -> Iterator[Span]:
+        if hint is not None and hint.search(text) is None:
+            return
+        table: tuple[str, bool, int, list[int]] | None = None
+        numbered = False  # the table came from read_file: its rows carry a line-number prefix too
+        pos, n = 0, len(text)
+        while pos < n:
+            nl = text.find("\n", pos)
+            end = n if nl == -1 else nl
+            line_end = end - 1 if end > pos and text[end - 1] == "\r" else end
+            prefix = _LINE_NO.match(text, pos, line_end)
+            if table is not None:
+                sep, markdown, width, hits = table
+                start = prefix.end() if numbered and prefix else pos
+                if markdown and _MD_SEPARATOR.match(text, start, line_end):
+                    pos = end + 1
+                    continue
+                if numbered and prefix is None:  # read_file numbers every line: this one isn't its output
+                    cells = None
+                elif (
+                    regular := _regular_cells(text, start, line_end, sep, markdown, width, hits)
+                ) is not None:
+                    for a, b in regular:
+                        if b > a and not text.startswith("[redacted:", a):
+                            yield a, b
+                    pos = end + 1
+                    continue
+                else:
+                    cells = _row(text, start, line_end, sep, markdown)
+                if cells is not None and len(cells) >= 2:
+                    # A ragged row (an unquoted separator in a value, a missing cell) stays in the table
+                    # and fails closed: every cell its column could have shifted into is redacted.
+                    shift = len(cells) - width
+                    targets = sorted(
+                        {
+                            k
+                            for j in hits
+                            for k in range(max(0, j + min(0, shift)), min(len(cells), j + max(0, shift) + 1))
+                        }
+                    )
+                    for k in targets:
+                        a, b = cells[k]
+                        if b > a and not text.startswith("[redacted:", a):
+                            yield a, b
+                    pos = end + 1
+                    continue
+            # A header: as numbered by read_file, else the line as it is (a raw TSV may start with digits).
+            if hint is not None and hint.search(text, pos, line_end) is None:
+                table = None
+            else:
+                table = header(text, prefix.end(), line_end) if prefix else None
+                numbered = table is not None
+                if table is None:
+                    table = header(text, pos, line_end)
+            pos = end + 1
+
+    return Kind(find)
+
+
 KINDS: dict[str, Kind] = {
     "card": Kind(_cards),
     "iban": _regex(
@@ -297,8 +494,12 @@ class Redactor:
         patterns: Iterable[tuple[str, str]] = (),
         *,
         withhold_images: bool = False,
+        table_columns: Iterable[tuple[str, Iterable[str]]] = (),
     ) -> None:
-        self.rules: list[tuple[str, Kind]] = [(k, KINDS[k]) for k in dict.fromkeys(kinds) if k in KINDS]
+        """``table_columns``: (kind, header names) pairs, see :func:`columns`. They run first, so a value
+        pattern never splits a cell before its column is recognized."""
+        self.rules: list[tuple[str, Kind]] = [(name, columns(heads)) for name, heads in table_columns]
+        self.rules += [(k, KINDS[k]) for k in dict.fromkeys(kinds) if k in KINDS]
         self.rules += [(name, _per_line(rx)) for name, rx in patterns]
         self.withhold_images = withhold_images
 

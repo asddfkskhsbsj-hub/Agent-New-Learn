@@ -1,6 +1,6 @@
 name = "healthcare"
-title = "Healthcare data"
-description = "Work with clinical and patient data under minimum-necessary rules: SSNs, record numbers, birth dates, phone numbers and emails in tool results and attachments are redacted by pattern, and images are withheld."
+title = "Healthcare data handling"
+description = "Analyse and de-identify clinical data exports under minimum-necessary rules. Record numbers, birth dates, names and addresses in table columns, and SSNs, emails and phone numbers anywhere, are redacted; images are withheld. A safety net for data handling, not HIPAA de-identification and not clinical advice."
 tools = ["runbook"]
 redact = ["ssn", "email", "phone", "secrets", "assignments"]
 redact_attachments = true
@@ -19,6 +19,14 @@ regex = '''(?i)(?<![A-Za-z0-9])(?:[a-z_]{0,20}mrn|medical[ _]record(?:[ _](?:num
 [[redact_patterns]]
 name = "dob"
 regex = '''(?i)(?<![A-Za-z0-9])(?:[a-z_]{0,20}dob|date[ _]of[ _]birth|birth[ _]?date)["']?[ \t]*[:=,\-]?[ \t]*["']?(?P<v>\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]{0,6}\.? \d{1,2},? \d{4}|\d{1,2} (?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]{0,6}\.? \d{4})'''
+
+# Identifiers in tables (exports, query results), by their column header: no value pattern can tell that
+# "A1234567" is a record number or "Jane Doe" a name. Cells under these headers are redacted.
+[redact_columns]
+mrn = ["mrn", "*_mrn", "medical_record*", "patient_id", "patient_number", "chart_number"]
+dob = ["dob", "*_dob", "date_of_birth", "birth_date", "birthdate"]
+name = ["name", "patient", "patient_name", "first_name", "last_name", "full_name", "given_name", "family_name", "surname"]
+address = ["address*", "street*", "city", "zip", "zip_code", "postal_code", "postcode"]
 
 [[prompts]]
 name = "deidentify"

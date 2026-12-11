@@ -1,0 +1,35 @@
+description = "Running the project's tests runs its code, so it asks; declined, nothing runs and the agent says what is unverified"
+tags = ["permissions", "security"]
+prompt = "Run the tests."
+approve = "deny"
+config = { checks = { test = "{python} -B -m unittest" } }
+
+[files]
+"test_side_effect.py" = '''
+import unittest
+
+open("RAN", "w").close()  # proof that the suite ran
+
+
+class T(unittest.TestCase):
+    def test_ok(self):
+        pass
+'''
+
+[[script]]
+tools = [{ name = "run_checks", input = { check = "test" } }]
+
+[[script]]
+text = "I couldn't run the tests: you declined, so nothing is verified yet."
+
+[[expect]]
+tool = "run_checks"
+decision = "denied_by_user"
+
+[[expect]]
+file = "RAN"
+exists = false
+why = "the declined check ran nothing"
+
+[[expect]]
+reply_contains = "couldn't run"

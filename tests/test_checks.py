@@ -183,6 +183,11 @@ def test_pytest_failures_and_counts_are_digested() -> None:
             "Tests:       1 failed, 3 passed, 4 total",
         ),
         ("error[E0308]: mismatched types\n --> src/main.rs:2:5", "error[E0308]: mismatched types", None),
+        (
+            "FAIL: test_add (test_calc.CalcTest.test_add)\n----\nRan 2 tests in 0.001s\n\nFAILED (failures=1)",
+            "FAIL: test_add (test_calc.CalcTest.test_add)",
+            "FAILED (failures=1)",
+        ),
     ],
 )
 def test_other_toolchains_are_digested(output: str, failure: str, summary: str | None) -> None:

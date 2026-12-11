@@ -1,6 +1,6 @@
 name = "finance"
-title = "Finance analysis"
-description = "Financial analysis with cited figures and shown calculations; card numbers, IBANs, SSNs and keys in tool results and attachments are redacted by pattern, and images are withheld."
+title = "Financial data analysis"
+description = "Reconcile transactions and explain budget variances with cited figures and shown arithmetic. Card numbers, IBANs, SSNs, account-number columns and keys are redacted; images are withheld. Analysis only: not accounting, tax, audit or investment advice."
 tools = ["runbook"]
 redact = ["card", "iban", "ssn", "secrets", "assignments"]
 redact_attachments = true
@@ -9,6 +9,11 @@ starters = [
   "Reconcile the bank export against the ledger for last month and list every difference.",
   "Explain the variance between budget and actuals by cost center, largest first.",
 ]
+
+# Account identifiers in tables, by column header (an account number has no checksum to recognize it by).
+# Plain "account" is left alone: in a ledger it is the chart-of-accounts code the analysis needs.
+[redact_columns]
+account = ["account_number", "account_no", "acct_number", "acct_no", "bank_account*", "routing_number", "sort_code", "card_number", "pan", "cvv", "cvc"]
 
 [[prompts]]
 name = "reconcile"

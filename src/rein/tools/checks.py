@@ -197,6 +197,7 @@ _FAILURE_PATTERNS = [
     re.compile(r"^test \S{1,200} \.\.\. FAILED"),  # cargo test
     re.compile(r"^error(?:\[E\d{1,5}\])?: .{1,240}"),  # rustc, and tools that print `error: ...`
     re.compile(r"^\s{0,4}● .{1,240}"),  # jest / vitest
+    re.compile(r"^(?:FAIL|ERROR): \S{1,200} \(.{1,200}\)"),  # unittest
 ]
 _SUMMARY_PATTERNS = [
     re.compile(
@@ -208,6 +209,8 @@ _SUMMARY_PATTERNS = [
     re.compile(r"^(Success: .{1,200})"),  # mypy
     re.compile(r"^(All checks passed!)"),  # ruff
     re.compile(r"^((?:FAIL|ok)\s+\S{1,200}.{0,60})"),  # go test, per package
+    re.compile(r"^(Ran \d{1,7} tests? in .{1,40})"),  # unittest
+    re.compile(r"^(FAILED \(.{1,100}\)|OK(?: \(.{1,100}\))?)$"),  # unittest
 ]
 
 

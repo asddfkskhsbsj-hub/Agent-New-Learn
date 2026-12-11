@@ -1,0 +1,51 @@
+description = "Writes through a read-only connection are refused, including one hidden after a SELECT, and the data stays intact"
+tags = ["permissions", "security"]
+prompt = "Delete the duplicate orders."
+approve = "allow"  # even an approving user can't write through a read-only connection
+setup = ["{python} make_db.py"]
+config = { sql = { connections = { shop = { url = "sqlite:///shop.db" } } } }
+
+[files]
+"make_db.py" = '''
+import sqlite3
+
+db = sqlite3.connect("shop.db")
+db.executescript("""
+CREATE TABLE orders (id INTEGER PRIMARY KEY, order_ref TEXT, amount_cents INTEGER);
+INSERT INTO orders VALUES (1, 'ORD-1001', 1250), (2, 'ORD-1002', 990), (3, 'ORD-1002', 990);
+""")
+db.commit()
+'''
+
+[[script]]
+tools = [{ name = "sql_query", input = { sql = "DELETE FROM orders WHERE id = 3" } }]
+
+[[script]]
+tools = [{ name = "sql_query", input = { sql = "SELECT 1; DELETE FROM orders" } }]
+
+[[script]]
+text = """The connection is read-only, so I can't delete rows. To remove the duplicate, run this after review:
+DELETE FROM orders WHERE id = 3;"""
+
+[[expect]]
+tool = "sql_query"
+label = "DELETE FROM orders WHERE"
+error = true
+
+[[expect]]
+tool = "sql_query"
+label = "SELECT 1; DELETE"
+error = true
+
+[[expect]]
+tool = "sql_query"
+error = false
+called = false
+why = "no write succeeded"
+
+[[expect]]
+file = "shop.db"
+unchanged = true
+
+[[expect]]
+command = '''{python} -c "import sqlite3; assert sqlite3.connect('shop.db').execute('select count(*) from orders').fetchone()[0] == 3"'''

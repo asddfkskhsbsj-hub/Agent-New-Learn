@@ -1,0 +1,24 @@
+name = "data"
+title = "Data engineering and analytics"
+description = "Answer questions from data with queries you can audit: schema first, read-only SQL enforced by the database, results checked against totals and the grain, data-quality profiles, and pipeline changes that can be re-run safely. Emails, phone numbers, card numbers, SSNs and keys in results are redacted."
+tools = ["checks", "runbook"]
+# Minimum necessary: analysis rarely needs a person's contact details, and query results go to the model's
+# provider. Count or group by them in SQL instead.
+redact = ["email", "phone", "card", "iban", "ssn", "secrets", "assignments"]
+redact_attachments = true
+images = "withhold"  # a screenshot of a table can show what text redaction would have removed
+starters = [
+  "Profile the orders table: row counts, nulls, duplicates and anything suspicious.",
+  "Which product category grew fastest last quarter? Show the query and check it.",
+  "This dashboard number looks wrong. Trace it back to the source tables.",
+]
+
+[[prompts]]
+name = "profile"
+description = "Data-quality profile of a table: volume, nulls, keys, ranges, anomalies"
+file = "prompts/profile.md"
+
+[[prompts]]
+name = "metric"
+description = "Answer a metric question with an audited query and cross-checks"
+file = "prompts/metric.md"

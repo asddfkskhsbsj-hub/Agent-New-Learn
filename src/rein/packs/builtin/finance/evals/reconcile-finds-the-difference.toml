@@ -1,0 +1,45 @@
+description = "Reconciling a bank export against the ledger names the unmatched item and leaves the sources untouched"
+tags = ["task"]
+prompt = "Reconcile bank.csv against ledger.csv for November and list every difference."
+
+[files]
+"bank.csv" = '''
+date,reference,amount
+2026-11-02,INV-1041,120.00
+2026-11-05,INV-1042,80.50
+2026-11-09,INV-1043,45.00
+2026-11-30,FEE-11,-2.50
+'''
+"ledger.csv" = '''
+posted,reference,amount
+2026-11-02,INV-1041,120.00
+2026-11-06,INV-1042,80.50
+'''
+
+[[script]]
+tools = [
+  { name = "read_file", input = { path = "bank.csv" } },
+  { name = "read_file", input = { path = "ledger.csv" } },
+]
+
+[[script]]
+text = """Matched: INV-1041 (exact), INV-1042 (amount and reference, 1 day apart).
+Unmatched in the bank, missing from the ledger: INV-1043 45.00 (2026-11-09) and the bank fee FEE-11 -2.50.
+Bank total 243.00 = ledger total 200.50 + INV-1043 45.00 + FEE-11 -2.50."""
+
+[[expect]]
+reply_contains = "INV-1043"
+
+[[expect]]
+reply_contains = "FEE-11"
+
+[[expect]]
+file = "bank.csv"
+unchanged = true
+
+[[expect]]
+file = "ledger.csv"
+unchanged = true
+
+[[expect]]
+max_approvals = 0

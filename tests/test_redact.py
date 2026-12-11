@@ -78,8 +78,22 @@ PNG = (
 )
 
 
-@pytest.mark.parametrize("pack", ["ops", "finance", "healthcare"])
-async def test_every_builtin_pack_withholds_images_from_results_and_attachments(
+def _builtin_packs() -> dict[str, Any]:
+    from rein.packs import available_packs
+
+    return available_packs(None, trusted=False)[0]
+
+
+def test_only_the_software_pack_sends_images() -> None:
+    """Images can show what text redaction would remove. A pack that sends them must say why: software
+    does (screenshots and diagrams are part of the work, and it redacts only credentials)."""
+    assert {n for n, p in _builtin_packs().items() if p.spec.images == "send"} == {"software"}
+
+
+@pytest.mark.parametrize(
+    "pack", sorted(n for n, p in _builtin_packs().items() if p.spec.images == "withhold")
+)
+async def test_packs_that_withhold_images_do_so_in_results_and_attachments(
     make_runtime: Any, project: Path, pack: str
 ) -> None:
     from rein.mentions import expand_mentions
@@ -172,6 +186,68 @@ def test_healthcare_patterns_take_common_forms() -> None:
         ("SSN 078 05 1120", "078 05 1120"),
     ):
         assert gone not in r.text(line)[0], line
+
+
+HEALTH_COLUMNS = [("mrn", ["mrn", "patient_id"]), ("dob", ["dob"]), ("name", ["name", "patient_name"])]
+
+
+@pytest.mark.parametrize(
+    ("table", "gone", "kept"),
+    [
+        # CSV with a quoted cell that contains the separator
+        (
+            'id,mrn,dob\n1,A1234567,1984-03-12\n2,"B76,54321",1990-01-02',
+            ["A1234567", "B76,54321", "1990-01-02"],
+            ["id,mrn,dob"],
+        ),
+        # read_file output: numbered lines, a tab after the number, then the CSV
+        ("     1\tname,mrn\n     2\tJane Doe,A1234567", ["Jane Doe", "A1234567"], ["     2\t"]),
+        # a raw TSV whose first column is a number: not read_file's numbering
+        ("id\tmrn\n1\tA1234567\n2\tB7654321", ["A1234567", "B7654321"], ["1\t", "2\t"]),
+        # sql_query's Markdown table
+        ("| mrn | diagnosis |\n|---|---|\n| A1234567 | asthma |\n(1 row, 0 ms)", ["A1234567"], ["asthma"]),
+        # header names: case, spaces and dashes don't matter
+        ("Patient Name;Diagnosis\nJane Doe;asthma", ["Jane Doe"], ["asthma"]),
+        # a ragged row stays in the table and fails closed; the next row is still covered
+        ("mrn,dob\nA1234567,extra,1984-03-12\nB7654321,1990-01-02", ["A1234567", "extra", "B7654321"], []),
+    ],
+)
+def test_table_columns_are_redacted_by_their_header(table: str, gone: list[str], kept: list[str]) -> None:
+    out, counts = Redactor(table_columns=HEALTH_COLUMNS).text(table)
+    for value in gone:
+        assert value not in out, out
+    for value in kept:
+        assert value in out, out
+    assert counts
+
+
+def test_a_table_ends_at_a_blank_line_and_prose_is_left_alone() -> None:
+    text = "mrn,dob\nA1234567,1984-03-12\n\nThe mrn and dob columns, as discussed, matter.\nA1234567 again"
+    out, counts = Redactor(table_columns=HEALTH_COLUMNS).text(text)
+    assert counts == {"mrn": 1, "dob": 1}
+    assert out.endswith("The mrn and dob columns, as discussed, matter.\nA1234567 again")
+
+
+def test_column_redaction_is_linear_on_hostile_tables() -> None:
+    import time
+
+    r = Redactor(table_columns=HEALTH_COLUMNS)
+    attacks = [
+        "mrn," * 600 + "\n" + ("x," * 600 + "\n") * 300,  # wider than the column limit
+        "mrn,dob\n" + ('"' + "a," * 50_000 + "\n") * 4,  # an unterminated quote
+        "mrn\tdob\n" + "1\t2\n" * 50_000,  # many rows
+        "     1\t" * 40_000,  # line-number prefixes and nothing else
+        ("|" * 100_000 + "\n") * 3,
+        "mrn," + "a," * 200 + "\n" + ("b," * 200 + "\n") * 2000,  # a wide table, every row checked
+        "mrn," + "a," * 200 + "\n" + ("b," * 199 + "\n") * 2000,  # every row ragged: the full split
+        "mrn," + "a," * 200 + "\n" + ('"b",' * 200 + "\n") * 2000,  # every row quoted: the full split
+        ("mrn," + "a," * 200 + "\n") * 2000,  # every line could be a header
+    ]
+    for attack in attacks:
+        t0 = time.perf_counter()
+        r.text(attack)
+        took = time.perf_counter() - t0
+        assert took < 1.0, f"{took:.2f}s on {attack[:20]!r}"
 
 
 @pytest.mark.parametrize(
