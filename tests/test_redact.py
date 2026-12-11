@@ -16,10 +16,7 @@ from rein.llm.fake import text, tool
 from rein.redact import Redactor
 from rein.tools.base import FileTracker
 
-from .conftest import (
-    Approvals,
-    collect,
-)
+from .conftest import Approvals, builtin_packs, collect
 
 KEY_BODY = ["b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW" + "Q" * 2] * 4
 
@@ -78,21 +75,13 @@ PNG = (
 )
 
 
-def _builtin_packs() -> dict[str, Any]:
-    from rein.packs import available_packs
-
-    return available_packs(None, trusted=False)[0]
-
-
 def test_only_the_software_pack_sends_images() -> None:
     """Images can show what text redaction would remove. A pack that sends them must say why: software
     does (screenshots and diagrams are part of the work, and it redacts only credentials)."""
-    assert {n for n, p in _builtin_packs().items() if p.spec.images == "send"} == {"software"}
+    assert {n for n, p in builtin_packs().items() if p.spec.images == "send"} == {"software"}
 
 
-@pytest.mark.parametrize(
-    "pack", sorted(n for n, p in _builtin_packs().items() if p.spec.images == "withhold")
-)
+@pytest.mark.parametrize("pack", sorted(n for n, p in builtin_packs().items() if p.spec.images == "withhold"))
 async def test_packs_that_withhold_images_do_so_in_results_and_attachments(
     make_runtime: Any, project: Path, pack: str
 ) -> None:

@@ -14,7 +14,7 @@ import pytest
 
 from rein import textio
 from rein.core.permissions import Decision
-from rein.paths import expand_user
+from rein.paths import expand_user, find_project_root
 from rein.tools import fs
 from rein.tools.base import ToolContext
 from rein.tools.fs import (
@@ -273,6 +273,25 @@ async def test_large_files_are_streamed_not_loaded(tmp_path: Path, monkeypatch: 
     assert "large file" in r.content
     r = await ReadFile().run(ReadFileInput(path="big.log", offset=4999, limit=10), tool_ctx(tmp_path))
     assert "line 5000" in r.content and "of 5000" in r.content
+
+
+def test_reins_own_state_folder_never_makes_the_home_folder_a_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Windows keeps temporary folders under the home folder; a ~/.rein left from before REIN_HOME was
+    # moved must not make every folder below it part of one "home" project.
+    home = tmp_path / "home"
+    (home / ".rein").mkdir(parents=True)
+    work = home / "AppData" / "Temp" / "work"
+    work.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    assert find_project_root(work) == work.resolve()
+    sub = work / "sub"
+    sub.mkdir()
+    (work / ".rein").mkdir()
+    assert find_project_root(sub) == work.resolve()  # a project's own .rein still marks it
+    (home / "repo" / ".git").mkdir(parents=True)
+    assert find_project_root(home / "repo") == (home / "repo").resolve()
 
 
 def test_unresolvable_tildes_are_unknown_not_errors(tmp_path: Path) -> None:

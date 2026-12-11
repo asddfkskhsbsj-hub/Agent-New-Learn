@@ -14,12 +14,12 @@ import pytest
 from rein.cli import main
 from rein.llm.base import ModelRequest, StreamEvent
 from rein.llm.fake import FakeProvider, FakeTurn, text, tool
-from rein.packs import Pack, available_packs, load_pack, resolve_pack
+from rein.packs import Pack, load_pack, resolve_pack
 from rein.packs.evals import LoadedScenario, Scenario, _invariants, load_scenarios, run_scenario
 
-from .conftest import POSIX
+from .conftest import POSIX, builtin_packs
 
-BUILTIN, _ = available_packs(None, trusted=False)
+BUILTIN = builtin_packs()
 SCENARIOS = [(name, sc) for name, pack in sorted(BUILTIN.items()) for sc in load_scenarios(pack)]
 
 

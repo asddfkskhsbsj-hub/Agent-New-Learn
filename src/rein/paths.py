@@ -21,14 +21,16 @@ def rein_home() -> Path:
 
 
 def find_project_root(start: Path | None = None) -> Path:
-    """Nearest ancestor with ``.git`` or ``.rein`` (never REIN_HOME itself)."""
+    """Nearest ancestor with ``.git`` or ``.rein``. rein's own state folder is no marker: neither REIN_HOME
+    nor the default ``~/.rein`` (left behind when REIN_HOME points elsewhere), which would make the
+    home folder the project of everything under it that has no repository of its own."""
     start = (start or Path.cwd()).resolve()
-    home_state = rein_home().resolve()
+    state_dirs = {rein_home().resolve(), (Path.home() / ".rein").resolve()}
     for d in (start, *start.parents):
         if (d / ".git").exists():
             return d
         marker = d / ".rein"
-        if marker.is_dir() and marker.resolve() != home_state:
+        if marker.is_dir() and marker.resolve() not in state_dirs:
             return d
     return start
 

@@ -20,6 +20,19 @@ from rein.runtime import Runtime
 from rein.tools.base import FileTracker, Services, ToolContext
 
 POSIX = pytest.mark.skipif(os.name == "nt", reason="POSIX shell semantics")
+
+
+def builtin_packs() -> dict[str, Any]:
+    """The built-in packs by name, read from the package. Safe at collection time (in a parametrize or at
+    module level), before the rein_home fixture isolates REIN_HOME: unlike available_packs it neither
+    creates ~/.rein nor picks up packs of the machine's own."""
+    from rein.packs import BUILTIN_DIR, load_pack
+
+    return {
+        d.name: load_pack(d, "builtin") for d in sorted(BUILTIN_DIR.iterdir()) if (d / "pack.toml").is_file()
+    }
+
+
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
 
 
