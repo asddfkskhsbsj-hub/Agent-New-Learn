@@ -269,13 +269,14 @@
           h("div", { class: "card-meta" },
             badge(p.origin === "builtin" ? "built in" : p.origin, "muted"),
             ...p.tools.map((t) => badge(t)),
-            p.redact.length ? badge(`redacts ${p.redact.join(", ")}`, "accent") : null,
             p.runbooks.length ? badge(plural(p.runbooks.length, "runbook")) : null),
+          // Each on its own line, so the action row stays one line and lines up across a row of cards.
+          p.redact.length ? h("p", { class: "card-line" }, h("span", { class: "card-line-key" }, "Redacts"), p.redact.join(", ")) : null,
+          p.prompts.length ? h("p", { class: "card-line card-hint" }, p.prompts.map((x) => `/${x.name}`).join("  ")) : null,
           h("div", { class: "card-actions" },
             p.name === active
               ? badge("Active in this project", "accent")
-              : button("Use in this project", () => setPack(p.name), "btn primary small"),
-            p.prompts.length ? h("span", { class: "card-hint" }, p.prompts.map((x) => `/${x.name}`).join("  ")) : null));
+              : button("Use in this project", () => setPack(p.name), "btn primary small")));
       const none = h("article", { class: `card pack-card${!active ? " on" : ""}` },
         h("div", { class: "card-top" }, h("div", { class: "card-text" }, h("p", { class: "card-title" }, "No domain pack"), h("p", { class: "card-sub" }, "The general-purpose agent, with no domain instructions, extra tools or redaction."))),
         h("div", { class: "card-actions" }, !active ? badge("Active in this project", "accent") : button("Use no pack", () => setPack("none"), "btn outline small")));
