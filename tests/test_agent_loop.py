@@ -14,7 +14,7 @@ import pytest
 from pydantic import BaseModel
 
 from rein.core import events as E
-from rein.core.agent import CONTINUE_AFTER_LIMIT, TRUNCATED_CALL
+from rein.core.agent import CONTINUE_AFTER_LIMIT, INTERRUPTED_CALL, TRUNCATED_CALL
 from rein.core.hooks import HookResult
 from rein.core.messages import blocks, validate_history
 from rein.llm.base import ContextOverflowError, ModelRequest, ProviderError
@@ -186,6 +186,25 @@ async def test_interrupt_during_tool_repairs_history(make_runtime):
     await collect(agent.run("what happened?"))
     note = blocks(session.window()[3])[0]["text"]
     assert note.startswith("[The user interrupted your previous response")
+
+
+async def test_a_consumer_that_stops_early_gets_the_history_repaired_before_close_returns(make_runtime):
+    """Closing agent.run() (a cost cap, a frontend that stops reading) answers the pending tool call at
+    once and inside the session lease, not later when the inner generator is garbage-collected."""
+    rt, session, agent = await _agent(
+        make_runtime, [[text("checking"), tool("glob", pattern="*")], [text("x")]]
+    )
+    async with contextlib.aclosing(agent.run("go")) as events:
+        async for ev in events:
+            if isinstance(ev, E.Usage):  # the model asked for a tool; stop before it runs
+                break
+    win = session.window()
+    assert validate_history(win) == []
+    assert blocks(win[-1])[0]["content"] == INTERRUPTED_CALL
+    stored = rt.store.load(session.id)  # persisted, not only in memory
+    assert blocks(stored.messages[-1])[0]["content"] == INTERRUPTED_CALL
+    rt.store.acquire(session)  # and the lease was released after the repair, so this succeeds
+    rt.store.release(session)
 
 
 async def test_system_message_never_followed_by_user(make_runtime):

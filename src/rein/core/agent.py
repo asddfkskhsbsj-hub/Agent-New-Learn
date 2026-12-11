@@ -81,6 +81,12 @@ TRUNCATED_CALL = (
     "This tool call was not run: your response hit the output token limit while writing it, so its input was "
     "truncated. Re-issue it with less content per call (for example, split a large file into several edits)."
 )
+# The results the harness gives tool calls that never got one of their own (the turn was interrupted,
+# crashed or died with its process). A call answered with one of these did not run, or not to the end.
+UNFINISHED_CALL = "This tool call did not finish: the previous turn ended unexpectedly."
+FAILED_TURN_CALL = "This tool call failed: the turn ended with an internal error."
+INTERRUPTED_CALL = "Interrupted by the user before this tool call finished."
+HARNESS_ANSWERS = (UNFINISHED_CALL, FAILED_TURN_CALL, INTERRUPTED_CALL)
 CONTINUE_AFTER_LIMIT = (
     "Your previous response was cut off by the output token limit. Continue exactly where you left off."
 )
@@ -333,14 +339,18 @@ class Agent:
 
     # ------------------------------------------------------------------ run
 
-    async def run(self, prompt: str | list[Block]) -> AsyncIterator[Event]:
+    async def run(self, prompt: str | list[Block]) -> AsyncGenerator[Event, None]:
         """One user turn. The session's lease is held for all of it, so a second rein process on the
         same session is refused before it runs anything (see :meth:`SessionStore.acquire`)."""
         self.store.acquire(self.session)
         heartbeat = asyncio.create_task(self._keep_lease())
         try:
-            async for ev in self._run_turn(prompt):
-                yield ev
+            # aclosing: when the consumer stops early (closes this generator), the turn's own cleanup
+            # (answering tool calls left without a result) runs now, inside the lease, not whenever the
+            # garbage collector finalizes the inner generator (after the lease, or the database, is gone).
+            async with contextlib.aclosing(self._run_turn(prompt)) as turn:
+                async for ev in turn:
+                    yield ev
         finally:
             heartbeat.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -360,7 +370,7 @@ class Agent:
             except Exception:
                 log.warning("renewing the session lease failed", exc_info=True)
 
-    async def _run_turn(self, prompt: str | list[Block]) -> AsyncIterator[Event]:
+    async def _run_turn(self, prompt: str | list[Block]) -> AsyncGenerator[Event, None]:
         stats = _TurnStats(started=time.monotonic(), cost_start=self.session.totals().cost_usd)
         content = [text_block(prompt)] if isinstance(prompt, str) else list(prompt)
         text = assistant_text(content)
@@ -412,7 +422,7 @@ class Agent:
 
         # A previous turn that died mid tool round (crash, killed process, a bug) left calls
         # without results; the API rejects every later request until they are answered.
-        self._answer_dangling("This tool call did not finish: the previous turn ended unexpectedly.")
+        self._answer_dangling(UNFINISHED_CALL)
 
         today = time.strftime("%Y-%m-%d")
         if self.session.state.setdefault("date", today) != today:
@@ -431,7 +441,7 @@ class Agent:
             raise  # another process owns the session now: write nothing more to it
         except BaseException:
             # Unexpected failure: keep the transcript valid for the next turn, then surface it.
-            self._answer_dangling("This tool call failed: the turn ended with an internal error.")
+            self._answer_dangling(FAILED_TURN_CALL)
             self.store.save_state(self.session)
             raise
 
@@ -452,7 +462,7 @@ class Agent:
             self._append(user_message(*[tool_result_block(i, reason, is_error=True) for i in pending]))
 
     def _repair_after_interrupt(self) -> None:
-        self._answer_dangling("Interrupted by the user before this tool call finished.")
+        self._answer_dangling(INTERRUPTED_CALL)
         self._interrupted_partial = "".join(self._partial).strip()
         self.store.save_state(self.session)
 
@@ -755,7 +765,7 @@ class Agent:
     async def add_bash_output(self, command: str, output: str) -> None:
         """Record a user-run shell command (``!cmd`` in the TUI) so the agent can see it."""
         # A resumed session may end in an unanswered tool round (the process was killed mid-round).
-        self._answer_dangling("This tool call did not finish: the previous turn ended unexpectedly.")
+        self._answer_dangling(UNFINISHED_CALL)
         self._append(
             user_message(
                 f"<user-shell-command>\n$ {command}\n{output[-8000:]}\n</user-shell-command>\n"
