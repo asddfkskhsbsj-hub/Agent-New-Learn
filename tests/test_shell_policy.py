@@ -704,6 +704,17 @@ DESTRUCTIVE_PUSHES = [
     "git push origin --mirror",
     "cd repo && git push origin main --force",
     "git push origin 'main' '--force'",
+    # wrappers: the executable isn't the first word
+    "command git push origin main --force",
+    "env git push origin main --force",
+    "env -i PATH=/usr/bin git push -f origin main",
+    "sudo -u deploy git push origin +main",
+    "timeout 30 git push origin main --force",
+    "nice -n 5 git push --mirror origin",
+    "exec git push origin :old",
+    "xargs git push --force",
+    "bash -c 'git push origin main --force'",
+    'sh -c "cd repo && git push -f origin main"',
 ]
 SAFE_PUSHES = [
     "git push origin main",
@@ -711,6 +722,10 @@ SAFE_PUSHES = [
     "git push --tags",
     "git push origin HEAD:refs/heads/feature",
     "echo git push --force",
+    "echo 'git push --force'",
+    "printf 'git push --force\\n'",
+    "grep -rn 'git push --force' docs",
+    "git log --grep push",
 ]
 
 
