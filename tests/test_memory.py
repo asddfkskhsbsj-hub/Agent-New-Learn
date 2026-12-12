@@ -548,3 +548,60 @@ async def test_a_patient_from_a_healthcare_project_never_reaches_another_project
     finally:
         await rt2.aclose()
         rt2.db.close()
+
+
+async def test_user_wide_memories_from_earlier_versions_fail_closed(tmp_path) -> None:
+    from rein.storage.db import MIGRATIONS
+
+    path = tmp_path / "state.db"
+    old = Database(path, MIGRATIONS[:4])  # the schema before memories knew about local-only packs
+    for sid, project in (("s-clinic", "/clinic"), ("s-other", "/other")):
+        old.execute(
+            "INSERT INTO sessions(id, project, created_at, updated_at) VALUES (?, ?, 0, 0)", (sid, project)
+        )
+    rows = [
+        ("Patient: Jane Doe has asthma", "s-clinic"),  # extracted user-wide in a healthcare chat
+        ("Prefers short answers", "s-other"),
+        ("Mary Major's MRN is A1234567", "s-gone"),  # its chat no longer exists: provenance unknown
+        ("Uses British spelling", None),  # added by hand in the memory panel
+    ]
+    for content, sid in rows:
+        old.execute(
+            "INSERT INTO memories(scope, project, kind, content, source_session, created_at, updated_at)"
+            " VALUES ('user', NULL, 'fact', ?, ?, 0, 0)",
+            (content, sid),
+        )
+    old.close()
+
+    db = Database(path)  # upgraded
+    try:
+        embedded: list[str] = []
+
+        class Recording(HashEmbedder):
+            async def embed(self, texts: list[str], kind: str = "document") -> list[Any]:
+                if kind == "document":  # stored memories (a query is the caller's own text)
+                    embedded.extend(texts)
+                return await super().embed(texts, kind)
+
+        other = MemoryStore(db, "/other", Recording())  # a project with no pack, and a remote embedder
+        seen = " ".join(m.content for m in other.list()) + " ".join(other.core())
+        found = await other.search("Jane Doe asthma MRN", 10)
+        assert (
+            "Jane Doe" not in seen
+            and "Mary Major" not in seen
+            and not any("Jane" in m.content for m, _ in found)
+        )
+        assert "Prefers short answers" in seen and "British spelling" in seen
+        assert all("Jane" not in t and "Mary" not in t for t in embedded)  # nor sent to the embedder
+
+        clinic = MemoryStore(db, "/clinic", HashEmbedder(), redact=_healthcare_redact, user_scope=False)
+        (mine,) = clinic.list()  # only its own, now project-scoped and redacted in place
+        assert mine.scope == "project" and "Jane Doe" not in mine.content
+        stored = db.query("SELECT content FROM memories WHERE id=?", (mine.id,))[0]["content"]
+        assert "Jane Doe" not in stored
+        assert (
+            db.query("SELECT scope FROM memories WHERE content LIKE 'Mary Major%'")[0]["scope"]
+            == "quarantine"
+        )
+    finally:
+        db.close()
