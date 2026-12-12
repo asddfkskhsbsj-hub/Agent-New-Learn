@@ -35,7 +35,7 @@ def _run(left: str, right: str, **kw: Any) -> dict[str, Any]:
     entries = _entries("left", left) + _entries("right", right)
     result = engine.match(entries, **kw)
     sources: dict[engine.Side, dict[str, Any]] = {"left": {"name": "l"}, "right": {"name": "r"}}
-    return engine.report(sources, entries, [], [], result, decimals=2, settings={})
+    return engine.report(sources, entries, [], [], result, places=FMT.places, settings={})
 
 
 def _rules(report: dict[str, Any]) -> dict[tuple[str, ...], str]:
@@ -284,7 +284,7 @@ def test_rows_outside_the_period_and_rows_that_cannot_be_read() -> None:
     inside, outside = engine.split_period(got, dt.date(2026, 11, 1), dt.date(2026, 11, 30))
     assert [e.row for e in inside] == [3] and [e.row for e in outside] == [2]
     rep = engine.report(
-        {"left": {}, "right": {}}, inside, bad, outside, engine.match(inside), decimals=2, settings={}
+        {"left": {}, "right": {}}, inside, bad, outside, engine.match(inside), places=FMT.places, settings={}
     )
     assert rep["status"] == "incomplete"  # a row that wasn't read means the result can't be complete
     assert rep["rejected"] == [{"side": "left", "row": 4, "reason": "'5.0.0' is not an amount"}]
@@ -459,3 +459,25 @@ async def test_a_report_that_cannot_be_saved_still_gives_the_result(
     root = _project(tmp_path, {"bank.csv": BANK, "ledger.csv": LEDGER})
     res = await Reconcile().run(ReconcileInput(left="bank.csv", right="ledger.csv"), tool_ctx(root))
     assert not res.is_error and "Report: not saved (No space left on device)" in str(res.content)
+
+
+def test_each_currency_keeps_its_own_minor_units() -> None:
+    fmt = engine.Format()
+    assert [fmt.places(c) for c in ("USD", "jpy", "KWD", "CLF", "EUR", "")] == [2, 0, 3, 4, 2, 2]
+    assert engine.parse_amount("15000", fmt, "JPY") == 15000
+    assert engine.parse_amount("12.50", fmt, "USD") == 1250
+    assert engine.parse_amount("1.234", fmt, "KWD") == 1234
+    with pytest.raises(ValueError, match=r"more than 0 decimal places \(JPY\)"):
+        engine.parse_amount("150.5", fmt, "JPY")
+    own = engine.Format(decimals=0, currency_decimals={"BTC": 8})
+    assert engine.parse_amount("0.00012345", own, "BTC") == 12345
+    assert own.places("") == 0 and own.places("USD") == 2  # decimals is only for rows without a currency
+    left = "date,reference,amount,currency\n2026-11-02,A,15000,JPY\n2026-11-02,B,12.50,USD\n2026-11-03,C,1.234,KWD"
+    right = "date,reference,amount,currency\n2026-11-02,A,15000,JPY\n2026-11-02,B,12.50,USD\n2026-11-03,C,1.234,KWD"
+    entries = _entries("left", left) + _entries("right", right)
+    r = engine.report(
+        {"left": {}, "right": {}}, entries, [], [], engine.match(entries), places=fmt.places, settings={}
+    )
+    totals = {t["currency"]: (t["left"], t["decimals"]) for t in r["totals"]}
+    assert totals == {"JPY": ("15000", 0), "USD": ("12.50", 2), "KWD": ("1.234", 3)}
+    assert r["status"] == "reconciled"

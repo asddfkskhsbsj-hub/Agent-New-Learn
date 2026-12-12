@@ -67,7 +67,20 @@ class ReconcileInput(BaseModel):
     date_window_days: int = Field(
         3, ge=0, le=31, description="How far apart dates may be for amount+date matching."
     )
-    decimals: int = Field(2, ge=0, le=6, description="Decimal places of the currency (0 for JPY, 3 for KWD).")
+    decimals: int = Field(
+        2,
+        ge=0,
+        le=6,
+        description="Decimal places for rows without a currency (files without a currency column or "
+        "default_currency). Rows with a currency use its ISO 4217 places (JPY 0, USD 2, KWD 3), so one file "
+        "can mix currencies.",
+    )
+    currency_decimals: dict[str, int] = Field(
+        default_factory=dict,
+        description="Decimal places by currency code where a file differs from ISO 4217 or uses a code it "
+        'doesn\'t have (crypto, internal units), e.g. {"BTC": 8}.',
+        max_length=50,
+    )
     decimal_separator: Literal[".", ","] = Field(".", description="',' for amounts written 1.234,56.")
     date_format: str | None = Field(
         None, description="strptime format when dates aren't ISO (YYYY-MM-DD), e.g. %d/%m/%Y.", max_length=40
@@ -158,6 +171,8 @@ class Reconcile(Tool):
         entries: list[engine.Entry] = []
         rejected: list[engine.Rejected] = []
         sources: dict[engine.Side, dict[str, Any]] = {}
+        currency_decimals = {k.strip().upper(): v for k, v in args.currency_decimals.items()}
+        places = engine.Format(decimals=args.decimals, currency_decimals=currency_decimals).places
         sides: tuple[tuple[engine.Side, str, ColumnsInput | None, bool], ...] = (
             ("left", args.left, args.left_columns, args.left_negate),
             ("right", args.right, args.right_columns, args.right_negate),
@@ -168,6 +183,7 @@ class Reconcile(Tool):
             colmap = engine.resolve_columns(header, engine.Columns(**cols.model_dump()) if cols else None)
             fmt = engine.Format(
                 decimals=args.decimals,
+                currency_decimals=currency_decimals,
                 decimal_separator=args.decimal_separator,
                 date_format=args.date_format,
                 default_currency=args.default_currency.strip(),
@@ -184,10 +200,11 @@ class Reconcile(Tool):
         if (args.period_start or args.period_end) and any(e.date is None for e in entries):
             raise engine.ReconcileError("a period needs a date column in both files")
         inside, excluded = engine.split_period(entries, args.period_start, args.period_end)
-        result = engine.match(inside, date_window_days=args.date_window_days, decimals=args.decimals)
+        result = engine.match(inside, date_window_days=args.date_window_days, places=places)
         settings = {
             "date_window_days": args.date_window_days,
             "decimals": args.decimals,
+            "currency_decimals": {e.currency or "": places(e.currency) for e in inside},
             "decimal_separator": args.decimal_separator,
             "date_format": args.date_format,
             "period_start": args.period_start.isoformat() if args.period_start else None,
@@ -195,9 +212,7 @@ class Reconcile(Tool):
             "left_negate": args.left_negate,
             "right_negate": args.right_negate,
         }
-        return engine.report(
-            sources, inside, rejected, excluded, result, decimals=args.decimals, settings=settings
-        )
+        return engine.report(sources, inside, rejected, excluded, result, places=places, settings=settings)
 
 
 def _read_table(path: Path, delimiter: str | None = None) -> tuple[list[str], list[tuple[int, list[str]]]]:

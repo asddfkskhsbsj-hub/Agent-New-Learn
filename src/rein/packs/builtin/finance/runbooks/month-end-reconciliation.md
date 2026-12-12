@@ -8,7 +8,8 @@ triggers: reconcile, reconciliation, bank statement, ledger, mismatch, differenc
    conventions. If one records the other's view negated (a ledger's cash account against the bank), set
    `left_negate` or `right_negate`.
 2. Run `reconcile` with the period. If it can't find a column, or rejects dates or amounts, set the
-   column names, `date_format` or `decimal_separator` and run it again; never edit the source files.
+   column names, `date_format`, `decimal_separator` or `currency_decimals` (a code ISO 4217 doesn't list)
+   and run it again; never edit the source files.
 3. Read the result in this order:
    - Rows it could not read: the result is incomplete until they are fixed at the source.
    - Needs review: `ambiguous` (more than one candidate: the user picks), `partial` (one reference,

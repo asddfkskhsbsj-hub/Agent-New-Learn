@@ -1,7 +1,8 @@
 """Two-source reconciliation: the deterministic engine behind the ``reconcile`` tool. Pure: no I/O.
 
 Money is integer minor units (cents), parsed exactly from text. A value is rejected with the reason, never
-rounded or guessed, when it has more decimals than ``decimals`` or separators that could be read two ways
+rounded or guessed, when it has more decimals than its currency has (ISO 4217 minor units: JPY 0, USD 2,
+KWD 3; ``Format.places``) or separators that could be read two ways
 ("1,234" when the decimal separator is a comma). Rows are matched by explicit rules, applied in this order,
 and each row is used at most once:
 
@@ -28,7 +29,7 @@ import datetime as dt
 import itertools
 import re
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Literal
@@ -55,6 +56,22 @@ AUTO_COLUMNS: dict[str, tuple[str, ...]] = {
 _CHARGE = re.compile(r"\b(?:fees?|charges?|commission|interest)\b", re.IGNORECASE)
 
 
+# ISO 4217 minor units that aren't 2 (every other currency code has 2). A file can hold several currencies,
+# so each amount is read, stored and shown in its own currency's minor units.
+ISO_MINOR_UNITS: dict[str, int] = {
+    **dict.fromkeys(
+        (
+            *("BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "PYG", "RWF", "UGX", "UYI", "VND"),
+            *("VUV", "XAF", "XOF", "XPF"),
+        ),
+        0,
+    ),
+    **dict.fromkeys(("BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND"), 3),
+    **dict.fromkeys(("CLF", "UYW"), 4),
+}
+Places = Callable[[str], int]  # currency -> its decimal places
+
+
 class ReconcileError(ValueError):
     """The inputs can't be reconciled at all (no amount column, an unknown column name, ...)."""
 
@@ -77,11 +94,20 @@ class Columns:
 
 @dataclass(frozen=True, slots=True)
 class Format:
-    decimals: int = 2
+    decimals: int = 2  # for rows without a currency (a currency's own places come from ISO 4217)
+    currency_decimals: Mapping[str, int] = field(default_factory=dict)  # your overrides, by currency code
     decimal_separator: Literal[".", ","] = "."
     date_format: str | None = None  # strptime format; default ISO 8601 (YYYY-MM-DD, a time part ignored)
     default_currency: str = ""  # for a file without a currency column
     negate: bool = False  # flip this side's signs (a ledger's view of a bank account is the bank's negated)
+
+    def places(self, currency: str) -> int:
+        """Decimal places of ``currency``: yours, else ISO 4217's (2 unless listed), and ``decimals`` for
+        rows without a currency."""
+        c = currency.upper()
+        if c in self.currency_decimals:
+            return self.currency_decimals[c]
+        return ISO_MINOR_UNITS.get(c, 2) if c else self.decimals
 
 
 @dataclass(frozen=True, slots=True, eq=False)  # identity equality: (side, row) is unique anyway
@@ -138,8 +164,9 @@ def resolve_columns(header: Sequence[str], given: Columns | None = None) -> dict
 _DIGITS = re.compile(r"\d+(?:\.\d+)?")
 
 
-def parse_amount(text: str, fmt: Format) -> int:
-    """``text`` in minor units, or ValueError saying why it isn't an exact amount."""
+def parse_amount(text: str, fmt: Format, currency: str = "") -> int:
+    """``text`` in ``currency``'s minor units, or ValueError saying why it isn't an exact amount."""
+    places = fmt.places(currency)
     shown = text.strip()
     s = shown.replace(" ", "").replace(" ", "")
     for symbol in "$€£¥":
@@ -160,9 +187,10 @@ def parse_amount(text: str, fmt: Format) -> int:
     s = s.replace(fmt.decimal_separator, ".")
     if not _DIGITS.fullmatch(s):
         raise ValueError(f"{shown!r} is not an amount" if shown else "no amount")
-    if "." in s and len(s.split(".", 1)[1]) > fmt.decimals:
-        raise ValueError(f"{shown!r} has more than {fmt.decimals} decimal places")
-    minor = int(Decimal(s).scaleb(fmt.decimals))
+    if "." in s and len(s.split(".", 1)[1]) > places:
+        unit = f" ({currency.upper()})" if currency else ""
+        raise ValueError(f"{shown!r} has more than {places} decimal places{unit}")
+    minor = int(Decimal(s).scaleb(places))
     return -minor if negative else minor
 
 
@@ -205,15 +233,16 @@ def parse_rows(
     for line, cells in rows:
         if not any(c.strip() for c in cells):
             continue
+        currency = (cell(cells, "currency") or fmt.default_currency).upper()
         try:
             if "amount" in cols:
-                amount = parse_amount(cell(cells, "amount"), fmt)
+                amount = parse_amount(cell(cells, "amount"), fmt, currency)
             else:
                 debit, credit = cell(cells, "debit"), cell(cells, "credit")
                 if not debit and not credit:
                     raise ValueError("no debit or credit")
-                amount = (parse_amount(credit, fmt) if credit else 0) - (
-                    parse_amount(debit, fmt) if debit else 0
+                amount = (parse_amount(credit, fmt, currency) if credit else 0) - (
+                    parse_amount(debit, fmt, currency) if debit else 0
                 )
             date = parse_date(cell(cells, "date"), fmt) if "date" in cols else None
         except ValueError as e:
@@ -228,7 +257,7 @@ def parse_rows(
                 reference=reference,
                 key=reference_key(reference),
                 amount=-amount if fmt.negate else amount,
-                currency=(cell(cells, "currency") or fmt.default_currency).upper(),
+                currency=currency,
                 description=cell(cells, "description"),
             )
         )
@@ -289,9 +318,9 @@ def format_minor(amount: int, decimals: int = 2) -> str:
 class _Matcher:
     """One run. ``free`` holds the unmatched rows of each side in date order (dicts used as ordered sets)."""
 
-    def __init__(self, entries: list[Entry], window: int, decimals: int) -> None:
+    def __init__(self, entries: list[Entry], window: int, places: Places) -> None:
         self.window = window
-        self.decimals = decimals
+        self.places = places
         self.free: dict[Side, dict[Entry, None]] = {
             s: dict.fromkeys(sorted((e for e in entries if e.side == s), key=_order)) for s in SIDES
         }
@@ -494,7 +523,7 @@ class _Matcher:
                 add(
                     "ambiguous",
                     g,
-                    f"{n_left} left and {len(g) - n_left} right rows of {format_minor(amount, self.decimals)}"
+                    f"{n_left} left and {len(g) - n_left} right rows of {format_minor(amount, self.places(currency))}"
                     + (f" {currency}" if currency else "")
                     + f" dated within {self.window} days of each other: match them by hand",
                 )
@@ -511,7 +540,7 @@ class _Matcher:
                 add(
                     "partial",
                     lt + rt,
-                    f"reference {(lt + rt)[0].reference}: left - right = {format_minor(delta, self.decimals)}"
+                    f"reference {(lt + rt)[0].reference}: left - right = {format_minor(delta, self.places(currency))}"
                     + (f" {currency}" if currency else ""),
                 )
             for e in lt + rt:
@@ -519,7 +548,7 @@ class _Matcher:
                     add(
                         "duplicate",
                         [e],
-                        f"reference {e.reference} {format_minor(e.amount, self.decimals)} is already matched once: "
+                        f"reference {e.reference} {format_minor(e.amount, self.places(e.currency))} is already matched once: "
                         "a duplicate posting or payment?",
                     )
         by_key_amount: dict[tuple[str, int], list[Entry]] = defaultdict(list)
@@ -548,29 +577,29 @@ class _Matcher:
         return self.result
 
 
-def match(entries: list[Entry], *, date_window_days: int = 3, decimals: int = 2) -> Result:
-    return _Matcher(entries, date_window_days, decimals).run()
+def match(entries: list[Entry], *, date_window_days: int = 3, places: Places | None = None) -> Result:
+    return _Matcher(entries, date_window_days, places or Format().places).run()
 
 
 # ---------------------------------------------------------------------------- the report
 
 
-def _row(e: Entry, decimals: int) -> dict[str, Any]:
+def _row(e: Entry, places: Places) -> dict[str, Any]:
     """A row as evidence: where it is in its file and what it says."""
     out: dict[str, Any] = {
         "row": e.row,
         "date": e.date.isoformat() if e.date else None,
         "reference": e.reference,
-        "amount": format_minor(e.amount, decimals),
+        "amount": format_minor(e.amount, places(e.currency)),
     }
     if e.description:
         out["description"] = e.description
     return out
 
 
-def _entry(e: Entry, decimals: int) -> dict[str, Any]:
+def _entry(e: Entry, places: Places) -> dict[str, Any]:
     """A row on its own (unmatched, excluded): with its side and currency."""
-    return {"side": e.side, **_row(e, decimals), "currency": e.currency}
+    return {"side": e.side, **_row(e, places), "currency": e.currency}
 
 
 def _days_apart(m: Match) -> int | None:
@@ -585,7 +614,7 @@ def report(
     excluded: list[Entry],
     result: Result,
     *,
-    decimals: int,
+    places: Places,
     settings: dict[str, Any],
 ) -> dict[str, Any]:
     """The result as JSON-ready data, amounts as exact decimal strings. ``sources``: each side's name and
@@ -608,11 +637,12 @@ def report(
         totals.append(
             {
                 "currency": currency,
-                "left": format_minor(lt, decimals),
-                "right": format_minor(rt, decimals),
-                "difference": format_minor(lt - rt, decimals),
-                "unmatched_left": format_minor(ul, decimals),
-                "unmatched_right": format_minor(ur, decimals),
+                "decimals": places(currency),
+                "left": format_minor(lt, places(currency)),
+                "right": format_minor(rt, places(currency)),
+                "difference": format_minor(lt - rt, places(currency)),
+                "unmatched_left": format_minor(ul, places(currency)),
+                "unmatched_right": format_minor(ur, places(currency)),
                 "balanced": lt - rt == ul - ur,
             }
         )
@@ -621,7 +651,7 @@ def report(
         by_rule[m.rule] += 1
     items = []
     for e in result.unmatched:
-        item = _entry(e, decimals)
+        item = _entry(e, places)
         if _CHARGE.search(f"{e.reference} {e.description}"):
             item["category"] = "charge"
         items.append(item)
@@ -649,10 +679,11 @@ def report(
                 "rule": m.rule,
                 "currency": (m.left or m.right)[0].currency,
                 "amount": format_minor(
-                    0 if m.rule == "reversal" else sum(e.amount for e in m.left), decimals
+                    0 if m.rule == "reversal" else sum(e.amount for e in m.left),
+                    places((m.left or m.right)[0].currency),
                 ),
-                "left": [_row(e, decimals) for e in m.left],
-                "right": [_row(e, decimals) for e in m.right],
+                "left": [_row(e, places) for e in m.left],
+                "right": [_row(e, places) for e in m.right],
                 "references": sorted({e.reference for e in m.left + m.right if e.reference}),
                 "days_apart": _days_apart(m),
             }
@@ -663,12 +694,12 @@ def report(
             {
                 "kind": r.kind,
                 "detail": r.detail,
-                "left": [_entry(e, decimals) for e in r.left],
-                "right": [_entry(e, decimals) for e in r.right],
+                "left": [_entry(e, places) for e in r.left],
+                "right": [_entry(e, places) for e in r.right],
             }
             for r in result.review
         ],
         "rejected": [{"side": r.side, "row": r.row, "reason": r.reason} for r in rejected],
-        "excluded": [_entry(e, decimals) for e in excluded],
+        "excluded": [_entry(e, places) for e in excluded],
         "notes": list(result.notes),
     }

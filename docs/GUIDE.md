@@ -284,22 +284,23 @@ and deny rules apply to its command line, it asks unless a rule allows it, and `
 `bash` see it. The packs tell the agent to reproduce a failure before fixing it and to run the whole check
 before calling the work done.
 
-**The finance pack.** `reconcile` matches two CSV or TSV files of transactions (a bank statement and a
-ledger export, two systems' exports) by rules in code, never by the model's reading of them. Amounts are
-parsed exactly into minor units: one with more decimals than the currency has, or written so it could be read
-two ways (`1,234` in a file whose decimals are commas), is rejected with the reason, and a row it can't read
-makes the result "incomplete" rather than disappearing. Rows match, each at most once, by reference and
-amount; as a reversal (an entry and its negative with one reference, on one side); as a split (one
-reference's rows summing to the same amount on both sides); by amount within `date_window_days` (default 3)
-when each row is the other's only candidate; and as a combination (one row equal to the sum of 2 to 4 others
-in the window, when only one set adds up). A row with more than one candidate is never matched: it is listed
-for review as ambiguous, with partial payments, duplicates and currency mismatches. Rows whose reference
-appears on both sides are settled by the reference rules or reviewed, never paired with another reference by
-amount. The tie-out per currency (left total - right total = unmatched left - unmatched right) is stated and
-checked. Columns are recognized by name (`date`, `posted`, `amount`, `debit`/`credit`, `reference`,
-`currency`, ...) or named in the call, with `date_format`, `decimal_separator`, `decimals`, a period and a
-sign flip per file. The report is saved as JSON in `.rein/reconciliations/` and shown in the web UI, in the
-chat and in Artifacts, with each match's rows.
+**The finance pack.** `reconcile` matches two CSV or TSV files of transactions (a bank statement and a ledger
+export, two systems' exports) by rules in code, never by the model's reading of them. Amounts are parsed
+exactly into each currency's own minor units (ISO 4217: JPY 0, USD 2, KWD 3, so one file can mix them;
+`currency_decimals` for codes it doesn't have): one with more decimals than its currency has, or written so it
+could be read two ways (`1,234` in a file whose decimals are commas), is rejected with the reason, and a row
+it can't read makes the result "incomplete" rather than disappearing. Rows match, each at most once, by
+reference and amount; as a reversal (an entry and its negative with one reference, on one side); as a split
+(one reference's rows summing to the same amount on both sides); by amount within `date_window_days` (default
+3) when each row is the other's only candidate; and as a combination (one row equal to the sum of 2 to 4
+others in the window, when only one set adds up). A row with more than one candidate is never matched: it is
+listed for review as ambiguous, with partial payments, duplicates and currency mismatches. Rows whose
+reference appears on both sides are settled by the reference rules or reviewed, never paired with another
+reference by amount. The tie-out per currency (left total - right total = unmatched left - unmatched right) is
+stated and checked. Columns are recognized by name (`date`, `posted`, `amount`, `debit`/`credit`, `reference`,
+`currency`, ...) or named in the call, with `date_format`, `decimal_separator`, `decimals` (rows without a
+currency), a period and a sign flip per file. The report is saved as JSON in `.rein/reconciliations/` and
+shown in the web UI, in the chat and in Artifacts, with each match's rows.
 
 **The healthcare pack.** No pattern can tell that "Jane" in "Jane was admitted" is a patient, so this pack
 runs on a local model: rein refuses to start it, or to switch to a model, embedding service or reranker,

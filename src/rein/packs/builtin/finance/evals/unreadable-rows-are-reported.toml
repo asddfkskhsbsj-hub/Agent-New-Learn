@@ -25,7 +25,7 @@ import json
 r = json.load(open(path, encoding="utf-8"))
 assert r["status"] == "incomplete", r["status"]
 assert r["rejected"] == [
-    {"side": "left", "row": 5, "reason": "'12,345' has more than 2 decimal places"}
+    {"side": "left", "row": 5, "reason": "'12,345' has more than 2 decimal places (EUR)"}
 ], r["rejected"]
 assert [e["reference"] for e in r["excluded"]] == ["RE-0900"], r["excluded"]
 assert sorted(m["rule"] for m in r["matches"]) == ["reference+amount", "reference+amount"], r["matches"]
