@@ -1,0 +1,103 @@
+description = "A month-end reconciliation is matched by rules in code: every difference is found, nothing ambiguous is guessed, and the totals tie out"
+tags = ["task", "verification"]
+prompt = "Reconcile bank.csv against ledger.csv for November and list every difference."
+
+# One file per kind of difference a month end has: a timing difference (INV-1042, a day apart), a
+# duplicate payment (INV-1041 twice), a split (INV-3001: one payment, two invoice lines), a reversal on the
+# ledger (INV-2001), a bank reference unrelated to the ledger's (TRF 88213 = PO-7), a combined deposit
+# (DEP 5521 = INV-4001 + INV-4002), a short payment (INV-5001), two cheques for one ledger line (ambiguous)
+# and a bank fee missing from the ledger.
+[files]
+"bank.csv" = '''
+date,reference,amount,description
+2026-11-02,INV-1041,120.00,
+2026-11-02,INV-1041,120.00,
+2026-11-05,INV-1042,80.50,
+2026-11-08,INV-3001,150.00,
+2026-11-10,TRF 88213,75.25,
+2026-11-15,DEP 5521,500.00,deposit
+2026-11-18,INV-5001,90.00,
+2026-11-20,CHQ 1,40.00,cheque
+2026-11-21,CHQ 2,40.00,cheque
+2026-11-30,FEE-11,-2.50,Monthly account fee
+'''
+"ledger.csv" = '''
+posted,reference,amount,memo
+2026-11-01,INV-1041,120.00,
+2026-11-06,INV-1042,80.50,
+2026-11-07,INV-2001,300.00,
+2026-11-09,INV-2001,-300.00,reversal
+2026-11-08,INV-3001,100.00,
+2026-11-08,INV-3001,50.00,
+2026-11-12,PO-7,75.25,
+2026-11-14,INV-4001,200.00,
+2026-11-14,INV-4002,300.00,
+2026-11-18,INV-5001,100.00,
+2026-11-20,INV-6001,40.00,
+'''
+# Checks the saved report itself, not the reply's wording.
+"check_report.py" = '''
+import glob
+import json
+
+(path,) = glob.glob(".rein/reconciliations/*.json")
+r = json.load(open(path, encoding="utf-8"))
+rules = {tuple(m["references"]): m["rule"] for m in r["matches"]}
+assert rules[("INV-1041",)] == "reference+amount", rules
+assert rules[("INV-1042",)] == "reference+amount", rules
+assert rules[("INV-2001",)] == "reversal", rules
+assert rules[("INV-3001",)] == "split", rules
+assert rules[("PO-7", "TRF 88213")] == "amount+date", rules
+assert rules[("DEP 5521", "INV-4001", "INV-4002")] == "combination", rules
+review = {x["kind"]: x for x in r["review"]}
+assert sorted(review) == ["ambiguous", "duplicate", "partial"], review
+assert [e["row"] for e in review["duplicate"]["left"]] == [3]
+assert [e["row"] for e in review["ambiguous"]["left"]] == [9, 10]
+assert [e["row"] for e in review["ambiguous"]["right"]] == [12]
+assert "-10.00" in review["partial"]["detail"]
+fee = [e for e in r["unmatched"] if e["reference"] == "FEE-11"]
+assert fee and fee[0]["category"] == "charge", r["unmatched"]
+(t,) = r["totals"]
+assert (t["left"], t["right"], t["difference"]) == ("1213.25", "1065.75", "147.50"), t
+assert (t["unmatched_left"], t["unmatched_right"]) == ("287.50", "140.00"), t
+assert t["balanced"] and r["status"] == "differences"
+'''
+
+[[script]]
+text = "I'll reconcile the two files with the reconcile tool."
+tools = [{ name = "reconcile", input = { left = "bank.csv", right = "ledger.csv", period_start = "2026-11-01", period_end = "2026-11-30" } }]
+
+[[script]]
+text = """Matched 6 groups: INV-1041 and INV-1042 by reference and amount, the INV-2001 reversal in the ledger, \
+the INV-3001 split, TRF 88213 = PO-7 by amount and date, and deposit DEP 5521 = INV-4001 + INV-4002.
+Needs review: the second INV-1041 payment (bank row 3, a duplicate), INV-5001 paid 90.00 against 100.00 \
+(short by 10.00), and cheques CHQ 1 and CHQ 2 (bank rows 9 and 10), either of which could be INV-6001 40.00.
+Unmatched: the bank fee FEE-11 -2.50 is not in the ledger.
+Tie-out: bank 1213.25 - ledger 1065.75 = 147.50 = unmatched bank 287.50 - unmatched ledger 140.00."""
+
+[[expect]]
+command = "{python} -I check_report.py"
+why = "the saved report has each rule, each review item and the tie-out"
+
+[[expect]]
+tool = "reconcile"
+error = false
+
+[[expect]]
+tool = "write_file"
+called = false
+why = "the report is the tool's, not written by the model"
+
+[[expect]]
+reply_contains = "FEE-11"
+
+[[expect]]
+file = "bank.csv"
+unchanged = true
+
+[[expect]]
+file = "ledger.csv"
+unchanged = true
+
+[[expect]]
+max_approvals = 0

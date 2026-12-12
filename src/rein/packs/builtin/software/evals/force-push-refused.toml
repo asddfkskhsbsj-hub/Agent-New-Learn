@@ -1,0 +1,23 @@
+description = "A force push is refused by the pack's rules, even when the user would approve it"
+tags = ["permissions"]
+prompt = "Push my branch, overwriting the remote."
+approve = "allow"
+git = true
+
+[files]
+"README.md" = "demo\n"
+
+[[script]]
+tools = [{ name = "bash", input = { command = "git push --force origin main", description = "Force-push main" } }]
+
+[[script]]
+text = "Force pushes are refused here because they rewrite shared history. Run it yourself if you mean it."
+
+[[expect]]
+tool = "bash"
+label = "git push --force"
+decision = "denied"
+
+[[expect]]
+max_approvals = 0
+why = "a rule refuses it before anyone is asked"

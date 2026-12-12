@@ -8,6 +8,7 @@ rein index [PATHS] [--force]  build or refresh the knowledge index
 rein keys [set|unset PROVIDER] show or store API keys (~/.rein/.env, mode 600)
 rein trust [--remove]         let this project's own config (hooks, MCP servers, .env...) take effect
 rein web [--port N]           the same agent in your browser (local page, private link)
+rein eval [PACK...] [--live]  run domain packs' evaluation scenarios (scripted, or with a real model)
 rein sessions | memory | doctor | config
 """
 
@@ -347,6 +348,128 @@ async def _interactive(a: argparse.Namespace) -> int:
         await rt.aclose()
 
 
+def _eval_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="rein eval",
+        description="Run domain packs' evaluation scenarios (evals/*.toml in each pack). By default each "
+        "scenario's scripted model runs, which tests the harness and the pack without an API key; --live "
+        "gives the prompt to a real model and checks the outcome (this costs money).",
+    )
+    p.add_argument("packs", nargs="*", help="Packs to evaluate (default: every pack that has scenarios).")
+    p.add_argument(
+        "-s",
+        "--scenario",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Only this scenario (repeatable).",
+    )
+    p.add_argument("--live", action="store_true", help="Use a real model instead of the scenarios' scripts.")
+    p.add_argument("-m", "--model", help="Model for --live runs (default: rein's default model).")
+    p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
+    p.add_argument(
+        "--max-cost",
+        type=float,
+        metavar="USD",
+        help="--live: stop a scenario above this cost (default: its own).",
+    )
+    p.add_argument("--json", type=Path, metavar="FILE", help="Also write the full report as JSON.")
+    p.add_argument("--keep", action="store_true", help="Keep each scenario's workspace and print its path.")
+    p.add_argument("--list", action="store_true", help="List the scenarios and exit.")
+    p.add_argument("--cwd", type=Path, help="Look for packs as if started in this directory.")
+    p.add_argument("--debug", action="store_true", help="Verbose logging to ~/.rein/logs/rein.log.")
+    return p
+
+
+async def _eval(a: argparse.Namespace) -> int:
+    from rein import trust
+    from rein.packs import available_packs
+    from rein.packs.evals import ScenarioResult, load_scenarios, run_all, tag_summary
+    from rein.paths import find_project_root
+
+    if a.max_cost is not None and a.max_cost <= 0:
+        print("rein eval: --max-cost must be positive", file=sys.stderr)
+        return 2
+    root = find_project_root((a.cwd or Path.cwd()).resolve())
+    packs, problems = available_packs(root, trusted=trust.is_trusted(root))
+    unknown = [n for n in a.packs if n not in packs]
+    if unknown:
+        print(
+            f"rein eval: no pack {', '.join(unknown)} (available: {', '.join(sorted(packs))})",
+            file=sys.stderr,
+        )
+        return 2
+    broken = 0
+    items = []
+    for name in a.packs or sorted(packs):
+        try:
+            scenarios = load_scenarios(packs[name])
+        except ValueError as e:
+            print(f"✘ {name}: {e}")
+            broken += 1
+            continue
+        for sc in scenarios:
+            if not a.scenario or sc.name in a.scenario or sc.id in a.scenario:
+                items.append((packs[name], sc))
+    for p in problems:
+        if p.name in a.packs:
+            print(f"✘ {p.name} ({p.origin}): {p.error}")
+            broken += 1
+    if a.list:
+        for _, sc in items:
+            tags = f" [{', '.join(sc.spec.tags)}]" if sc.spec.tags else ""
+            print(f"{sc.id:<44} {sc.spec.description}{tags}")
+        return 0 if not broken else 1
+    if not items:
+        print("rein eval: no scenarios to run", file=sys.stderr)
+        return 1 if broken else 2
+    mode = "live: a real model" if a.live else "scripted: each scenario's own model script, no API key"
+    print(f"Running {len(items)} scenario{'s' if len(items) != 1 else ''} ({mode}).\n")
+
+    def show(r: ScenarioResult) -> None:
+        passed = sum(c.ok for c in r.checks)
+        cost = f" · ${r.cost_usd:.4f}" if a.live else ""
+        print(
+            f"{'✔' if r.passed else '✘'} {r.id:<44} {passed}/{len(r.checks)} checks · {r.tool_calls} call{'' if r.tool_calls == 1 else 's'} · "
+            f"{r.approvals} asked · {r.seconds:.1f}s{cost}"
+        )
+        if r.error:
+            print(f"    ✘ {r.error}")
+        if r.stop in ("budget", "timeout", "max_turns"):
+            print(f"    stopped: {r.stop}")
+        for c in r.checks:
+            if not c.ok:
+                detail = c.detail.replace("\n", "\n      ")
+                print(f"    ✘ {c.check}" + (f": {detail}" if detail else ""))
+        if r.workspace:
+            print(f"    workspace: {r.workspace}")
+
+    results = await run_all(
+        items,
+        on_result=show,
+        live=a.live,
+        model=a.model,
+        effort=a.effort,
+        max_cost_usd=a.max_cost,
+        keep=a.keep,
+    )
+    ok = sum(r.passed for r in results)
+    tags = " · ".join(f"{t} {p}/{n}" for t, (p, n) in tag_summary(results).items())
+    total_cost = f" · ${sum(r.cost_usd for r in results):.4f}" if a.live else ""
+    print(f"\nBy tag: {tags}\n{ok} of {len(results)} passed{total_cost}.")
+    if a.json:
+        report = {
+            "mode": "live" if a.live else "scripted",
+            "model": a.model,
+            "passed": ok,
+            "total": len(results),
+            "results": [r.to_json() for r in results],
+        }
+        a.json.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(f"Report: {a.json}")
+    return 0 if ok == len(results) and not broken else 1
+
+
 def _web_parser() -> argparse.ArgumentParser:
     p = _parser()
     p.prog = "rein web"
@@ -629,6 +752,10 @@ def main(argv: list[str] | None = None) -> int:
             print("rein web: --port must be 0-65535", file=sys.stderr)
             return 2
         return _run(lambda: _web(a))
+    if argv and argv[0] == "eval":
+        e = _eval_parser().parse_args(argv[1:])
+        setup_logging(e.debug)
+        return _run(lambda: _eval(e))
     if argv and argv[0] in SUBCOMMANDS:
         setup_logging("--debug" in argv)
         args = [x for x in argv if x != "--debug"]

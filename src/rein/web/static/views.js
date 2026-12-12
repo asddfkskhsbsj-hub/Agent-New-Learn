@@ -169,6 +169,7 @@
     );
     api("file", { path: item.path }).then((f) => {
       if (!f) return body.replaceChildren(empty("Could not open it."));
+      if (f.display?.kind === "reconciliation") return body.replaceChildren(R.reconView(f.display));
       if (f.text == null) return body.replaceChildren(empty(f.reason || "Can't show this file."));
       if (/\.(md|markdown)$/i.test(f.path)) {
         const p = h("div", { class: "prose compact" });
@@ -215,15 +216,16 @@
       const data = await api("artifacts");
       if (current !== "artifacts") return;
       const pane = h("div", { class: "split-preview" }, empty("Select an artifact to preview it."));
-      const kinds = { report: ["Report", "accent"], output: ["Saved output", "muted"], file: ["File", ""] };
+      const kinds = { report: ["Report", "accent"], reconciliation: ["Reconciliation", "ok"], output: ["Saved output", "muted"], file: ["File", ""] };
+      const icons = { report: "alert", reconciliation: "list", output: "box", file: "file" };
       const list = (data.items || []).map((a) =>
         h("button", { class: "list-row", type: "button", onclick: (e) => { mark(e.currentTarget); preview(pane, a); } },
-          icon(a.kind === "report" ? "alert" : a.kind === "output" ? "box" : "file"),
+          icon(icons[a.kind] || "file"),
           h("span", { class: "list-main" }, h("span", { class: "list-title" }, basename(a.path)), h("span", { class: "list-sub" }, a.path)),
           badge(...kinds[a.kind]),
           h("span", { class: "list-meta" }, ago(a.modified))));
       view.replaceChildren(frame("Artifacts", [],
-        h("p", { class: "view-note" }, "What rein produced in this project: postmortems, saved long outputs, and the files the agent wrote or edited."),
+        h("p", { class: "view-note" }, "What rein produced in this project: postmortems, reconciliation reports, saved long outputs, and the files the agent wrote or edited."),
         list.length ? h("div", { class: "split" }, h("div", { class: "split-list" }, list), pane) : empty("Nothing yet. Reports, saved outputs and files the agent writes will appear here.")));
     },
 
@@ -269,13 +271,14 @@
           h("div", { class: "card-meta" },
             badge(p.origin === "builtin" ? "built in" : p.origin, "muted"),
             ...p.tools.map((t) => badge(t)),
-            p.redact.length ? badge(`redacts ${p.redact.join(", ")}`, "accent") : null,
             p.runbooks.length ? badge(plural(p.runbooks.length, "runbook")) : null),
+          // Each on its own line, so the action row stays one line and lines up across a row of cards.
+          p.redact.length ? h("p", { class: "card-line" }, h("span", { class: "card-line-key" }, "Redacts"), p.redact.join(", ")) : null,
+          p.prompts.length ? h("p", { class: "card-line card-hint" }, p.prompts.map((x) => `/${x.name}`).join("  ")) : null,
           h("div", { class: "card-actions" },
             p.name === active
               ? badge("Active in this project", "accent")
-              : button("Use in this project", () => setPack(p.name), "btn primary small"),
-            p.prompts.length ? h("span", { class: "card-hint" }, p.prompts.map((x) => `/${x.name}`).join("  ")) : null));
+              : button("Use in this project", () => setPack(p.name), "btn primary small")));
       const none = h("article", { class: `card pack-card${!active ? " on" : ""}` },
         h("div", { class: "card-top" }, h("div", { class: "card-text" }, h("p", { class: "card-title" }, "No domain pack"), h("p", { class: "card-sub" }, "The general-purpose agent, with no domain instructions, extra tools or redaction."))),
         h("div", { class: "card-actions" }, !active ? badge("Active in this project", "accent") : button("Use no pack", () => setPack("none"), "btn outline small")));
@@ -373,6 +376,7 @@
     approved_always: ["always", "ok"],
     denied: ["denied", "danger"],
     denied_by_user: ["you denied", "warn"],
+    by_user: ["you decided", "ok"],
     blocked: ["blocked", "danger"],
     needs_approval: ["no approver", "warn"],
     invalid: ["invalid", "danger"],

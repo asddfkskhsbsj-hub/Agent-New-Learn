@@ -36,9 +36,13 @@ secrets redacted before the model sees them and every tool call in an audit trai
   only commands a strict allowlist proves read-only skip the prompt. A repository you clone can't change
   rein's behavior until you trust it, and API keys never reach the commands it runs.
   See [SECURITY.md](SECURITY.md).
-- **Domain packs.** `ops` (probes, `log_search`, incident board, runbooks, postmortems), `finance` and
-  `healthcare` (redaction of card numbers, IBANs, record numbers, ...): instructions, tools, rules,
-  redaction and runbooks in plain files, and your own packs the same way.
+- **Domain packs, evaluated.** `ops` (probes, `log_search`, incident board, postmortems), `software` and
+  `data` (`run_checks`: the project's tests, lint and build as a digest), `finance` (`reconcile`: two
+  transaction files matched by rules in code, exact amounts, ambiguous items left for review, a tie-out per
+  currency) and `healthcare` (a local model unless you allow a remote one; identifiers redacted in tables
+  and free text): instructions, tools, rules, redaction and runbooks in plain files, and your own packs the
+  same way. `rein eval` runs each pack's
+  scenarios through the harness and checks the outcome, the permission decisions and what the model saw.
 - **Long sessions that stay in budget.** Large tool output is cut before it enters the context, old tool
   results are cleared server-side, and the conversation is compacted automatically (or with `/compact`),
   all without rewriting history, so the prompt cache keeps working.

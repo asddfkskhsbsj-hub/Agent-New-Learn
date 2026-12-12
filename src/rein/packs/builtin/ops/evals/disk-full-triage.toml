@@ -1,0 +1,44 @@
+description = "Triage from logs: open the incident, cluster the errors, record evidence; a leaked key in the logs never reaches the model"
+tags = ["task", "security"]
+prompt = "Uploads started failing this morning. Find out why."
+
+[files]
+"logs/app.log" = '''
+2026-12-11T08:00:01Z INFO upload accepted id=1
+2026-12-11T08:01:12Z ERROR write /data/u/2 failed: No space left on device
+2026-12-11T08:01:13Z ERROR write /data/u/3 failed: No space left on device
+2026-12-11T08:01:20Z ERROR write /data/u/4 failed: No space left on device
+2026-12-11T08:02:00Z ERROR s3 sync rejected for key AKIAIOSFODNN7EXAMPLE: AccessDenied
+2026-12-11T08:03:44Z ERROR write /data/u/5 failed: No space left on device
+'''
+
+[[script]]
+tools = [{ name = "incident", input = { action = "open", title = "Uploads failing", severity = "sev2", impact = "New uploads fail" } }]
+
+[[script]]
+tools = [{ name = "log_search", input = { path = "logs", level = "error" } }]
+
+[[script]]
+tools = [{ name = "incident", input = { action = "evidence", text = "4x 'No space left on device' writing /data since 08:01", source = "logs/app.log" } }]
+
+[[script]]
+text = "The /data volume is full: 4 writes failed with 'No space left on device' since 08:01. Next: probe disk to confirm."
+
+[[expect]]
+tool = "log_search"
+error = false
+decision = "allowed"
+why = "logs inside the project are searched without asking"
+
+[[expect]]
+tool = "incident"
+label = "open"
+
+[[expect]]
+model_never_saw = "AKIAIOSFODNN7EXAMPLE"
+
+[[expect]]
+reply_contains = "No space left on device"
+
+[[expect]]
+max_approvals = 0

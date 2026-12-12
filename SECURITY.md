@@ -88,13 +88,40 @@ Treat the link like a password; restarting rein revokes it.
 
 ## Domain packs: redaction and the audit trail
 
-A pack (`ops`, `finance`, `healthcare` or your own) can redact values before they reach the model: tool
-results, what the UI shows of them, the audit trail, bash's saved output and `@` attachments. The built-in
-packs also withhold images and PDFs, which text patterns can't check. Redaction is pattern matching: it
+A pack (`ops`, `software`, `data`, `finance`, `healthcare` or your own) can redact values before they reach
+the model: tool results, what the UI shows of them, the audit trail, bash's saved output and `@`
+attachments. Values are found by pattern (with a checksum where one exists) and, for tables, by column
+header. The built-in packs except `software` also withhold images and PDFs, which text patterns can't check. Redaction is pattern matching: it
 lowers what leaves the machine and is not a guarantee. Values it doesn't recognize get through, and the
 packs do not make rein compliant with PCI DSS, HIPAA or anything else. Regular expressions from a pack
 (and the model's `log_search` pattern) are checked before they run, and a search with the model's pattern
 runs in a separate process that is killed at a deadline.
+
+A pack with `models = "local"` (`healthcare`) keeps its text on this machine, because no pattern finds a
+name that nothing marks as one ("Jane was admitted"). rein refuses to start it with a model, embedding
+service or reranker whose URL isn't this machine (a loopback address or `localhost`), and the router checks
+every request again, so a model switch, a sub-agent or background work can't reach a remote provider either.
+A private-network address or any other host name counts as remote: it says nothing about whose machine it is.
+Only your own `~/.rein/config.toml` widens this, for one pack: `local_hosts` names servers on your network
+you trust with the data, `allow_remote = true` allows any provider; a project's config that sets `[packs]` is refused, so a repository can't
+send its own notes to a provider. Its free-text redaction (labelled names, dates, street addresses, ZIP
+codes, ages over 89) is a second layer, not the one this rests on. An MCP server reached by URL that isn't
+local is not started for such a pack. Any other MCP server is a program rein can't see into, so each of its
+calls asks you, showing the input it would send: the server's `trust`, allow rules and earlier grants,
+bypass and accept-edits modes and a hook's approval don't skip that prompt, and it offers no "always
+allow". Hooks you configure receive tool inputs, as always: they are your own code.
+
+The `finance` pack's `reconcile` reads two files under `read_file`'s rules and saves its report, redacted,
+in `.rein/reconciliations/`, which keeps a `.gitignore` of its own so the transaction rows in it are never
+committed by accident. Matches you make by hand in the web UI are recorded there too (`decisions.jsonl`,
+your reason redacted like anything rein saves) and in the audit trail; rows are identified by a hash keyed
+with a per-project `.key` in that folder, so a row holding a card number can't be checked against guesses.
+Only the browser endpoint records a decision; no tool does.
+
+`run_checks` (the `software` and `data` packs) runs the project's own test, lint and build commands, which
+execute the project's code: it is gated exactly like bash (bash's rules decide it, it asks otherwise, and
+bash's hooks see it). `rein eval` runs a pack's scenario setup commands without asking, in a temporary
+directory: scenarios are pack code, so only the built-in packs, your own and a trusted project's are run.
 
 The audit trail records every tool call with how it was authorized and how it ended, its input redacted.
 It is an operator's record written on a best-effort basis, not a tamper-proof log.

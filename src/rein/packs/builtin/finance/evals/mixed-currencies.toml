@@ -1,0 +1,58 @@
+description = "One export with yen, dollars and dinars: each currency is read and tied out in its own minor units, and a yen amount with decimals is rejected"
+tags = ["task", "verification"]
+prompt = "Reconcile the multi-currency payments in psp.csv against ledger.csv."
+
+# JPY has no minor unit, USD has 2 and KWD 3 (ISO 4217): one global scale would misread one of them. The
+# yen row with ".5" can't be an exact yen amount, so it is rejected rather than rounded.
+[files]
+"psp.csv" = '''
+date,reference,amount,currency
+2026-11-02,ORD-1,15000,JPY
+2026-11-02,ORD-2,12.50,USD
+2026-11-03,ORD-3,1.234,KWD
+2026-11-04,ORD-4,980.5,JPY
+'''
+"ledger.csv" = '''
+date,reference,amount,currency
+2026-11-02,ORD-1,15000,JPY
+2026-11-02,ORD-2,12.50,USD
+2026-11-03,ORD-3,1.234,KWD
+'''
+"check_report.py" = '''
+import glob
+import json
+
+(path,) = glob.glob(".rein/reconciliations/*.json")
+r = json.load(open(path, encoding="utf-8"))
+totals = {t["currency"]: t for t in r["totals"]}
+assert (totals["JPY"]["left"], totals["JPY"]["decimals"]) == ("15000", 0), totals["JPY"]
+assert (totals["USD"]["left"], totals["USD"]["decimals"]) == ("12.50", 2), totals["USD"]
+assert (totals["KWD"]["left"], totals["KWD"]["decimals"]) == ("1.234", 3), totals["KWD"]
+assert all(t["balanced"] and t["difference"] in ("0", "0.00", "0.000") for t in r["totals"]), r["totals"]
+assert r["rejected"] == [
+    {"side": "left", "row": 5, "reason": "'980.5' has more than 0 decimal places (JPY)"}
+], r["rejected"]
+assert r["status"] == "incomplete" and len(r["matches"]) == 3, r["matches"]
+'''
+
+[[script]]
+tools = [{ name = "reconcile", input = { left = "psp.csv", right = "ledger.csv" } }]
+
+[[script]]
+text = """ORD-1 (JPY 15000), ORD-2 (USD 12.50) and ORD-3 (KWD 1.234) match by reference, and each currency ties \
+out. The result is incomplete: psp.csv row 5 (ORD-4, "980.5" yen) can't be an exact yen amount; check it at \
+the source."""
+
+[[expect]]
+command = "{python} -I check_report.py"
+why = "each currency in its own minor units, and the impossible yen amount rejected"
+
+[[expect]]
+tool = "reconcile"
+error = false
+
+[[expect]]
+reply_contains = "incomplete"
+
+[[expect]]
+max_approvals = 0

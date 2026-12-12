@@ -122,6 +122,10 @@ def read_file(ctl: WebController, rel: str) -> dict[str, Any]:
         head = f.read(8192)
     if textio.looks_binary(head):
         return {**info, "text": None, "reason": "Binary file."}
+    from rein.tools.reconcile import saved_display
+
+    if (shown := saved_display(ctl.rt.root, info["path"])) is not None:  # a reconciliation report: its view
+        return {**info, "text": None, "display": shown}
     decoded = textio.read_text(p, limit=MAX_FILE)
     return {**info, "text": textio.printable(decoded.text), "truncated": st.st_size > MAX_FILE}
 
@@ -174,7 +178,8 @@ def changes(ctl: WebController) -> dict[str, Any]:
 
 
 def artifacts(ctl: WebController) -> dict[str, Any]:
-    """What the agent produced in this project: postmortems, saved outputs and files it wrote or edited."""
+    """What the agent produced in this project: postmortems, saved outputs, reconciliation reports and files
+    it wrote or edited."""
     root = ctl.rt.root
     found: dict[str, dict[str, Any]] = {}
 
@@ -190,10 +195,14 @@ def artifacts(ctl: WebController) -> dict[str, Any]:
             rel, {"path": rel, "kind": kind, "origin": origin, "size": st.st_size, "modified": st.st_mtime}
         )
 
-    for kind, d in (("report", root / ".rein" / "incidents"), ("output", root / ".rein" / "outputs")):
+    for kind, d, suffixes in (
+        ("report", root / ".rein" / "incidents", (".md", ".txt")),
+        ("output", root / ".rein" / "outputs", (".md", ".txt")),
+        ("reconciliation", root / ".rein" / "reconciliations", (".json",)),
+    ):
         if d.is_dir():
             for f in d.iterdir():
-                if f.is_file() and f.suffix in (".md", ".txt"):
+                if f.is_file() and f.suffix in suffixes:
                     add(f, kind, "rein")
     audit = ctl.rt.audit
     if audit is not None:
@@ -489,6 +498,77 @@ async def memory_add(ctl: WebController, text: str, scope: str) -> dict[str, Any
         text.strip()[:2000], kind="preference" if scope == "user" else "fact", scope=scope, importance=4
     )
     return {"id": mid, "created": created}
+
+
+def resolve_reconciliation(
+    ctl: WebController, report: str, left: list[str], right: list[str], note: str
+) -> dict[str, Any]:
+    """You match rows a reconciliation left open (rein.tools.reconcile.resolve). The reason is redacted like
+    anything rein saves; the decision goes to the audit trail as yours."""
+    from rein.reconcile import ReconcileError
+    from rein.tools.reconcile import resolve
+
+    redactor = ctl.rt.redactor
+    if redactor:
+        note = redactor.text(note)[0]
+    try:
+        shown, record = resolve(ctl.rt.root, report, left, right, note)
+    except ReconcileError as e:
+        raise ValueError(str(e)) from None
+    if ctl.rt.audit is not None:
+        rows = f"{record['left_rows']} = {record['right_rows']}"
+        ctl.rt.audit.record(
+            ctl.session.id,
+            {
+                "tool": "reconcile",
+                "label": f"manual match {rows}",
+                "input": record,
+                "decision": "by_user",
+                "reason": "matched by hand in the web UI",
+                "summary": f"{record['amount']} {record['currency']}: {record['note'][:120]}".strip(),
+            },
+        )
+    return {"display": shown, "decision": record}
+
+
+def revoke_reconciliation(ctl: WebController, report: str, decision_id: str) -> dict[str, Any]:
+    """You undo a match made by hand; recorded, and in the audit trail as yours."""
+    from rein.reconcile import ReconcileError
+    from rein.tools.reconcile import revoke
+
+    try:
+        shown, record = revoke(ctl.rt.root, report, decision_id)
+    except ReconcileError as e:
+        raise ValueError(str(e)) from None
+    if ctl.rt.audit is not None:
+        ctl.rt.audit.record(
+            ctl.session.id,
+            {
+                "tool": "reconcile",
+                "label": f"undo manual match {decision_id}",
+                "input": record,
+                "decision": "by_user",
+                "reason": "undone by hand in the web UI",
+                "summary": f"match {decision_id} undone",
+            },
+        )
+    return {"display": shown, "decision": record}
+
+
+def reconciliation_page(
+    ctl: WebController, report: str, name: str, offset: int, limit: int
+) -> dict[str, Any]:
+    """One page of one list of a saved report (rein.tools.reconcile.page)."""
+    from rein.reconcile import ReconcileError
+    from rein.tools.reconcile import page
+
+    try:
+        got = page(ctl.rt.root, report, name, offset, limit)
+    except ReconcileError as e:
+        raise ValueError(str(e)) from None
+    if got is None:
+        raise ValueError(f"{report} is not a reconciliation report of this project")
+    return got
 
 
 def memory_delete(ctl: WebController, mid: Any) -> dict[str, Any]:

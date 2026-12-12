@@ -27,6 +27,7 @@ import numpy as np
 
 from rein import textio
 from rein.config import RagConfig
+from rein.paths import UnsafePath, project_state_dir
 from rein.rag.chunking import TEXT_EXT, Chunk, chunk_document
 from rein.rag.embeddings import Embedder
 from rein.rag.rerank import Reranker
@@ -114,6 +115,10 @@ class KnowledgeBase:
         self.reranker = reranker
         self.redact = redact  # the pack's redaction, for what leaves the machine (see _egress)
         self._outside: list[str] = []  # configured paths the last collection skipped (outside the project)
+        if db_path is None:  # the project's own: in a real .rein folder, and not a link (SQLite follows one)
+            project_state_dir(root)
+            if (root / ".rein" / "knowledge.db").is_symlink():
+                raise UnsafePath(f"{root / '.rein' / 'knowledge.db'} is a link: rein won't write through it")
         path = db_path or (root / ".rein" / "knowledge.db")
         self.db = Database(path, migrations=KB_MIGRATIONS)
         self._ann_path = path.with_name(path.name + ".usearch")  # (git-ignored with knowledge.db*)
@@ -305,13 +310,16 @@ class KnowledgeBase:
         conn.execute("DELETE FROM documents WHERE id=?", (doc_id,))  # type: ignore[attr-defined]
 
     async def _contextualize(self, doc: str, chunks: list[Chunk]) -> list[str]:
+        """A model's line of context per chunk. The document and the chunk leave the machine, so they go
+        through the pack's redaction first, as embeddings and reranking do (_egress)."""
         assert self.contextualizer is not None
         sem = asyncio.Semaphore(4)
+        doc = self._egress(doc)
 
         async def one(ch: Chunk) -> str:
             async with sem:
                 try:
-                    return (await self.contextualizer(doc, ch.text)).strip()[:600]  # type: ignore[misc]
+                    return (await self.contextualizer(doc, self._egress(ch.text))).strip()[:600]  # type: ignore[misc]
                 except Exception as e:
                     log.warning("contextual retrieval failed for a chunk: %s", e)
                     return ""

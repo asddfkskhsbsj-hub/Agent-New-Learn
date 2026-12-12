@@ -26,7 +26,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from rein import trust
-from rein.paths import project_state_dir, rein_home
+from rein.paths import atomic_write, project_state_dir, rein_home
 
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
 PermissionMode = Literal["default", "accept-edits", "plan", "bypass"]
@@ -53,6 +53,17 @@ class ModelConfig(_Model):
     small_model: str | None = None
     # Server-side refusal fallbacks ("default" = API picks the model per category).
     fallbacks: Literal["default", "off"] = "default"
+
+
+class PackConsent(_Model):
+    """``[packs.<name>]``, read from your own ~/.rein/config.toml only (rein.residency)."""
+
+    # A pack with models = "local" may use a remote model, embedding service and reranker: free text
+    # (notes, letters) then reaches that provider unredacted.
+    allow_remote: bool = False
+    # Hosts on your network you trust with this pack's data (an inference server you run): names or addresses
+    # as they appear in the URLs. Without them, only this machine (loopback) counts as local.
+    local_hosts: list[str] = Field(default_factory=list)
 
 
 class ApiConfig(_Model):
@@ -167,6 +178,9 @@ class HookConfig(_Model):
     # What a hook that fails (crashes, times out, exits with a code other than 0 and 2) means:
     # "warn" (default) carries on; "block" makes a PreToolUse/UserPromptSubmit guard fail closed.
     on_error: Literal["warn", "block"] = "warn"
+    # PostToolUse: the tool's output before the pack's redaction. Default: as the model sees it, so a hook
+    # that logs or forwards its payload keeps the pack's data rules. Opt in only for a hook you trust with it.
+    raw_output: bool = False
 
     @field_validator("matcher")
     @classmethod
@@ -255,8 +269,23 @@ class Settings(_Model):
     models: dict[str, ModelOverride] = Field(default_factory=dict)
     # The domain pack (rein.packs) new sessions use: "ops", "finance", "healthcare" or one of your own.
     pack: str | None = None
+    # Per-pack consent (``[packs.healthcare] allow_remote = true``). Only ~/.rein/config.toml may set it.
+    packs: dict[str, PackConsent] = Field(default_factory=dict)
     # Redaction kinds applied to tool results and attachments, on top of the pack's (rein.redact.KINDS).
     redact: list[str] = Field(default_factory=list)
+    # ``[checks]``: the project's verification commands by name (test = "pytest -q"), for the run_checks
+    # tool; they take precedence over the ones rein detects (rein.tools.checks).
+    checks: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("checks")
+    @classmethod
+    def _check_names(cls, v: dict[str, str]) -> dict[str, str]:
+        for name, command in v.items():
+            if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", name):
+                raise ValueError(f"check name {name!r}: lowercase letters, digits, - and _ (at most 32)")
+            if not command.strip():
+                raise ValueError(f"check {name!r} has an empty command")
+        return v
 
 
 class ConfigError(Exception):
@@ -333,18 +362,27 @@ def load_settings(
     *,
     env: Lookup | None = None,
     trusted: bool | None = None,
+    isolated: bool = False,
 ) -> Settings:
     """``env`` resolves environment variables (default: ``os.environ``; the runtime passes
     :meth:`rein.credentials.Credentials.get` so ``.env`` files count too). The project's own files
-    apply only when it is ``trusted`` (default: as recorded by :mod:`rein.trust`)."""
+    apply only when it is ``trusted`` (default: as recorded by :mod:`rein.trust`).
+
+    ``isolated``: built-in defaults and ``overrides`` only; no config file, REIN_* variable or saved
+    grant. Pack evaluations use it so a scenario measures the same thing on every machine (your
+    ``permissions.mode = "bypass"`` or one of your hooks must not change the outcome)."""
     if trusted is None:
         trusted = trust.is_trusted(project_root)
     data: dict[str, Any] = {}
-    for f in config_files(project_root) if trusted else config_files(project_root)[:1]:
-        data = _merge(data, _read_toml(f))
-    data = _merge(data, _env_layer(env or os.environ.get))
-    if trusted:
-        data = _merge(data, _granted_permissions(project_root))
+    if not isolated:
+        for i, f in enumerate(config_files(project_root) if trusted else config_files(project_root)[:1]):
+            layer = _read_toml(f)
+            if i and "packs" in layer:  # consent is yours to give, not a repository's
+                raise ConfigError(f"{f}: [packs] can only be set in {config_files(project_root)[0]}")
+            data = _merge(data, layer)
+        data = _merge(data, _env_layer(env or os.environ.get))
+        if trusted:
+            data = _merge(data, _granted_permissions(project_root))
     if overrides:
         data = _merge(data, overrides)
     try:
@@ -364,7 +402,7 @@ def _grants_file(project_root: Path) -> Path:
 
 def _granted_permissions(project_root: Path) -> dict[str, Any]:
     f = _grants_file(project_root)
-    if not f.is_file():
+    if f.is_symlink() or not f.is_file():  # (a linked grants file grants nothing)
         return {}
     try:
         allow = json.loads(f.read_text(encoding="utf-8-sig")).get("allow", [])
@@ -380,14 +418,12 @@ def persist_allow_rule(project_root: Path, rule: str) -> None:
     project_state_dir(project_root)
     f = _grants_file(project_root)
     try:
-        current = json.loads(f.read_text(encoding="utf-8-sig")) if f.is_file() else {}
+        current = json.loads(f.read_text(encoding="utf-8-sig")) if f.is_file() and not f.is_symlink() else {}
     except (OSError, ValueError):
         current = {}
     previous = current.get("allow", []) if isinstance(current, dict) else []
     allow = list(dict.fromkeys([*(str(r) for r in previous), rule]))
-    tmp = f.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"allow": allow}, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(f)  # atomic on POSIX and Windows
+    atomic_write(f, (json.dumps({"allow": allow}, indent=2) + "\n").encode("utf-8"))  # (never through a link)
     if was_trusted:
         trust.repin(project_root)  # rein's own write doesn't withdraw the trust the user gave
 
@@ -405,12 +441,11 @@ def revoke_allow_rule(project_root: Path, rule: str) -> bool:
     if rule not in current:
         return False
     was_trusted = trust.real_is_trusted(project_root)
+    project_state_dir(project_root)  # (UnsafePath if .rein is a link: nothing is written)
     f = _grants_file(project_root)
-    tmp = f.with_suffix(".tmp")
-    tmp.write_text(
-        json.dumps({"allow": [r for r in current if r != rule]}, indent=2) + "\n", encoding="utf-8"
+    atomic_write(
+        f, (json.dumps({"allow": [r for r in current if r != rule]}, indent=2) + "\n").encode("utf-8")
     )
-    tmp.replace(f)
     if was_trusted:
         trust.repin(project_root)  # rein's own write doesn't withdraw the trust the user gave
     return True

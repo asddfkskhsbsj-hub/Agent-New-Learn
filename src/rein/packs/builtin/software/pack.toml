@@ -1,0 +1,36 @@
+name = "software"
+title = "Software engineering"
+description = "Change code with evidence: reproduce a bug before fixing it, make the smallest change, verify it with the project's own checks (run_checks), and review changes without touching them. Secrets in tool results are redacted."
+tools = ["checks", "runbook"]
+redact = ["secrets", "assignments"]  # .env files, CI logs and config dumps leak tokens
+redact_attachments = true
+starters = [
+  "The test suite is failing. Find out why and fix it.",
+  "Review my uncommitted changes: bugs and risks first.",
+  "Upgrade one dependency and prove nothing broke.",
+]
+
+[permissions]
+# Everything that isn't read-only already asks. These rewrite history other people depend on, so they are
+# refused even when approved or in bypass mode; run them yourself if you mean it. A push is recognized
+# wherever its options and refspecs are written (-fu, a +ref or :ref, --force-with-lease, after the
+# remote): see shell_policy.push_forms.
+deny = [
+  "bash(git push --force*)", "bash(git push -f:*)", "bash(git push --mirror*)",
+  "bash(git push --delete*)", "bash(git push -d:*)",
+]
+
+[[prompts]]
+name = "fix"
+description = "Reproduce a bug or failing test, fix the cause, and prove it"
+file = "prompts/fix.md"
+
+[[prompts]]
+name = "review"
+description = "Review changes read-only: findings by severity, each with a fix"
+file = "prompts/review.md"
+
+[[prompts]]
+name = "refactor"
+description = "Restructure code without changing its behaviour, checks green at every step"
+file = "prompts/refactor.md"

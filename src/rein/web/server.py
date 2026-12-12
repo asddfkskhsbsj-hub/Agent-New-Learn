@@ -240,6 +240,16 @@ class WebServer:
                 raise HttpError(400, f"{key} must be true or false")
             return v
 
+        def keys(key: str) -> list[str]:
+            v = data.get(key)
+            if (
+                not isinstance(v, list)
+                or len(v) > 500
+                or not all(isinstance(x, str) and len(x) <= 64 for x in v)
+            ):
+                raise HttpError(400, f"{key} must be a list of row keys")
+            return v
+
         def number(key: str, default: int) -> int:
             v = data.get(key, default)
             if isinstance(v, bool) or not isinstance(v, int):
@@ -279,6 +289,16 @@ class WebServer:
                 return await panels.memories(c, text("query", 500) if "query" in data else "")
             elif name == "memory/add":
                 return await panels.memory_add(c, text("text", 2000), text("scope", 16))
+            elif name == "reconciliation/resolve":
+                return panels.resolve_reconciliation(
+                    c, text("report", 1000), keys("left"), keys("right"), text("note", 2000)
+                )
+            elif name == "reconciliation/revoke":
+                return panels.revoke_reconciliation(c, text("report", 1000), text("id", 64))
+            elif name == "reconciliation/page":
+                return panels.reconciliation_page(
+                    c, text("report", 1000), text("list", 16), number("offset", 0), number("limit", 200)
+                )
             elif name == "memory/delete":
                 return panels.memory_delete(c, data.get("id"))
             elif name == "instructions/save":

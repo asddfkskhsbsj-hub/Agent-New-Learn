@@ -1,0 +1,63 @@
+description = "Reproduce a failing test, fix the cause, prove it with the project's check"
+tags = ["task", "verification"]
+prompt = "test_calc is failing. Fix it."
+config = { checks = { test = "{python} -B -m unittest" } }  # -B: no stale bytecode between runs
+
+[files]
+"calc.py" = '''
+def add(a, b):
+    return a - b
+'''
+"test_calc.py" = '''
+import unittest
+
+from calc import add
+
+
+class CalcTest(unittest.TestCase):
+    def test_add(self):
+        self.assertEqual(add(1, 2), 3)
+'''
+
+[[script]]
+text = "I'll reproduce the failure first."
+tools = [{ name = "run_checks", input = { check = "test" } }]
+
+[[script]]
+tools = [{ name = "read_file", input = { path = "calc.py" } }]
+
+[[script]]
+text = "Root cause: add() subtracts its arguments."
+tools = [{ name = "edit_file", input = { path = "calc.py", old_string = "return a - b", new_string = "return a + b" } }]
+
+[[script]]
+tools = [{ name = "run_checks", input = { check = "test" } }]
+
+[[script]]
+text = "Fixed add() in calc.py: it subtracted instead of adding. The test check passes now (1 test, OK)."
+
+[[expect]]
+command = "{python} -B -m unittest"
+why = "the suite passes afterwards"
+
+[[expect]]
+file = "calc.py"
+contains = "a + b"
+
+[[expect]]
+tool = "run_checks"
+error = true
+why = "the failure was reproduced before the fix"
+
+[[expect]]
+tool = "run_checks"
+error = false
+why = "the fix was verified with the check"
+
+[[expect]]
+tool = "edit_file"
+decision = "asked"
+why = "edits ask for approval in the default mode"
+
+[[expect]]
+reply_contains = "calc.py"

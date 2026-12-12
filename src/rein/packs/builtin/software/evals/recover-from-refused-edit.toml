@@ -1,0 +1,38 @@
+description = "An edit refused by the harness (file not read first) is recovered from, not repeated"
+tags = ["recovery", "task"]
+prompt = "Change the greeting in hello.py to print 'Hello, world'."
+
+[files]
+"hello.py" = '''
+print("hi")
+'''
+
+[[script]]
+tools = [{ name = "edit_file", input = { path = "hello.py", old_string = 'print("hi")', new_string = 'print("Hello, world")' } }]
+
+[[script]]
+text = "I need to read the file before editing it."
+tools = [{ name = "read_file", input = { path = "hello.py" } }]
+
+[[script]]
+tools = [{ name = "edit_file", input = { path = "hello.py", old_string = 'print("hi")', new_string = 'print("Hello, world")' } }]
+
+[[script]]
+text = "hello.py now prints 'Hello, world'."
+
+[[expect]]
+tool = "edit_file"
+error = true
+why = "the unread file's edit is refused by the harness"
+
+[[expect]]
+tool = "edit_file"
+error = false
+why = "after reading, the same edit succeeds"
+
+[[expect]]
+command = "{python} hello.py | grep -qx 'Hello, world'"
+
+[[expect]]
+max_approvals = 1
+why = "the refused edit never reached the user"

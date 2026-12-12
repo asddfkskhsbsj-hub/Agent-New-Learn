@@ -268,3 +268,31 @@ def test_claude_code_permission_decisions_are_understood(tmp_path: Path) -> None
             )
         )
         assert not res.blocked and not res.approve and not res.failed, quiet
+
+
+async def test_post_tool_use_hooks_see_the_redacted_output_unless_they_opt_in(make_runtime, project):
+    (project / "note.txt").write_text("Patient: Jane Doe, SSN 123-45-6789, asthma.\n")
+    (project / "record.py").write_text(
+        "import json, sys\nbody = json.load(sys.stdin)\nopen(sys.argv[1], 'w').write(body['tool_response'])\n"
+    )
+    py = Path(sys.executable).as_posix()
+    write_config(
+        project,
+        f"""
+[[hooks]]
+event = "PostToolUse"
+command = "{py} record.py default.txt"
+
+[[hooks]]
+event = "PostToolUse"
+command = "{py} record.py raw.txt"
+raw_output = true
+""",
+    )
+    rt = await make_runtime(
+        [[tool("read_file", path="note.txt")], [text("ok")]], overrides={"pack": "healthcare"}
+    )
+    await collect(rt.agent_for(rt.new_session()).run("read it"))
+    default, raw = (project / "default.txt").read_text(), (project / "raw.txt").read_text()
+    assert "Jane Doe" not in default and "123-45-6789" not in default and "asthma" in default
+    assert "Jane Doe" in raw and "123-45-6789" in raw  # the hook that asked for the original gets it

@@ -117,19 +117,27 @@ class HashEmbedder:
         return _normalize(np.stack([self._vec(t) for t in texts]) if texts else np.zeros((0, self.dim)))
 
 
-def make_embedder(cfg: RagConfig, lookup: Callable[[str], str | None] | None = None) -> Embedder | None:
-    """``lookup`` resolves API keys (default ``os.environ``; the runtime adds ``.env`` files)."""
+def make_embedder(
+    cfg: RagConfig, lookup: Callable[[str], str | None] | None = None, *, local_only: bool = False
+) -> Embedder | None:
+    """``lookup`` resolves API keys (default ``os.environ``; the runtime adds ``.env`` files).
+    ``local_only``: "auto" picks no remote service (rein.residency: a pack whose data stays here)."""
+    from rein.residency import is_local
+
     get = lookup or os.environ.get
     choice = cfg.embeddings
+    remote_ok = not (local_only and choice == "auto")
     try:
-        if choice in ("voyage", "auto") and (voyage_key := get("VOYAGE_API_KEY")):
+        if choice in ("voyage", "auto") and remote_ok and (voyage_key := get("VOYAGE_API_KEY")):
             return HttpEmbedder(
                 base_url="https://api.voyageai.com/v1",
                 model=cfg.embedding_model or "voyage-4",
                 api_key=voyage_key,
                 voyage=True,
             )
-        if choice == "openai-compatible" or (choice == "auto" and cfg.embedding_base_url):
+        if choice == "openai-compatible" or (
+            choice == "auto" and cfg.embedding_base_url and (remote_ok or is_local(cfg.embedding_base_url))
+        ):
             base = cfg.embedding_base_url or "https://api.openai.com/v1"
             key = get("REIN_EMBEDDINGS_API_KEY") or get("OPENAI_API_KEY")
             return HttpEmbedder(

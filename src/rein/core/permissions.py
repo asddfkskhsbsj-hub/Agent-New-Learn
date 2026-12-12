@@ -56,6 +56,9 @@ class PermissionCheck:
     display: dict[str, Any] | None = None
     read_only: bool = False  # this particular call is read-only (e.g. `git status`)
     deny_subjects: list[str] | None = None  # what deny rules are matched against, when wider than subjects
+    # A policy above rules and modes (rein.residency): this call asks every time, showing the warning. Allow
+    # rules, bypass and accept-edits modes and a hook's approval don't skip it; deny rules still refuse it.
+    always_ask: bool = False
 
 
 @dataclass(slots=True)
@@ -181,13 +184,13 @@ class PermissionEngine:
         check = tool.permission(args, ctx)
         kind, subjects = tool.rule_kind, check.subjects
         deny_subjects = check.deny_subjects if check.deny_subjects is not None else subjects
+        names = (tool.name, tool.rule_name) if tool.rule_name else (tool.name,)
+
+        def matches(r: Rule, subject: str | None) -> bool:
+            return any(r.matches(n, kind, subject, self.root) for n in names)
 
         for r in self.deny:
-            hit = (
-                r.matches(tool.name, kind, None, self.root)
-                if not deny_subjects
-                else any(r.matches(tool.name, kind, s, self.root) for s in deny_subjects)
-            )
+            hit = matches(r, None) if not deny_subjects else any(matches(r, s) for s in deny_subjects)
             if hit:
                 return PermissionCheck(Decision.DENY, reason=f"Denied by permission rule `{r.raw}`.")
         if check.decision is Decision.DENY:
@@ -199,12 +202,14 @@ class PermissionEngine:
                 "read_file, grep and glob rather than the shell). Finish researching, then present your plan "
                 "with exit_plan_mode and wait for the user's approval.",
             )
+        if check.always_ask and check.decision is Decision.ASK:
+            return check
         if self.mode == "bypass" or check.decision is Decision.ALLOW:
             return PermissionCheck(Decision.ALLOW, subjects=subjects)
         if subjects:
-            if all(any(r.matches(tool.name, kind, s, self.root) for r in self.allow) for s in subjects):
+            if all(any(matches(r, s) for r in self.allow) for s in subjects):
                 return PermissionCheck(Decision.ALLOW, subjects=subjects)
-        elif any(r.matches(tool.name, kind, None, self.root) for r in self.allow):
+        elif any(matches(r, None) for r in self.allow):
             return PermissionCheck(Decision.ALLOW)
         if self.mode == "accept-edits" and tool.edits_files and check.warning is None:
             return PermissionCheck(Decision.ALLOW, subjects=subjects)

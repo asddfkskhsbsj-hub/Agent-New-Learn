@@ -16,10 +16,7 @@ from rein.llm.fake import text, tool
 from rein.redact import Redactor
 from rein.tools.base import FileTracker
 
-from .conftest import (
-    Approvals,
-    collect,
-)
+from .conftest import Approvals, builtin_packs, collect
 
 KEY_BODY = ["b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW" + "Q" * 2] * 4
 
@@ -78,8 +75,14 @@ PNG = (
 )
 
 
-@pytest.mark.parametrize("pack", ["ops", "finance", "healthcare"])
-async def test_every_builtin_pack_withholds_images_from_results_and_attachments(
+def test_only_the_software_pack_sends_images() -> None:
+    """Images can show what text redaction would remove. A pack that sends them must say why: software
+    does (screenshots and diagrams are part of the work, and it redacts only credentials)."""
+    assert {n for n, p in builtin_packs().items() if p.spec.images == "send"} == {"software"}
+
+
+@pytest.mark.parametrize("pack", sorted(n for n, p in builtin_packs().items() if p.spec.images == "withhold"))
+async def test_packs_that_withhold_images_do_so_in_results_and_attachments(
     make_runtime: Any, project: Path, pack: str
 ) -> None:
     from rein.mentions import expand_mentions
@@ -174,6 +177,79 @@ def test_healthcare_patterns_take_common_forms() -> None:
         assert gone not in r.text(line)[0], line
 
 
+HEALTH_COLUMNS = [("mrn", ["mrn", "patient_id"]), ("dob", ["dob"]), ("name", ["name", "patient_name"])]
+
+
+@pytest.mark.parametrize(
+    ("table", "gone", "kept"),
+    [
+        # CSV with a quoted cell that contains the separator
+        (
+            'id,mrn,dob\n1,A1234567,1984-03-12\n2,"B76,54321",1990-01-02',
+            ["A1234567", "B76,54321", "1990-01-02"],
+            ["id,mrn,dob"],
+        ),
+        # read_file output: numbered lines, a tab after the number, then the CSV
+        ("     1\tname,mrn\n     2\tJane Doe,A1234567", ["Jane Doe", "A1234567"], ["     2\t"]),
+        # a raw TSV whose first column is a number: not read_file's numbering
+        ("id\tmrn\n1\tA1234567\n2\tB7654321", ["A1234567", "B7654321"], ["1\t", "2\t"]),
+        # sql_query's Markdown table
+        ("| mrn | diagnosis |\n|---|---|\n| A1234567 | asthma |\n(1 row, 0 ms)", ["A1234567"], ["asthma"]),
+        # header names: case, spaces and dashes don't matter
+        ("Patient Name;Diagnosis\nJane Doe;asthma", ["Jane Doe"], ["asthma"]),
+        # a ragged row stays in the table and fails closed; the next row is still covered
+        ("mrn,dob\nA1234567,extra,1984-03-12\nB7654321,1990-01-02", ["A1234567", "extra", "B7654321"], []),
+    ],
+)
+def test_table_columns_are_redacted_by_their_header(table: str, gone: list[str], kept: list[str]) -> None:
+    out, counts = Redactor(table_columns=HEALTH_COLUMNS).text(table)
+    for value in gone:
+        assert value not in out, out
+    for value in kept:
+        assert value in out, out
+    assert counts
+
+
+def test_a_table_ends_at_a_blank_line_and_prose_is_left_alone() -> None:
+    text = "mrn,dob\nA1234567,1984-03-12\n\nThe mrn and dob columns, as discussed, matter.\nA1234567 again"
+    out, counts = Redactor(table_columns=HEALTH_COLUMNS).text(text)
+    assert counts == {"mrn": 1, "dob": 1}
+    assert out.endswith("The mrn and dob columns, as discussed, matter.\nA1234567 again")
+
+
+def test_a_wide_export_keeps_its_column_redaction() -> None:
+    # 1,500 columns: a header far longer than the 8,192 characters a pack's own pattern sees at once.
+    header = ",".join(f"measurement_{i}" for i in range(1500)) + ",mrn"
+    row = ",".join("1.5" for _ in range(1500)) + ",A1234567"
+    out, counts = Redactor(table_columns=HEALTH_COLUMNS).text(f"{header}\n{row}\n{row}\n")
+    assert len(header) > 8192
+    assert "A1234567" not in out and counts == {"mrn": 2}
+
+
+def test_column_redaction_is_linear_on_hostile_tables() -> None:
+    import time
+
+    r = Redactor(table_columns=HEALTH_COLUMNS)
+    attacks = [
+        "mrn," * 600 + "\n" + ("x," * 600 + "\n") * 300,  # wider than the column limit
+        "mrn,dob\n" + ('"' + "a," * 50_000 + "\n") * 4,  # an unterminated quote
+        "mrn\tdob\n" + "1\t2\n" * 50_000,  # many rows
+        "     1\t" * 40_000,  # line-number prefixes and nothing else
+        ("|" * 100_000 + "\n") * 3,
+        "mrn," + "a," * 200 + "\n" + ("b," * 200 + "\n") * 2000,  # a wide table, every row checked
+        "mrn," + "a," * 200 + "\n" + ("b," * 199 + "\n") * 2000,  # every row ragged: the full split
+        "mrn," + "a," * 200 + "\n" + ('"b",' * 200 + "\n") * 2000,  # every row quoted: the full split
+        ("mrn," + "a," * 200 + "\n") * 2000,  # every line could be a header
+        ("mrn," * 50 + "\nx\n") * 4000,  # every other line is a header
+        ("mrn," * 4000 + "\nx\n") * 50,  # ... a very wide one
+    ]
+    for attack in attacks:
+        t0 = time.perf_counter()
+        r.text(attack)
+        took = time.perf_counter() - t0
+        assert took < 1.0, f"{took:.2f}s on {attack[:20]!r}"
+
+
 @pytest.mark.parametrize(
     "attack",
     [
@@ -189,6 +265,21 @@ def test_healthcare_patterns_take_common_forms() -> None:
         "token=" * 30_000,
         ("a" * 63 + "\n") * 3000,
         "-----BEGIN PRIVATE KEY-----" * 5000,
+        # the free-text kinds: names after labels and titles, dates, addresses, postcodes, ages
+        "Mr " * 60_000,
+        "Patient: Ab " * 15_000,
+        "Dr. Ab Cd Ef Gh " * 12_000,
+        "Ab, " * 50_000,
+        "1 Ab " * 40_000,
+        "12 Ab Cd Ef Gh Ij " * 10_000,
+        "12/12/" * 30_000,
+        "1.1." * 50_000,
+        "Jan 1 " * 30_000,
+        "1 Jan 1 " * 25_000,
+        "IL 1" * 50_000,
+        "AB1 1" * 40_000,
+        "age 9" * 40_000,
+        "99 y" * 50_000,
     ],
     ids=lambda a: repr(a[:12]),
 )
@@ -247,3 +338,96 @@ async def test_an_image_kept_while_redacting_is_reported_as_not_redacted(
         redactor=rt.attachment_redactor,
     )
     assert notes[0].level == "warn" and "not redacted" in notes[0].text
+
+
+# ---------------------------------------------------------------------------- free text (healthcare)
+
+NOTE = """DISCHARGE SUMMARY
+Patient: Jane Doe    MRN: A1234567
+DOB: 03/12/1931. Admitted 2026-11-02, discharged November 5, 2026; seen again on 7.11.2026.
+Mrs. Doe is a 95-year-old woman who lives at 4 Oak Road, Flat 2, Springfield, IL 62704 (PO Box 118).
+Patient: Presents with shortness of breath. Seen by Dr. Alan Smith. Next of kin: Mary O'Neil.
+Age: 92. Follow-up on 12 March 2027 in the clinic at 1200 N. Lake Shore Dr. Postcode SW1A 1AA.
+Jane was admitted for asthma; BP 140/90, SpO2 94%, salbutamol 2.5 mg, 3 doses. Python 3.11.12 is unrelated.
+A 45-year-old visitor, age 89, was not examined."""
+
+FOUND = [
+    "Jane Doe",
+    "Mrs. Doe",
+    "Alan Smith",
+    "O'Neil",
+    "03/12/1931",
+    "2026-11-02",
+    "November 5, 2026",
+    "7.11.2026",
+    "12 March 2027",
+    "4 Oak Road, Flat 2",
+    "1200 N. Lake Shore Dr",
+    "PO Box 118",
+    "62704",
+    "SW1A 1AA",
+    "95-year-old",
+    "Age: 92",
+]
+KEPT = [
+    "Patient: Presents with shortness of breath",  # a sentence, not a name
+    "140/90",
+    "SpO2 94%",
+    "salbutamol 2.5 mg, 3 doses",
+    "3.11.12",
+    "45-year-old",  # Safe Harbor groups only ages over 89
+    "age 89",
+    "Springfield",  # a city alone: kept (the street, ZIP and the rest are not)
+]
+
+
+def test_free_text_identifiers_in_a_note_are_redacted() -> None:
+    pack = builtin_packs()["healthcare"]
+    out, counts = Redactor(pack.spec.redact).text(NOTE)  # in the pack's order: addresses before names
+    for value in FOUND:
+        assert value not in out, value
+    for value in KEPT:
+        assert value in out, value
+    assert counts == {"name": 4, "date": 5, "address": 3, "zip": 2, "age": 2}
+
+
+def test_a_name_nothing_marks_is_not_found() -> None:
+    # The residual risk the healthcare pack's local-model rule exists for (rein.residency).
+    out, _ = Redactor(["name"]).text("Jane was admitted on Monday; Jane's daughter visited.")
+    assert out.count("Jane") == 2
+
+
+@pytest.mark.parametrize(
+    ("text", "kind", "expected"),
+    [
+        ("Name: Zoë Ångström-Lee", "name", "Name: [redacted:name]"),
+        ("Doe, Jane", "name", "Doe, Jane"),  # no label: not a name to a pattern
+        # The next label is not part of the name, so its own pattern still sees it.
+        ("Patient: Jane Doe, MRN: A123", "name", "Patient: [redacted:name], MRN: A123"),
+        ("Patient: Doe, Jane DOB: 1/2/33", "name", "Patient: [redacted:name] DOB: 1/2/33"),
+        ("Signed by Dr Ana P. Ruiz", "name", "Signed by Dr [redacted:name]"),
+        ("Mother: unknown", "name", "Mother: unknown"),
+        ("12/2026", "date", "12/2026"),  # a month and year without a day: kept, as is 3/4 (a ratio)
+        ("3/4", "date", "3/4"),
+        ("Jun 2026", "date", "[redacted:date]"),
+        ("May be discharged", "date", "May be discharged"),
+        ("ZIP code: 02139-4307", "zip", "ZIP code: [redacted:zip]"),
+        ("room 12345", "zip", "room 12345"),
+        ("aged 101,", "age", "aged [redacted:age],"),
+        ("a 90 y/o man", "age", "a [redacted:age] y/o man"),
+    ],
+)
+def test_free_text_edge_cases(text: str, kind: str, expected: str) -> None:
+    assert Redactor([kind]).text(text)[0] == expected
+
+
+async def test_each_call_reports_what_it_redacted_by_kind(make_runtime: Any, project: Path) -> None:
+    (project / "note.txt").write_text(NOTE)
+    rt = await make_runtime(
+        [[tool("read_file", path="note.txt")], [text("ok")]], overrides={"pack": "healthcare"}
+    )
+    events = await collect(rt.agent_for(rt.new_session()).run("summarise"))
+    (done,) = [e for e in events if isinstance(e, E.ToolCallFinished)]
+    # the free-text kinds, and the pack's own labelled pattern for "MRN: A1234567"
+    assert done.redacted == {"name": 4, "date": 5, "address": 3, "zip": 2, "age": 2, "mrn": 1}
+    assert "redacted" in done.summary  # the terminal and the audit trail read it from the summary

@@ -13,7 +13,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -22,7 +22,7 @@ import httpx2
 from rein.config import Settings
 from rein.credentials import Credentials
 from rein.llm.anthropic_provider import AnthropicProvider
-from rein.llm.base import AuthError, ModelRequest, Provider, StreamEvent
+from rein.llm.base import AuthError, ModelRequest, Provider, ProviderError, StreamEvent
 from rein.llm.openai_compat import OpenAICompatProvider
 from rein.providers import ProviderProfile, profiles, route
 
@@ -57,6 +57,8 @@ class ProviderRouter:
             settings, credentials=self.credentials, profile=self._profiles["anthropic"]
         )
         self._backends: dict[str, Any] = {"anthropic": self.anthropic}
+        # Called with each request's model before it is sent; raises to refuse it (rein.residency).
+        self.guard: Callable[[str], None] | None = None
 
     # The core asks the provider about Anthropic feature switches (compaction,
     # per-message effort); other providers never offer them (see models.py).
@@ -85,6 +87,8 @@ class ProviderRouter:
 
     def backend(self, model: str) -> tuple[Provider, str]:
         """(backend, model id to send) for ``model``."""
+        if self.guard is not None:
+            self.guard(model)
         r = route(model, self.settings)
         p = r.provider
         if p.name not in self._backends:
@@ -138,11 +142,19 @@ class ProviderRouter:
         )
 
     async def count_tokens(self, request: ModelRequest) -> int | None:
-        backend, model = self.backend(request.model)
+        try:
+            backend, model = self.backend(request.model)
+        except ProviderError as e:  # refused by the guard: an estimate will do, and nothing is sent
+            log.info("not counting tokens: %s", e)
+            return None
         return await backend.count_tokens(dataclasses.replace(request, model=model))
 
     async def model_info(self, model: str) -> dict[str, Any] | None:
-        backend, api_model = self.backend(model)
+        try:
+            backend, api_model = self.backend(model)
+        except ProviderError as e:
+            log.info("not asking for model info: %s", e)
+            return None
         info = getattr(backend, "model_info", None)
         return await info(api_model) if info is not None else None
 

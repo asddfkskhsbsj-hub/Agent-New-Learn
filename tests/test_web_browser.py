@@ -43,8 +43,9 @@ class Served:
         delay: float = 0.0,
         pack: str | None = None,
         projects: bool = False,
+        model: str | None = None,
     ):
-        self.opts: dict[str, Any] = {"pack": pack, "projects": projects}
+        self.opts: dict[str, Any] = {"pack": pack, "projects": projects, "model": model}
         self.loop = asyncio.new_event_loop()
         started = threading.Event()
         self.error: BaseException | None = None
@@ -68,9 +69,11 @@ class Served:
 
     async def _start(self, project: Path, script: list[Any], turns: int, chunk: int, delay: float) -> None:
         provider = FakeProvider(script, chunk=chunk, delay=delay)
-        overrides = {"pack": self.opts["pack"]} if self.opts["pack"] else None
+        overrides: dict[str, Any] = {"pack": self.opts["pack"]} if self.opts["pack"] else {}
+        if self.opts["model"]:
+            overrides["model"] = {"name": self.opts["model"]}
         self.rt = await Runtime.create(
-            cwd=project, overrides=overrides, provider=provider, persist=True, start_mcp=False
+            cwd=project, overrides=overrides or None, provider=provider, persist=True, start_mcp=False
         )
         session = None
         if turns:
@@ -183,6 +186,21 @@ def test_connects_and_an_allowed_command_runs(page: Any, serve: Any, project: Pa
     assert page.locator(".ask").count() == 0  # answered cards leave the thread
     assert page.inner_text(".prose strong") == "made.txt"
     assert (project / "made.txt").exists()
+
+
+def test_the_task_label_shows_what_is_in_progress(page: Any, serve: Any) -> None:
+    todos = [
+        {"content": "Run the tests", "status": "completed"},
+        {"content": "Fix the parser", "status": "in_progress", "active_form": "Fixing the parser"},
+        {"content": "Update the docs", "status": "pending"},
+    ]
+    s = serve([[tool("todo_write", todos=todos)], [text("Working on it.")]])
+    page.goto(s.url)
+    send(page, "fix it")
+    page.wait_for_selector("text=Working on it.")
+    idle(page)
+    assert page.inner_text("#tasks-label") == "Fixing the parser"  # active_form, the model's own wording
+    assert page.locator("#tasks-list li").count() == 3
 
 
 def test_typing_while_asked_denies_with_your_words(page: Any, serve: Any, project: Path) -> None:
@@ -374,10 +392,193 @@ def test_views_library_artifacts_projects_and_plugins(page: Any, serve: Any, pro
     page.click('.side-nav [data-view="projects"]')
     page.wait_for_selector(f'.project-card:has-text("{project.name}")')
     page.click('.side-nav [data-view="plugins"]')
-    for title in ("Ops troubleshooting", "Finance analysis", "Healthcare data", "No domain pack"):
+    for title in (
+        "Ops troubleshooting",
+        "Software engineering",
+        "Data engineering and analytics",
+        "Financial data analysis",
+        "Healthcare data handling",
+        "No domain pack",
+    ):
         page.wait_for_selector(f'.pack-card:has-text("{title}")')
     page.click("#new-chat")
     page.wait_for_selector("#chat:not([hidden])")
+
+
+def test_a_reconciliation_shows_its_result_and_comes_back_after_a_reload(
+    page: Any, serve: Any, project: Path
+) -> None:
+    (project / "bank.csv").write_text(
+        "date,reference,amount\n2026-11-02,INV-1,5.00\n2026-11-03,CHQ 1,7.00\n2026-11-04,CHQ 2,7.00\n"
+    )
+    (project / "ledger.csv").write_text(
+        "date,reference,amount\n2026-11-02,INV-1,5.00\n2026-11-03,INV-2,7.00\n"
+    )
+    s = serve(
+        [[tool("reconcile", left="bank.csv", right="ledger.csv")], [text("Two cheques for one line.")]],
+        pack="finance",
+    )
+    page.goto(s.url)
+    send(page, "reconcile")
+    page.wait_for_selector("text=Two cheques for one line.")
+    idle(page)
+    view = page.locator(".thread .recon")
+
+    def section(title: str) -> Any:
+        return view.locator(f".recon-section:has(> summary .recon-title:text-is('{title}'))")
+
+    # What needs a decision is open; the evidence of what matched is a click away.
+    assert section("Needs review").get_attribute("open") is not None
+    assert section("Unmatched").get_attribute("open") is not None
+    assert section("Matched").get_attribute("open") is None
+    page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
+    assert view.locator(".recon-head .badge").inner_text() == "Differences"
+    assert "ties out" in view.locator(".recon-tieout").inner_text()
+    review = section("Needs review").inner_text()
+    assert "Ambiguous" in review and "3, 4" in review  # rows are file lines: the header is line 1
+    page.reload()
+    page.wait_for_selector(".thread .recon", state="attached")  # rebuilt from the saved report
+    page.click('.side-nav [data-view="artifacts"]')
+    page.click('.split-list .list-row:has-text("Reconciliation")')
+    page.wait_for_selector(".split-preview .recon")
+    assert "bank.csv ↔ ledger.csv" in page.inner_text(".split-preview .recon-head")
+
+
+def test_rows_the_rules_left_open_can_be_matched_by_hand(page: Any, serve: Any, project: Path) -> None:
+    (project / "bank.csv").write_text(
+        "date,reference,amount\n2026-11-20,CHQ 1,40.00\n2026-11-21,CHQ 2,40.00\n"
+    )
+    (project / "ledger.csv").write_text("date,reference,amount\n2026-11-20,INV-6001,40.00\n")
+    s = serve(
+        [[tool("reconcile", left="bank.csv", right="ledger.csv")], [text("One cheque to match.")]],
+        pack="finance",
+    )
+    page.goto(s.url)
+    send(page, "reconcile")
+    page.wait_for_selector("text=One cheque to match.")
+    idle(page)
+    page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
+    view = page.locator(".thread .recon")
+    bar = view.locator(".recon-resolve")
+    assert bar.is_hidden()  # nothing chosen yet
+    view.get_by_label("Choose bank.csv row 2").check()
+    view.get_by_label("Choose bank.csv row 3").check()
+    view.get_by_label("Choose ledger.csv row 2").check()
+    assert "Difference 40.00" in bar.inner_text() and bar.locator("button").is_disabled()
+    view.get_by_label("Choose bank.csv row 3").uncheck()
+    assert "balances" in bar.inner_text() and bar.locator("button").is_disabled()  # still needs a reason
+    bar.get_by_label("Reason for the match").fill("Cheque 1 paid INV-6001 (remittance advice)")
+    bar.locator("button").click()
+    page.wait_for_selector(
+        ".thread .recon .recon-decided", state="attached"
+    )  # replaced by the updated report
+    page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
+    updated = page.locator(".thread .recon")
+    assert "manual 1" in updated.locator(".recon-rules").inner_text()
+    unmatched = updated.locator(
+        ".recon-section:has(> summary .recon-title:text-is('Unmatched'))"
+    ).inner_text()
+    assert "CHQ 2" in unmatched and "CHQ 1" not in unmatched
+    assert "Cheque 1 paid INV-6001" in updated.locator(".recon-decided").inner_text()
+
+
+def test_a_long_list_is_paged_and_a_match_by_hand_can_be_undone(page: Any, serve: Any, project: Path) -> None:
+    rows = "".join(f"2026-11-01,B{i},{i}.00\n" for i in range(1, 251))
+    # CHQ 1 is dated first, so it sorts onto page 1; INV-6001, on the ledger side, is the very last row.
+    # Four weeks apart: no rule pairs them by itself.
+    (project / "bank.csv").write_text("date,reference,amount\n2026-10-31,CHQ 1,40.00\n" + rows)
+    (project / "ledger.csv").write_text("date,reference,amount\n2026-11-28,INV-6001,40.00\n")
+    s = serve(
+        [[tool("reconcile", left="bank.csv", right="ledger.csv")], [text("Many open rows.")]], pack="finance"
+    )
+    page.goto(s.url)
+    send(page, "reconcile")
+    page.wait_for_selector("text=Many open rows.")
+    idle(page)
+    page.on("dialog", lambda d: d.accept())
+    checkboxes = "() => document.querySelectorAll('.thread .recon .recon-table input[type=checkbox]').length"
+    page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
+    assert page.evaluate(checkboxes) == 200  # 252 open rows, the first page of 200 in the chat
+    view = page.locator(".thread .recon")
+    pager = view.locator(".recon-pager")
+    assert "Rows 1–200 of 252" in pager.inner_text()
+    view.get_by_label("Choose bank.csv row 2", exact=True).check()  # chosen on the first page
+    pager.get_by_role("button", name="Last").click()
+    page.wait_for_function(f"() => ({checkboxes})() === 52")
+    assert "Rows 201–252 of 252" in pager.inner_text()
+    view.get_by_label("Choose ledger.csv row 2", exact=True).check()  # the last row, on the last page
+    assert "1 row, 40.00 · ledger.csv: 1 row, 40.00" in view.locator(".recon-resolve-state").inner_text()
+    view.get_by_label("Reason for the match").fill("Cheque 1 paid INV-6001")
+    view.locator(".recon-resolve button").click()
+    page.wait_for_selector(".thread .recon .recon-undo", state="attached")
+    page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
+    page.locator(".thread .recon .recon-undo").click()
+    page.wait_for_function("() => !document.querySelector('.thread .recon .recon-undo')")
+    assert page.locator(".thread .recon .recon-decided").count() == 0  # undone: no match by hand left
+
+
+def test_a_call_shows_what_was_redacted_and_where_it_went(page: Any, serve: Any, project: Path) -> None:
+    (project / "note.txt").write_text("Patient: Jane Doe\nAdmitted 2026-11-02 with asthma.\n")
+    s = serve(
+        [[tool("read_file", path="note.txt")], [text("Asthma admission.")]],
+        pack="healthcare",
+        model="ollama/llama3",
+    )
+    page.goto(s.url)
+    send(page, "summarise")
+    page.wait_for_selector("text=Asthma admission.")
+    idle(page)
+    page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
+    note = page.locator(".thread .redaction")
+    assert [b.inner_text() for b in note.locator(".badge").all()] == ["date 1", "name 1"]
+    assert "runs on this machine (localhost)" in note.inner_text()
+    assert "· redacted" not in page.inner_text(".thread .tool .summary")  # said once, by the note
+    page.reload()
+    page.wait_for_selector(".thread .redaction", state="attached")
+    # Replayed: the counts, not a destination (the chat's model may have changed since).
+    assert page.locator(".thread .redaction-dest").count() == 0
+
+
+def test_a_checks_result_shows_every_failure_and_the_output(page: Any, serve: Any, project: Path) -> None:
+    import sys
+
+    from .conftest import write_config
+
+    failures = "".join(f"print('FAILED t.py::case_{i} - boom')\n" for i in range(8))
+    (project / "check.py").write_text(f"import sys\n{failures}print('8 failed in 0.1s')\nsys.exit(1)\n")
+    command = f"{Path(sys.executable).as_posix()} check.py"
+    write_config(project, f"[checks]\ntest = '{command}'\n[permissions]\nallow = ['bash({command})']\n")
+    s = serve([[tool("run_checks", check="test")], [text("Eight failures.")]], pack="software")
+    page.goto(s.url)
+    send(page, "run the tests")
+    page.wait_for_selector("text=Eight failures.")
+    idle(page)
+    page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
+    view = page.locator(".thread .check")
+    assert view.locator(".check-head .badge").inner_text() == "Failed"
+    assert "8 failed" in view.locator(".check-summary").inner_text()
+    assert view.locator(".check-out").first.inner_text().count("FAILED t.py::case_") == 8  # all, not five
+    page.reload()
+    page.wait_for_selector(".thread .check", state="attached")  # the same view, from the stored text
+
+
+def test_a_listed_server_still_gets_the_redaction_caveat(
+    page: Any, serve: Any, project: Path, rein_home: Path
+) -> None:
+    (rein_home / "config.toml").write_text(
+        '[providers.lab]\nbase_url = "http://10.0.4.2:8000/v1"\n\n[packs.healthcare]\nlocal_hosts = ["10.0.4.2"]\n'
+    )
+    (project / "note.txt").write_text("Patient: Jane Doe\nAdmitted 2026-11-02 with asthma.\n")
+    s = serve([[tool("read_file", path="note.txt")], [text("Asthma.")]], pack="healthcare", model="lab/qwen3")
+    page.goto(s.url)
+    send(page, "summarise")
+    page.wait_for_selector("text=Asthma.")
+    idle(page)
+    page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
+    note = page.locator(".thread .redaction-dest")
+    assert "a server you listed for this pack" in note.inner_text()
+    assert "is not found" in note.inner_text()  # the residual holds for any other machine
+    assert "warn" in (note.get_attribute("class") or "")
 
 
 def test_settings_save_instructions_memory_and_mode(page: Any, serve: Any, rein_home: Path) -> None:

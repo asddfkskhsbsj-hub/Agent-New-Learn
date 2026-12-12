@@ -9,11 +9,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from rein import models, projects, trust
+from rein import models, projects, residency, trust
 from rein.config import ConfigError, Settings, load_settings
 from rein.core.agent import Agent, Approver
 from rein.core.audit import AuditLog
@@ -28,10 +29,11 @@ from rein.core.prompts import (
     git_summary,
 )
 from rein.core.session import Session, SessionConflict, SessionNotFound, SessionStore
+from rein.core.views import ToolViews
 from rein.credentials import Credentials, git_ignores
 from rein.llm import anthropic_provider
 from rein.llm.anthropic_provider import server_tool_definitions
-from rein.llm.base import ModelRequest, Provider, complete
+from rein.llm.base import ModelRequest, Provider, ProviderError, complete
 from rein.llm.router import KeyStatus, ProviderRouter
 from rein.memory.guard import SecretGuard
 from rein.memory.store import ExtractionError, MemoryStore
@@ -45,11 +47,11 @@ from rein.rag.rerank import make_reranker
 from rein.redact import KINDS, Redactor
 from rein.storage.db import Database
 from rein.tools.base import Services, ToolRegistry
+from rein.tools.families import tool_families
 from rein.tools.fs import EditFile, Glob, Grep, ReadFile, WriteFile
 from rein.tools.knowledge import KnowledgeSearch
 from rein.tools.mcp import McpManager, load_mcp_specs
 from rein.tools.memory_tools import MemoryDelete, MemorySave, MemorySearch
-from rein.tools.ops import tool_families
 from rein.tools.planning import ExitPlanMode, TodoWrite
 from rein.tools.shell import Bash
 from rein.tools.task import SubagentRunner, Task
@@ -76,10 +78,13 @@ class Runtime:
     registry: ToolRegistry = field(default_factory=ToolRegistry)
     background: set[asyncio.Task[Any]] = field(default_factory=set)
     ignored_config: list[Path] = field(default_factory=list)  # the project's files, until it is trusted
+    # What the pack's data residency left out (rein.residency), shown at start like ignored_config.
+    residency_notes: list[str] = field(default_factory=list)
     git: str | None = None  # the system prompt's git line, computed once (it runs git)
     pack: Pack | None = None  # the domain pack new sessions use
     redactor: Redactor = field(default_factory=Redactor)  # applied to tool results (empty: off)
     audit: AuditLog | None = None
+    views: ToolViews | None = None  # each tool call's structured view, for replay
     _extracting: set[str] = field(default_factory=set)  # sessions with a memory extraction in flight
 
     @classmethod
@@ -92,13 +97,19 @@ class Runtime:
         persist: bool = True,
         start_mcp: bool = True,
         credentials: Credentials | None = None,
+        isolated: bool = False,
+        use_pack: Pack | None = None,
     ) -> Runtime:
+        """``isolated``: settings from ``overrides`` alone, no config file or REIN_* variable (pack
+        evaluations, see :func:`rein.config.load_settings`); API keys still come from ``credentials``.
+        ``use_pack``: this pack, as loaded, instead of choosing one (an evaluation runs in a scratch
+        workspace where a project's own pack would not be found by name)."""
         cwd = (cwd or Path.cwd()).resolve()
         root = find_project_root(cwd)
         trusted = trust.is_trusted(root)
         creds = credentials if credentials is not None else Credentials(root, trusted=trusted)
-        settings = load_settings(root, overrides, env=creds.get, trusted=trusted)
-        pack = _choose_pack(root, settings, overrides, trusted=trusted)
+        settings = load_settings(root, overrides, env=creds.get, trusted=trusted, isolated=isolated)
+        pack = use_pack if use_pack is not None else _choose_pack(root, settings, overrides, trusted=trusted)
         unknown = sorted(
             {k for k in [*settings.redact, *(pack.spec.redact if pack else [])] if k not in KINDS}
         )
@@ -123,8 +134,18 @@ class Runtime:
                 }
             )
         configure_models(settings)
+        guarded = residency.local_only(pack)
+        if guarded and pack is not None:  # before anything opens: a refused run leaves nothing behind
+            residency.check_retrieval(pack, settings.rag)
+            if provider is None:  # the main model, and a background model you named (its failures are quiet)
+                for model in filter(None, (settings.model.name, settings.model.small_model)):
+                    residency.check_model(pack, model, settings)
         db = Database(state_db_path() if persist else ":memory:")
-        provider = provider or ProviderRouter(settings, creds)
+        if provider is None:
+            router = ProviderRouter(settings, creds)
+            if guarded and pack is not None:
+                router.guard = _residency_guard(pack, settings)
+            provider = router
         rt = cls(
             settings=settings,
             root=root,
@@ -142,12 +163,14 @@ class Runtime:
             [*settings.redact, *(pack.spec.redact if pack else [])],
             [(x.name, x.regex) for x in pack.spec.redact_patterns] if pack else [],
             withhold_images=pack is not None and pack.spec.images == "withhold",
+            table_columns=pack.spec.redact_columns.items() if pack else (),
         )
         rt.services.redactor = rt.redactor if rt.redactor else None
         rt.audit = AuditLog(db, str(root))
+        rt.views = ToolViews(db)
         rt.ignored_config = [] if trusted else trust.project_files(root)
         rt.git = await asyncio.to_thread(git_summary, root)  # (git can be slow: not on the event loop)
-        embedder = rt.embedder = make_embedder(settings.rag, creds.get)
+        embedder = rt.embedder = make_embedder(settings.rag, creds.get, local_only=guarded)
         if settings.sql.connections:
             from rein.tools.sql import SqlManager  # SQLAlchemy + sqlglot: only loaded when configured
 
@@ -167,10 +190,23 @@ class Runtime:
         if settings.memory.enabled:
             known = all_key_envs(settings)
             rt.services.memory = MemoryStore(
-                db, str(root), embedder, guard=SecretGuard(lambda: creds.secret_values(known))
+                db,
+                str(root),
+                embedder,
+                guard=SecretGuard(lambda: creds.secret_values(known)),
+                redact=(lambda text: rt.redactor.text(text)[0]) if rt.redactor else None,
+                user_scope=not guarded,  # a local-only pack's memories never reach another project
             )
         if settings.mcp.enabled and start_mcp:
             specs = load_mcp_specs(root, lookup=creds.get, trusted=trusted)
+            for name, spec in [
+                (n, s) for n, s in specs.items() if residency.mcp_refusal(pack, s) is not None
+            ]:
+                del specs[name]  # never connected: its tools aren't offered and nothing is sent to it
+                rt.residency_notes.append(
+                    f"MCP server '{spec.name}' was not started: the {pack.spec.name if pack else ''} pack keeps "
+                    f"its data on this machine, and it is at {spec.url}."
+                )
             if specs:
                 rt.services.mcp = McpManager(specs, settings.mcp, root)
                 await rt.services.mcp.start()
@@ -215,6 +251,10 @@ class Runtime:
 
     def resources(self) -> list[str]:
         s, lines = self.services, []
+        if self.registry.get("run_checks") is not None:
+            from rein.tools.checks import describe_checks
+
+            lines += describe_checks(self.root, self.settings.checks)
         if s.knowledge is not None:
             st = s.knowledge.stats()
             paths = ", ".join(self.settings.rag.paths) or "(indexed paths)"
@@ -261,6 +301,18 @@ class Runtime:
         return self.redactor
 
     # ------------------------------------------------------------------ models & keys
+
+    def model_refusal(self, model: str) -> str | None:
+        """Why ``model`` can't be used here (the pack keeps its data on this machine), or None. The router
+        refuses each request anyway; this lets a model switch be refused before the next turn."""
+        guard = getattr(self.provider, "guard", None)
+        if guard is None:
+            return None
+        try:
+            guard(model)
+        except ProviderError as e:
+            return str(e)
+        return None
 
     def small_model(self, main: str | None = None) -> str:
         """The model for background work: configured, else the main model's provider default.
@@ -361,6 +413,7 @@ class Runtime:
             on_compacted=lambda summary: self._spawn(self._save_episode(session, summary)),
             redactor=self.redactor or None,
             audit=self.audit,
+            views=self.views,
         )
 
     def _hooks(self, hooks: list[Any], session_id: str) -> HookManager:
@@ -428,6 +481,7 @@ class Runtime:
             purpose="subagent",
             redactor=self.redactor or None,
             audit=self.audit,
+            views=self.views,
         )
 
     # ------------------------------------------------------------------ background work
@@ -577,6 +631,18 @@ def configure_models(settings: Settings) -> None:
             for name, pc in settings.providers.items()
         },
     )
+
+
+def _residency_guard(pack: Pack, settings: Settings) -> Callable[[str], None]:
+    """The router's check of each request's model, for a pack whose data stays on this machine."""
+
+    def guard(model: str) -> None:
+        try:
+            residency.check_model(pack, model, settings)
+        except ConfigError as e:
+            raise ProviderError(str(e)) from None
+
+    return guard
 
 
 def _choose_pack(

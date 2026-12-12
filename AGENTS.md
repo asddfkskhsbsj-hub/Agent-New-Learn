@@ -43,6 +43,16 @@ module per subject), design notes in `docs/ARCHITECTURE.md`, the security model 
 - Text for an FTS5 index, and its queries, go through `rein/storage/fts.py` (SQL: `rein_fts`), so
   Chinese, Japanese and Korean stay searchable; a change to it needs a migration that rebuilds the indexes.
 
+- A domain pack's claims are proven by its scenarios (`packs/builtin/<pack>/evals/*.toml`, run by
+  `rein eval` and by `tests/test_evals.py`): a pack change comes with a scenario that fails without it.
+  Tool families a pack can name are in `tools/families.py`.
+- Anything new that sends text to a service (a model, embeddings, a reranker) must be covered by
+  `rein/residency.py`, so a pack with `models = "local"` (healthcare) keeps its text on this machine;
+  consent comes only from rein home's `config.toml`.
+- Domain computation is code with exact arithmetic, not the model's reading: `rein/reconcile.py` is pure
+  (no I/O), money is integer minor units, and an input it can't read exactly or a match it can't make
+  uniquely is reported, never rounded or guessed.
+
 ## Conventions
 - Python 3.11+, type hints throughout, pydantic for tool inputs and config.
 - New tools: subclass `tools.base.Tool`, register them in `runtime._build_registry`, add tests.

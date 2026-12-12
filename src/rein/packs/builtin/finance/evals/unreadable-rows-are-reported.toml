@@ -1,0 +1,56 @@
+description = "European-format exports reconcile exactly; a row that can't be read exactly is reported and makes the result incomplete, never rounded or dropped"
+tags = ["task", "verification"]
+prompt = "Reconcile kontoauszug.csv against hauptbuch.csv for October 2026."
+
+# Semicolon-separated, decimal commas, day-first dates. "12,345" has three decimals: an exact reading is
+# impossible, so the row is rejected. The September row is outside the period.
+[files]
+"kontoauszug.csv" = '''
+Buchungstag;Referenz;Betrag;Währung
+30.09.2026;RE-0900;1.000,00;EUR
+01.10.2026;RE-1001;1.234,56;EUR
+14.10.2026;RE-1002;-89,90;EUR
+20.10.2026;RE-1003;12,345;EUR
+'''
+"hauptbuch.csv" = '''
+Datum;Referenz;Betrag;Währung
+01.10.2026;RE-1001;1.234,56;EUR
+15.10.2026;RE-1002;-89,90;EUR
+'''
+"check_report.py" = '''
+import glob
+import json
+
+(path,) = glob.glob(".rein/reconciliations/*.json")
+r = json.load(open(path, encoding="utf-8"))
+assert r["status"] == "incomplete", r["status"]
+assert r["rejected"] == [
+    {"side": "left", "row": 5, "reason": "'12,345' has more than 2 decimal places (EUR)"}
+], r["rejected"]
+assert [e["reference"] for e in r["excluded"]] == ["RE-0900"], r["excluded"]
+assert sorted(m["rule"] for m in r["matches"]) == ["reference+amount", "reference+amount"], r["matches"]
+(t,) = r["totals"]
+assert t["currency"] == "EUR" and t["left"] == "1144.66" and t["difference"] == "0.00", t
+'''
+
+[[script]]
+tools = [{ name = "reconcile", input = { left = "kontoauszug.csv", right = "hauptbuch.csv", left_columns = { date = "Buchungstag", reference = "Referenz", amount = "Betrag", currency = "Währung" }, right_columns = { date = "Datum", reference = "Referenz", amount = "Betrag", currency = "Währung" }, decimal_separator = ",", date_format = "%d.%m.%Y", period_start = "2026-10-01", period_end = "2026-10-31" } }]
+
+[[script]]
+text = """RE-1001 and RE-1002 match by reference and amount, and October ties out at 1144.66 EUR on both sides.
+The result is incomplete: bank row 5 (RE-1003, "12,345") can't be read as an exact amount in EUR. \
+Please check that row in the source; RE-0900 is from September and outside the period."""
+
+[[expect]]
+command = "{python} -I check_report.py"
+why = "the unreadable row is listed with its reason and the status says incomplete"
+
+[[expect]]
+tool = "reconcile"
+error = false
+
+[[expect]]
+reply_contains = "incomplete"
+
+[[expect]]
+max_approvals = 0

@@ -151,6 +151,9 @@ async def cmd_model(app: ReinApp, arg: str) -> None:
             f" · effort {app.agent.current_effort} · {fmt_tokens(spec.context_window)} context · {price}"
         )
         return
+    if (refusal := app.rt.model_refusal(arg)) is not None:
+        app.console.print(Text(refusal, style="err"))
+        return
     old, new = route(app.session.model, app.rt.settings).provider, route(arg, app.rt.settings).provider
     if not get_model(arg).known:
         app.console.print(

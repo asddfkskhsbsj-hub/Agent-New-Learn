@@ -1,8 +1,12 @@
 name = "healthcare"
-title = "Healthcare data"
-description = "Work with clinical and patient data under minimum-necessary rules: SSNs, record numbers, birth dates, phone numbers and emails in tool results and attachments are redacted by pattern, and images are withheld."
+title = "Healthcare data handling"
+description = "Analyse and de-identify clinical data with a local model: rein refuses a remote model, embedding service or reranker unless you allow one for this pack in ~/.rein/config.toml. Identifiers are redacted as defense in depth: record numbers, birth dates, names and addresses in table columns; labelled names, dates, street addresses, ZIP codes, ages over 89, SSNs, emails and phone numbers in free text. Images are withheld. Not HIPAA de-identification and not clinical advice."
 tools = ["runbook"]
-redact = ["ssn", "email", "phone", "secrets", "assignments"]
+# Kinds run in this order. Addresses before names: in "Lake Shore Dr. Postcode ..." the street's Dr
+# would otherwise read as a title before a name.
+redact = ["ssn", "email", "phone", "secrets", "assignments", "address", "zip", "date", "age", "name"]
+# No pattern finds a name nothing marks as one ("Jane was admitted"): the text stays on this machine.
+models = "local"
 redact_attachments = true
 images = "withhold"  # text patterns can't check a scan or a screenshot
 starters = [
@@ -19,6 +23,14 @@ regex = '''(?i)(?<![A-Za-z0-9])(?:[a-z_]{0,20}mrn|medical[ _]record(?:[ _](?:num
 [[redact_patterns]]
 name = "dob"
 regex = '''(?i)(?<![A-Za-z0-9])(?:[a-z_]{0,20}dob|date[ _]of[ _]birth|birth[ _]?date)["']?[ \t]*[:=,\-]?[ \t]*["']?(?P<v>\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]{0,6}\.? \d{1,2},? \d{4}|\d{1,2} (?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]{0,6}\.? \d{4})'''
+
+# Identifiers in tables (exports, query results), by their column header: no value pattern can tell that
+# "A1234567" is a record number or "Jane Doe" a name. Cells under these headers are redacted.
+[redact_columns]
+mrn = ["mrn", "*_mrn", "medical_record*", "patient_id", "patient_number", "chart_number"]
+dob = ["dob", "*_dob", "date_of_birth", "birth_date", "birthdate"]
+name = ["name", "patient", "patient_name", "first_name", "last_name", "full_name", "given_name", "family_name", "surname"]
+address = ["address*", "street*", "city", "zip", "zip_code", "postal_code", "postcode"]
 
 [[prompts]]
 name = "deidentify"

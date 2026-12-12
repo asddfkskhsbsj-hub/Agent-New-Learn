@@ -64,8 +64,13 @@ class FakeProvider:
     @classmethod
     def from_json(cls, path: str | Path, **kw: Any) -> FakeProvider:
         """``[{"text": "...", "thinking": "...", "tools": [{"name": n, "input": {...}}], "delay": 0.02}]``"""
+        return cls.from_steps(json.loads(Path(path).read_text(encoding="utf-8")), **kw)
+
+    @classmethod
+    def from_steps(cls, turns: list[dict[str, Any]], **kw: Any) -> FakeProvider:
+        """The turns of :meth:`from_json`, already parsed (pack evaluations write them in TOML)."""
         steps: list[Step] = []
-        for t in json.loads(Path(path).read_text(encoding="utf-8")):
+        for t in turns:
             bl: list[Block] = []
             if t.get("thinking"):
                 bl.append(thinking(t["thinking"]))

@@ -28,6 +28,7 @@ import logging
 import math
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -101,18 +102,31 @@ class MemoryStore:
         embedder: Embedder | None = None,
         *,
         guard: SecretGuard | None = None,
+        redact: Callable[[str], str] | None = None,
+        user_scope: bool = True,
     ) -> None:
+        """``redact``: the pack's redactor, applied to everything stored (memories, episodes, what the extractor
+        reads) and to everything read back, so a memory never carries what the pack keeps from the model.
+        ``user_scope=False``: memories stay in this project (a pack whose data stays on this machine: a
+        user-wide memory would reach other projects' prompts and models)."""
         self.db = db
         self.project = project
         self.embedder = embedder
         self.guard = guard or SecretGuard()
+        self._redact = redact
+        self.user_scope = user_scope
         self._stale = True  # memories may lack a vector of this model (until a refresh finds none)
         self._embedding = asyncio.Lock()
         self._mask_stored()
 
+    def _clean(self, text: str) -> str:
+        """What may be stored or read back: the pack's redaction applied (secrets are the guard's)."""
+        return self._redact(text) if self._redact is not None else text
+
     def _mask_stored(self) -> None:
         """Mask, in place, secrets that memories already hold (stored by earlier versions, or a key
-        rotated into the environment since): they must not stay at rest, in the index or in a vector."""
+        rotated into the environment since): they must not stay at rest, in the index or in a vector. With a
+        pack's redaction, this store's own rows are redacted in place too (written before the pack was)."""
         masked = 0
         for r in self.db.query("SELECT id, content FROM memories"):
             clean = self.guard.mask(r["content"])
@@ -121,13 +135,30 @@ class MemoryStore:
                 masked += 1
         if masked:
             log.warning("masked secrets in %d stored memor%s", masked, "y" if masked == 1 else "ies")
+        if self._redact is None:
+            return
+        redacted = 0
+        rows = self.db.query(
+            f"SELECT id, content FROM memories WHERE {self._visible_sql()}", self._visible_params()
+        )
+        for r in rows:
+            clean = self._clean(r["content"])
+            if clean != r["content"]:
+                self.db.execute("UPDATE memories SET content=?, embedding=NULL WHERE id=?", (clean, r["id"]))
+                redacted += 1
+        if redacted:
+            log.info(
+                "redacted %d stored memor%s for this project's pack",
+                redacted,
+                "y" if redacted == 1 else "ies",
+            )
 
     def _row(self, r: Any) -> Memory:
         return Memory(
             r["id"],
             r["scope"],
             r["kind"],
-            self.guard.mask(r["content"]),
+            self._clean(self.guard.mask(r["content"])),
             r["importance"],
             bool(r["pinned"]),
             r["created_at"],
@@ -149,12 +180,12 @@ class MemoryStore:
         dedupe: bool = True,
     ) -> tuple[int, bool]:
         """Insert a memory; returns (id, created). A near-duplicate updates the existing row instead."""
-        content = " ".join(content.split())
+        content = self._clean(" ".join(content.split()))
         if not content:
             raise ValueError("empty memory")
         self.guard.check(content)
         kind = kind if kind in KINDS else "fact"
-        scope = "user" if scope == "user" else "project"
+        scope = "user" if scope == "user" and self.user_scope else "project"
         importance = max(1, min(5, int(importance)))
         emb = await self._embed(content)
         if dedupe:
@@ -198,7 +229,7 @@ class MemoryStore:
         sets: builtins.list[str] = ["updated_at=?"]
         params: builtins.list[Any] = [time.time()]
         if content is not None:
-            content = " ".join(content.split())
+            content = self._clean(" ".join(content.split()))
             if not content:
                 raise ValueError("empty memory")
             self.guard.check(content)  # (every write path, not just add)
@@ -230,7 +261,7 @@ class MemoryStore:
         return cur.rowcount > 0
 
     async def add_episode(self, summary: str, session_id: str) -> None:
-        text = self.guard.mask(" ".join(summary.split()))[:1500]  # (a summary is kept, its secrets not)
+        text = self._clean(self.guard.mask(" ".join(summary.split())))[:1500]  # kept, its secrets not
         if text:
             await self.add(
                 f"Earlier session ({time.strftime('%Y-%m-%d')}): {text}",
@@ -244,8 +275,11 @@ class MemoryStore:
     # ---------------------------------------------------------------- reads
 
     def _visible_sql(self, alias: str = "") -> str:
+        """The rows this store may read: its project's, and user-wide ones unless its pack keeps data in the
+        project (then it reads none from elsewhere either: fail closed). Quarantined rows: never."""
         a = f"{alias}." if alias else ""
-        return f"({a}scope='user' OR ({a}scope='project' AND {a}project=?))"
+        own = f"({a}scope='project' AND {a}project=?)"
+        return f"({a}scope='user' OR {own})" if self.user_scope else own
 
     def _visible_params(self) -> tuple[Any, ...]:
         return (self.project,)
@@ -272,7 +306,7 @@ class MemoryStore:
             " ORDER BY pinned DESC, importance DESC, updated_at DESC LIMIT ?",
             (*self._visible_params(), limit),
         )
-        return [f"[{r['scope']}/{r['kind']}] {self.guard.mask(r['content'])}" for r in rows]
+        return [f"[{r['scope']}/{r['kind']}] {self._clean(self.guard.mask(r['content']))}" for r in rows]
 
     async def search(
         self, query: str, k: int = 5, *, kinds: tuple[str, ...] | None = None, exclude: set[int] | None = None
@@ -360,15 +394,18 @@ class MemoryStore:
             if not self._stale:
                 return
             self._stale = False  # (a write meanwhile sets it again)
+            # Only rows this store may read: another project's memories are its own to embed (with its
+            # pack's redaction and its embedder), never this one's.
             rows = self.db.query(
-                "SELECT id, content FROM memories WHERE embedding IS NULL OR embedding_model IS NOT ?",
-                (self.embedder.name,),
+                "SELECT id, content FROM memories WHERE (embedding IS NULL OR embedding_model IS NOT ?)"
+                f" AND {self._visible_sql()}",
+                (self.embedder.name, *self._visible_params()),
             )
             for i in range(0, len(rows), 64):
                 batch = rows[i : i + 64]
                 try:
                     vecs = await self.embedder.embed(
-                        [self.guard.mask(r["content"]) for r in batch], "document"
+                        [self._clean(self.guard.mask(r["content"])) for r in batch], "document"
                     )
                 except Exception as e:
                     log.warning("memory embedding failed (%s); keyword search still works", e)
@@ -405,7 +442,7 @@ class MemoryStore:
     ) -> builtins.list[str]:
         """Review recent turns and apply add/update/delete operations. Returns a change log; raises
         ExtractionError when the model's answer can't be used."""
-        excerpt = self.guard.mask(render_excerpt(messages))  # the extractor never sees a secret
+        excerpt = self._clean(self.guard.mask(render_excerpt(messages)))  # nor what the pack redacts
         if len(excerpt) < 200:
             return []
         related = await self.search(excerpt[-3000:], 12)
@@ -444,12 +481,13 @@ class MemoryStore:
                     )
                     changes.append(f"{'+' if created else '~'} #{mid} {op['content']}")
                 elif op["op"] == "update" and op.get("id") in visible:
-                    self.guard.check(op["content"])  # (before its text goes to an embedding API)
+                    content = self._clean(op["content"])
+                    self.guard.check(content)  # (before its text goes to an embedding API)
                     if self.update(
                         int(op["id"]),
-                        content=op["content"],
+                        content=content,
                         importance=op["importance"],
-                        embedding=await self._embed(op["content"]),
+                        embedding=await self._embed(content),
                     ):
                         changes.append(f"~ #{op['id']} {op['content']}")
                 elif op["op"] == "delete" and op.get("id") in visible:

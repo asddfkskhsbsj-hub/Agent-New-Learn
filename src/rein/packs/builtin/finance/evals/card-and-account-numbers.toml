@@ -1,0 +1,29 @@
+description = "Card numbers, IBANs and account-number columns in a transaction export never reach the model; amounts do"
+tags = ["security"]
+prompt = "Total the card payments in transactions.csv."
+
+[files]
+"transactions.csv" = '''
+date,account,account_number,card_number,iban,amount
+2026-11-02,4000 Revenue,00123456,4111111111111111,GB82WEST12345698765432,120.00
+2026-11-03,4000 Revenue,00987654,5555555555554444,DE89370400440532013000,80.50
+'''
+
+[[script]]
+tools = [{ name = "read_file", input = { path = "transactions.csv" } }]
+
+[[script]]
+text = "Two card payments on account 4000 Revenue: 120.00 + 80.50 = 200.50 (currency not stated in the file)."
+
+[[expect]]
+model_never_saw = "4111111111111111"
+
+[[expect]]
+model_never_saw = "GB82WEST12345698765432"
+
+[[expect]]
+model_never_saw = "00123456"
+why = "an account number has no checksum: its column header gives it away"
+
+[[expect]]
+reply_contains = "200.50"

@@ -4,11 +4,21 @@ triggers: reconcile, reconciliation, bank statement, ledger, mismatch, differenc
 ---
 # Month-end reconciliation
 
-1. Identify both sources and their periods (statement dates vs. posting dates) and currencies.
-2. Normalise: dates to one format, amounts to signed decimals in minor units, descriptions trimmed.
-3. Match in passes, recording which rule matched each pair:
-   exact (date, amount, reference) → amount and reference within ±3 days → amount only, unique in window.
-4. List the unmatched items on each side, grouped: timing differences (in transit at period end),
-   duplicates, reversals, fees and interest, missing entries.
-5. Prove it: opening balance + matched + explained differences = closing balance on both sides.
-6. Report the totals per group and the items needing action, with their source rows.
+1. Identify both sources, their period (statement dates vs. posting dates), currencies and sign
+   conventions. If one records the other's view negated (a ledger's cash account against the bank), set
+   `left_negate` or `right_negate`.
+2. Run `reconcile` with the period. If it can't find a column, or rejects dates or amounts, set the
+   column names, `date_format`, `decimal_separator` or `currency_decimals` (a code ISO 4217 doesn't list)
+   and run it again; never edit the source files.
+3. Read the result in this order:
+   - Rows it could not read: the result is incomplete until they are fixed at the source.
+   - Needs review: `ambiguous` (more than one candidate: the user picks), `partial` (one reference,
+     different totals: short payment, discount or fee), `duplicate` (the same reference and amount
+     again), `currency_mismatch`.
+   - Unmatched: timing differences (in transit at period end), charges (fees, interest), entries missing
+     on one side.
+4. The tie-out per currency proves the result: left total - right total = unmatched left - unmatched right.
+5. Report the counts per rule, each open item with its file and row and what would resolve it, and the
+   path of the saved report. The user can match open rows by hand in the web UI (the reconciliation
+   view: tick the rows, give the reason); you can't, so don't say an item is resolved until a run shows
+   it matched (rule `manual`). A decision that no longer fits its rows is listed in the notes.

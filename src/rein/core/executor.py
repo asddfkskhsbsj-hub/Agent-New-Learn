@@ -24,7 +24,7 @@ from rein.core.events import Event, ToolCallFinished, ToolCallReady
 from rein.core.hooks import HookManager
 from rein.core.messages import Block, tool_result_block
 from rein.core.permissions import ApprovalRequest, Decision, PermissionEngine
-from rein.paths import outputs_dir
+from rein.paths import atomic_write, outputs_dir
 from rein.redact import Redactor, describe
 from rein.tools.base import Tool, ToolContext, ToolRegistry, ToolResult, error, format_validation_error
 
@@ -42,6 +42,7 @@ class ToolExecutor:
         max_result_chars: int = 40_000,
         redactor: Redactor | None = None,
         audit: Callable[[dict[str, Any]], None] | None = None,
+        record_view: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self.tools = tools
         self.permissions = permissions
@@ -50,6 +51,7 @@ class ToolExecutor:
         self.max_result_chars = max_result_chars
         self.redactor = redactor if redactor else None
         self.audit = audit
+        self.record_view = record_view  # (call id, the redacted display): kept for replay (core.views)
         self._approval_lock = asyncio.Lock()
 
     def _safe(self, call: Block) -> bool:
@@ -146,15 +148,21 @@ class ToolExecutor:
         elapsed = time.monotonic() - t0
 
         if self.hooks.has("PostToolUse"):
+            response = _as_text(res.content)
+            shown = response[:20_000]
+            if self.redactor is not None:  # what the model will see; a value cut at the end is still caught
+                shown = self.redactor.text(response[:20_256])[0][:20_000]
             hr = await self.hooks.run(
                 "PostToolUse",
                 {
                     "tool_name": name,
-                    "tool_input": raw,
-                    "tool_response": _as_text(res.content)[:20_000],
+                    "tool_input": tool.hook_input(args, raw, ctx),
+                    "tool_response": shown,
                     "is_error": res.is_error,
                 },
                 tool_name=name,
+                raw={"tool_response": response[:20_000]},
+                also_matches=tool.rule_name,
             )
             extra = [*hr.context, *([f"[hook] {hr.reason}"] if hr.blocked else [])]
             feedback = "\n".join(f"<hook-feedback>{x}</hook-feedback>" for x in extra)
@@ -175,12 +183,15 @@ class ToolExecutor:
             return error(check.reason or "Not permitted.", summary="denied"), "denied", check.reason or ""
         if self.hooks.has("PreToolUse"):
             hr = await self.hooks.run(
-                "PreToolUse", {"tool_name": tool.name, "tool_input": raw}, tool_name=tool.name
+                "PreToolUse",
+                {"tool_name": tool.name, "tool_input": tool.hook_input(args, raw, ctx)},
+                tool_name=tool.name,
+                also_matches=tool.rule_name,
             )
             if hr.blocked:
                 msg = f"Blocked by a PreToolUse hook: {hr.reason}"
                 return error(msg, summary="blocked by hook"), "blocked", hr.reason or ""
-            if hr.approve:
+            if hr.approve and not check.always_ask:  # (a policy call asks the user even so)
                 return None, "allowed", "PreToolUse hook"
         if check.decision is Decision.ALLOW:
             why = (
@@ -234,6 +245,7 @@ class ToolExecutor:
     ) -> Block:
         content = res.content
         redacted = ""
+        counts: Counter[str] = Counter()
         if self.redactor is not None:  # before spilling: the saved full output is redacted too
             if _size(content) > 65_536:  # ~0.4 s/MB: a big result is redacted off the event loop
                 try:
@@ -262,6 +274,11 @@ class ToolExecutor:
             content = self._spill(call_id, name, content)
         elif isinstance(content, list):
             content = self._bound_blocks(call_id, name, content)
+        if res.display is not None and self.record_view is not None:
+            try:
+                self.record_view(call_id, res.display)
+            except Exception:  # (the view is for replay; the call's result stands)
+                log.exception("keeping the view of %s failed", call_id)
         emit(
             ToolCallFinished(
                 call_id,
@@ -271,6 +288,7 @@ class ToolExecutor:
                 res.preview,
                 res.display,
                 elapsed,
+                dict(counts.most_common()),
             )
         )
         if audit is not None:
@@ -337,7 +355,7 @@ class ToolExecutor:
         try:
             root = self.make_ctx(call_id).root
             path = outputs_dir(root) / f"{name}-{call_id[-10:]}.txt"
-            path.write_text(text, encoding="utf-8")
+            atomic_write(path, text.encode("utf-8"))
             where = f"The full output ({len(text):,} chars) was saved to {path}; page through it with read_file (offset/limit) or grep."
         except OSError:
             where = f"The full output was {len(text):,} chars."

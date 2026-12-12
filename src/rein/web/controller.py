@@ -13,10 +13,14 @@ import contextlib
 import logging
 import re
 import secrets
+from collections import Counter
 from collections.abc import AsyncIterator
 from dataclasses import asdict
 from typing import Any
+from urllib.parse import urlsplit
 
+from rein import residency
+from rein.config import ConfigError
 from rein.core import events as E
 from rein.core.messages import blocks
 from rein.core.permissions import ApprovalRequest, ApprovalResponse, describe_rule
@@ -171,8 +175,20 @@ class WebController:
                 else None
             ),
             "redaction": self.rt.redactor.names,
+            "destination": self._destination(),
             "incident": _incident_brief(self.session.state.get("incident")),
             "projects": self.bench.projects_state() if self.bench is not None else [],
+        }
+
+    def _destination(self) -> dict[str, Any]:
+        """Where this chat's model runs: the UI states it next to what redaction removed."""
+        endpoint = residency.model_endpoint(self.session.model, self.rt.settings)
+        where = residency.where(self.rt.pack, endpoint)
+        return {
+            "host": urlsplit(endpoint).hostname or endpoint or "an unknown host",
+            "where": where,  # machine | listed (a server you named for this pack) | remote
+            "local": where == "machine",
+            "local_only": residency.local_only(self.rt.pack),
         }
 
     def push_state(self) -> None:
@@ -182,6 +198,7 @@ class WebController:
         out = []
         with contextlib.suppress(Exception):  # a broken key store must not keep the page from loading
             out += self.rt.key_warnings(self.session.model)
+        out += self.rt.residency_notes
         if self.rt.ignored_config:
             out.append("Ignoring this project's own rein config until you trust it (`rein trust`).")
         return out
@@ -242,6 +259,8 @@ class WebController:
         model = model.strip()
         if not model or len(model) > 200 or any(c.isspace() for c in model):
             raise ValueError("model must be a single model id")
+        if (refusal := self.rt.model_refusal(model)) is not None:
+            raise ConfigError(refusal)
         self.agent.set_model(model, server_tools=server_tool_definitions(self.rt.settings, get_model(model)))
         for w in [
             *self.rt.key_warnings(model)[:1],
@@ -449,6 +468,8 @@ def transcript_events(
     ``start`` should be a turn start, so that no tool call is cut off from its result."""
     out: list[dict[str, Any]] = []
     results: dict[str, dict[str, Any]] = {}
+    store = getattr(rt, "views", None)
+    views = store.for_session(session.id) if store is not None else {}
     end = len(session.messages) if upto is None else upto
     msgs, kinds = session.messages[start:end], session.kinds[start:end]
     for m in msgs:  # tool results first, so each call can be shown with its outcome
@@ -518,6 +539,7 @@ def transcript_events(
                 if r is not None:
                     text = _result_text(r.get("content"))
                     first = next((ln for ln in text.splitlines() if ln.strip()), "")
+                    shown = _replayed_display(rt, b.get("name"), text, views.get(tid))
                     out.append(
                         {
                             "type": "ToolCallFinished",
@@ -525,9 +547,12 @@ def transcript_events(
                             "name": b.get("name"),
                             "is_error": bool(r.get("is_error")),
                             "summary": first[:160] or "done",
-                            "preview": text[:4000],
-                            "display": None,
+                            "preview": "" if shown else text[:4000],
+                            "display": shown,
                             "seconds": 0,
+                            # What the model got carries a marker for each value removed: exact counts.
+                            "redacted": dict(Counter(_MARKER.findall(text)).most_common()),
+                            "replay": True,
                         }
                     )
             elif t == "server_tool_use":
@@ -553,6 +578,22 @@ def _label(rt: Runtime, b: dict[str, Any]) -> str:
         with contextlib.suppress(Exception):
             return tool.label(tool.validate(b.get("input")))
     return f"{b.get('name')}(…)"
+
+
+_MARKER = re.compile(r"\[redacted:([a-z][a-z0-9_-]{0,31})\]")
+_REPORT = re.compile(r"^Report: (\.rein/reconciliations/[^\s/]+\.json)$", re.MULTILINE)
+
+
+def _replayed_display(
+    rt: Runtime, tool: Any, text: str, kept: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """A reloaded chat's structured view of a call: the view kept when it ran (core.views); for a
+    reconciliation, its saved report as it is now (with the matches made by hand since), if still there."""
+    if tool != "reconcile" or (m := _REPORT.search(text)) is None:
+        return kept
+    from rein.tools.reconcile import saved_display
+
+    return saved_display(rt.root, m.group(1)) or kept
 
 
 def _result_text(content: Any) -> str:

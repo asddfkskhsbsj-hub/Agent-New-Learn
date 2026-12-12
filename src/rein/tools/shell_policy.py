@@ -94,9 +94,79 @@ def subject(tokens: list[str]) -> str:
 
 
 def fragments(command: str) -> list[str]:
-    """Every place a command could start in ``command`` (deny rules are checked against all of them)."""
-    pieces = re.split(r"&&|\|\||[;&|\n(){}`]|\$\(|[<>]\(", command)
-    return [p.strip() for p in [command, *pieces] if p.strip()]
+    """Every place a command could start in ``command`` (deny rules are checked against all of them), and
+    for a destructive ``git push`` its canonical forms (``push_forms``), wherever its options were written."""
+    pieces = [
+        p.strip() for p in [command, *re.split(r"&&|\|\||[;&|\n(){}`]|\$\(|[<>]\(", command)] if p.strip()
+    ]
+    return [*pieces, *(f for p in pieces for f in push_forms(p.split()))]
+
+
+# git's options that take the next word as their value, before the subcommand (git -C dir push ...).
+_GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"})
+
+
+# Commands that never run their arguments: a git push among their words is text (echo "git push -f").
+_INERT = frozenset(
+    {"echo", "printf", "grep", "egrep", "fgrep", "rg", "ag", "cat", "less", "more", "head", "tail", "wc"}
+    | {"sort", "uniq", "diff", "comm", "true", "false", ":", "test", "[", "man", "which", "type", "help"}
+)
+
+
+def push_forms(words: list[str], depth: int = 0) -> list[str]:
+    """For a ``git push`` that rewrites or deletes remote history, the forms a deny rule names, whatever the
+    order its options and refspecs were written in: ``git push --force`` (--force, -f in a cluster like -fu,
+    --force-with-lease, --force-if-includes, a +refspec), ``git push --delete`` (--delete, -d, --prune, a
+    :refspec) and ``git push --mirror``. A deny rule matches prefixes, so ``git push origin main --force``
+    would slip past ``git push --force*`` without these. Empty for anything else.
+
+    It fails closed about wrappers: a ``git ... push`` anywhere in the words counts (command git, env git,
+    sudo, timeout, nice, xargs, exec...), and so does one inside a quoted script (bash -c '...'), unless the
+    command is one that never runs its arguments (echo, printf, grep...)."""
+    w = [x.strip("'\"") for x in words]
+    i = 0
+    while i < len(w) and "=" in w[i] and not w[i].startswith("-"):  # VAR=value ...
+        i += 1
+    if i >= len(w) or w[i].rsplit("/", 1)[-1] in _INERT:
+        return []
+    out: list[str] = []
+    if depth < 3:  # a script passed as one word (bash -c "git push -f"): its own commands
+        for x in w[i:]:
+            if any(c.isspace() for c in x):
+                out += [f for piece in fragments(x) for f in push_forms(piece.split(), depth + 1)]
+    for j in range(i, len(w)):
+        if w[j].rsplit("/", 1)[-1] == "git":
+            out += _destructive_push(w[j + 1 :])
+    return list(dict.fromkeys(out))
+
+
+def _destructive_push(after_git: list[str]) -> list[str]:
+    """The canonical forms for the words after ``git`` when they are a destructive push, else []."""
+    w, i = after_git, 0
+    while i < len(w) and w[i].startswith("-"):
+        i += 2 if w[i] in _GIT_VALUE_OPTIONS else 1
+    if i >= len(w) or w[i] != "push":
+        return []
+    force = delete = mirror = False
+    for arg in w[i + 1 :]:
+        if arg == "--":
+            continue
+        if arg.startswith("--"):
+            name = arg.split("=", 1)[0]
+            force |= name in ("--force", "--force-with-lease", "--force-if-includes")
+            delete |= name in ("--delete", "--prune")
+            mirror |= name == "--mirror"
+        elif arg.startswith("-") and len(arg) > 1:
+            force |= "f" in arg[1:]
+            delete |= "d" in arg[1:]
+        else:
+            force |= arg.startswith("+")
+            delete |= arg.startswith(":") and len(arg) > 1
+    return [
+        *(["git push --force", "git push -f"] if force else []),
+        *(["git push --delete", "git push -d"] if delete else []),
+        *(["git push --mirror"] if mirror else []),
+    ]
 
 
 # ----------------------------------------------------------------------------- strict lexer

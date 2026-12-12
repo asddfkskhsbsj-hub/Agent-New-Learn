@@ -28,12 +28,12 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from rein import textio
 from rein.paths import is_within, rein_home
+from rein.tools.families import ToolFamily
 
 log = logging.getLogger(__name__)
 
 BUILTIN_DIR = Path(__file__).parent / "builtin"
 NAME = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
-ToolFamily = Literal["probe", "log_search", "incident", "runbook"]
 Origin = Literal["builtin", "user", "project"]
 _MAX_TEXT = 40_000
 
@@ -83,10 +83,17 @@ class PackSpec(_Strict):
     permissions: PackPermissions = Field(default_factory=PackPermissions)
     redact: list[str] = Field(default_factory=list)  # built-in kinds, see rein.redact.KINDS
     redact_patterns: list[RedactPattern] = Field(default_factory=list)
+    # Table columns to redact by header (kind -> header names, globs): `mrn = ["mrn", "medical_record*"]`
+    # redacts the cells under those headers in CSV/TSV text, read_file output and SQL results, which value
+    # patterns can't recognize (a record number, a name). See rein.redact.columns.
+    redact_columns: dict[str, list[str]] = Field(default_factory=dict)
     redact_attachments: bool = True  # @-attached files too, not only tool results
     # Images and PDFs can't be checked by text patterns: "withhold" keeps them from the model (tool results
     # and attachments), for packs whose data must not leave the machine unredacted.
     images: Literal["send", "withhold"] = "send"
+    # "local": the model, embeddings and reranker must be on this machine or a private network, unless your
+    # own ~/.rein/config.toml has [packs.<name>] allow_remote = true (rein.residency).
+    models: Literal["any", "local"] = "any"
     log_dirs: list[str] = Field(default_factory=list)  # searched by log_search without asking
     prompts: list[PackPrompt] = Field(default_factory=list)
     starters: list[str] = Field(default_factory=list)  # suggestions shown on a new chat
@@ -96,6 +103,21 @@ class PackSpec(_Strict):
     def _name(cls, v: str) -> str:
         if not NAME.match(v):
             raise ValueError("pack names are lowercase letters, digits and dashes (at most 32)")
+        return v
+
+    @field_validator("redact_columns")
+    @classmethod
+    def _columns(cls, v: dict[str, list[str]]) -> dict[str, list[str]]:
+        for kind, headers in v.items():
+            if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", kind):
+                raise ValueError(f"redact_columns: {kind!r} is not a kind name (lowercase, at most 32)")
+            if not headers:
+                raise ValueError(f"redact_columns.{kind}: name at least one header")
+            for h in headers:
+                if not re.fullmatch(r"[a-z0-9_*?]{1,64}", h):
+                    raise ValueError(
+                        f"redact_columns.{kind}: {h!r}: lowercase letters, digits, _ and the globs * and ?"
+                    )
         return v
 
 
@@ -138,7 +160,9 @@ class Pack:
             "description": s.description,
             "origin": self.origin,
             "tools": list(s.tools),
-            "redact": [*s.redact, *(p.name for p in s.redact_patterns)],
+            "redact": list(
+                dict.fromkeys([*s.redact, *(p.name for p in s.redact_patterns), *s.redact_columns])
+            ),
             "prompts": [{"name": p.name, "description": p.description} for p in s.prompts],
             "starters": list(s.starters),
             "runbooks": [{"name": r.name, "title": r.title} for r in self.runbooks],

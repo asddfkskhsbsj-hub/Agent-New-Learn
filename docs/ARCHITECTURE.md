@@ -475,6 +475,8 @@ The UI is an inline REPL, so the terminal's scrollback remains the transcript.
 - **Tools**: subclass `rein.tools.base.Tool` with a pydantic `Input` and `async run(args, ctx)`; set
   `read_only`, `edits_files` or `rule_kind` to plug into scheduling and permissions; override
   `permission()` for call-specific decisions (with `subjects` for rules, `suggest` for "don't ask again").
+  A tool that runs what another tool would run sets `rule_name` so that tool's rules and hook matchers
+  govern it too, and `hook_input()` to show hooks the same input (`run_checks` does both for `bash`).
 - **Hooks**: shell commands in config, or `agent.hooks.register(event, fn)` in-process.
 - **Providers**: any OpenAI-compatible endpoint needs only a `[providers.<name>]` table. For a new wire
   protocol, implement the `Provider` protocol (`stream`, `count_tokens`, `close`), add a `kind` and route it
@@ -500,16 +502,49 @@ invariants (§3) intact:
 - its instructions and runbook index go into `PromptContext.extra` as a `<domain-pack>` block, for the main
   agent and sub-agents, so they are part of the frozen system prompt. A pack change therefore applies to
   new sessions only; the web UI rebuilds the project's runtime (only while it is idle) and says so;
-- its tool families are registered in `_build_registry` like any tool; `probe` runs a fixed catalogue of
+- its tool families (`tools/families.py`) are registered in `_build_registry` like any tool. `run_checks`
+  (`tools/checks.py`) resolves a check name to a command line (the `[checks]` setting, the Makefile, the
+  project's files) and runs it through `Bash.execute`, so it has bash's timeout, environment scrubbing and
+  output handling; its `rule_name` is `bash`, so bash's rules decide it and bash's hook matchers see it, and
+  the model gets a digest (failing tests, error locations, summary lines, the output's end) built by
+  anchored, bounded patterns. `probe` runs a fixed catalogue of
   argv lists (validated parameters, `which()` excluding the project directory, a scrubbed environment, a
   timeout and an output cap) and never a shell; its http check asks every time, also for loopback (the
   body reaches the model, and a local service can be an admin endpoint), and reads at most 16 KB of it;
   `log_search` judges every file of a directory it was allowed by its real path (a link out of the allowed
-  roots, or to a secret, is skipped) and inflates at most 512 MB of a `.gz`;
+  roots, or to a secret, is skipped) and inflates at most 512 MB of a `.gz`. `reconcile` is a thin tool
+  (`tools/reconcile.py`: files, permissions, the saved report) over a pure engine (`rein/reconcile.py`: no
+  I/O, integer minor units, the rules in a fixed order, each row used once). The engine indexes free rows by
+  (currency, amount) with their dates sorted for bisecting and keeps the free rows as ordered dicts, so a
+  run is about linear (40,000 rows a side, matched and reported, take about 0.6 s); combination search is
+  bounded per row (12 candidates, sets of 2 to 4) and per currency (skipped above 2,000 unmatched rows, with
+  a note). Its
+  `rule_name` is `read_file`, so read rules decide it, and the tie-out identity is asserted, not assumed. A
+  person's match (`reconcile.Decision`) names rows by `row_keys` (an HMAC of a row's side and content, and
+  its position among identical rows), is checked by `decision_problem` when it is made (the web endpoint
+  `reconciliation/resolve`, `tools.reconcile.resolve`, which applies it to the saved report with
+  `apply_decision`) and again when a later run applies it before the rules. The report is written by
+  `_encode`: plain JSON with each row of a list on a line of its own, so a view (`saved_display`: 200 rows a
+  list) and a page (`reconciliation/page`, `tools.reconcile.page`: the report's order, at most `PAGE_MAX` =
+  500 rows) read only their rows, seeking from an index (`_scan`: one pass, a byte offset every 1,000 rows,
+  kept per inode, modification time and size). The largest report (200,000 rows a side, about 90 MB) is
+  indexed in under 0.1 s and paged in a few milliseconds in under 1 MB, where parsing it takes 2.6 s and
+  250 MB. Only a match or an undo by hand parses and rewrites the whole report;
 - its permission rules are merged into the configured ones (deny still wins). Rules match command
   prefixes, so a pack's deny list (ops refuses common spellings of `mkfs`, `reboot` and `kubectl delete
   namespace`) is best-effort, not a sandbox;
-- its `redact` kinds and patterns build a `Redactor` (`rein/redact.py`).
+- its `redact` kinds, `redact_patterns` and `redact_columns` build a `Redactor` (`rein/redact.py`);
+- `models = "local"` engages `rein/residency.py`: `Runtime.create` checks the model and the retrieval
+  services before it opens anything (a `ConfigError`), and `ProviderRouter.guard` checks the model of every
+  request (a `ProviderError`, which the agent shows as an error), so a session's model switch, sub-agents,
+  titles and compaction can't go around it; `Runtime.model_refusal` lets `/model` and the web picker refuse
+  up front. Local means this machine (a literal loopback address or `localhost` in the URL); a host you name
+  in the pack's `local_hosts` is allowed as `listed` (`residency.where`), and the UI states which. Consent is read from rein home's
+  `config.toml` alone; `load_settings` refuses `[packs]` in a project's files. MCP servers at a remote URL
+  are left out of `McpManager` (noted in `Runtime.residency_notes`) and refused by `McpTool.permission`;
+  calls to the others carry `PermissionCheck.always_ask`, which the engine returns as is after deny rules
+  and plan mode (so allow rules, grants, bypass and accept-edits don't apply), the executor doesn't let a
+  `PreToolUse` hook approve, and which offers no "always allow".
 
 The redactor runs in `ToolExecutor._finish`, after a tool has produced its result and before the result
 is spilled to disk or appended, and it covers every derivative: the content the model gets, the preview and
@@ -526,8 +561,24 @@ bounded, and the two that need judgment (cards, `key = value`) find candidates w
 in Python. Cards are found as whole digit groups, so a card next to an expiry or a CVV is still a card; a
 value that looks like code (`api_key=None`, `password = os.environ.get(...)`, an identifier, a call) is not
 treated as a secret, so a source file reads the same with or without the pack. `tests/test_redact.py`
-times every detector on hostile input. All of them together take about 0.4 s per MB of ordinary log, so a
-result over 64 KB is redacted in a worker thread rather than on the event loop.
+times every detector on hostile input. All of them together take about 0.4 s per MB of ordinary log (the
+healthcare pack's, with the free-text kinds, about 0.6 s per MB of notes, 0.9 s when every line holds an
+identifier), so a result over 64 KB is redacted in a worker thread rather than on the event loop. The
+free-text kinds (`name`, `date`, `address`, `zip`, `age`) are several bounded patterns each, merged in text
+order; `ToolCallFinished.redacted` carries a call's counts by kind to the UI, and a replayed chat counts the
+`[redacted:<kind>]` markers in what the model got. A call's structured view (`ToolResult.display`, after redaction) is kept in
+`tool_views` (`core/views.py`, migration v6), so a reloaded chat shows what the live call showed, never a
+view rebuilt from the text the model got; a reconciliation's view comes from its saved report (with the
+matches made by hand since).
+
+Column rules (`redact.columns`) run before the value detectors. They scan line by line: a line whose cells,
+split at a tab, comma, semicolon or pipe (double quotes respected, at most 4,096 cells, a header of any length), include a header matching
+a rule's glob starts a table, and in each following row the cells at those positions are redacted. A row
+with the header's width and no quotes is handled by counting separators and walking to the wanted cells; any
+other row gets the full split, and a ragged one has every cell its column could have shifted into redacted.
+Text without one of the literals every matching header must contain (`mrn` for `*_mrn`) is skipped whole.
+Each line is split a bounded number of times and the globs are one regex, so the cost is linear: about
+0.1 s per MB of table, 0.25 s on hostile text in which every other line is a header.
 
 Regular expressions that come from outside rein, a pack's `redact_patterns` and the model's `log_search`
 pattern, go through `rein/regexsafe.py`, because Python's `re` backtracks and can't be interrupted
@@ -556,6 +607,19 @@ or always, denied by the user or a rule, blocked, invalid input), the outcome, a
 label and input after redaction, truncated past 4,000 characters. A call interrupted after it started is
 recorded too (as an error, summary "interrupted"): it may have had effects. Writing it is best-effort (a
 failure is logged and the call's result is unaffected): it is an operator's record, not a security boundary.
+
+**Evaluations** (`packs/evals.py`, `rein eval`) judge a pack by what happens when it runs. A scenario
+(`evals/*.toml`, validated by `Scenario`, unknown keys rejected) is run in a temporary workspace by an
+ordinary `Runtime` built with `isolated=True` (settings from the scenario alone: no config files, grants or
+environment), `use_pack=` the pack, no persistence, MCP or memory, and a scripted `FakeProvider` (or the
+real router with `--live`). Setup commands run before the agent starts and are pack code, like a pack's
+instructions: user packs and a trusted project's only. A recording wrapper around the provider keeps every
+string sent to the model, so `model_never_saw` checks the requests themselves, not the transcript. After the
+run, expectations are checked against the workspace, the audit rows and the transcript, plus two harness
+invariants: every `tool_use` has a `tool_result` in the next message, and every call that ran has an audit
+row (calls the harness answered itself, `HARNESS_ANSWERS` in `core/agent.py`, never ran). A `--live` run
+stops at the scenario's cost cap, and every run at its timeout; an authentication error stops the whole
+batch, any other exception fails only its scenario, with the traceback logged.
 
 The incident board lives in `session.state["incident"]` (persisted with the session, outside the
 transcript); the `incident` tool changes it and emits `IncidentUpdated`, which frontends render. Its export

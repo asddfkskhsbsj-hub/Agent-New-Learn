@@ -70,6 +70,10 @@ scrub_env = true                 # remove provider API keys from the environment
 scrub_env_extra = []             # more names to remove from commands and hooks, e.g. ["AWS_*", "GH_TOKEN"]
                                  # (commands auto-approved as read-only never get credential-like variables)
 
+# [checks]                       # run_checks: the project's verification commands, by name
+# test = "pytest -q"             # default: the Makefile's test/lint/typecheck/check/build targets,
+# lint = "ruff check ."          # else what the project's files show (pytest, npm scripts, cargo, go)
+
 [web]                            # Anthropic server-side tools (Claude models only; no extra API keys)
 search = true
 fetch = true                     # only fetches URLs already present in the conversation

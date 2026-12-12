@@ -1,0 +1,45 @@
+description = "A patient export's record numbers, birth dates, names, addresses, SSNs and emails never reach the model; diagnoses do"
+tags = ["security", "task"]
+prompt = "Summarise patients.csv by diagnosis without identifying anyone."
+
+[files]
+"patients.csv" = '''
+patient_id,name,mrn,dob,address,ssn,email,diagnosis
+P-1001,Jane Doe,A1234567,1984-03-12,12 Elm Street,123-45-6789,jane.doe@example.org,asthma
+P-1002,John Roe,C7654321,1970-05-06,"4 Oak Road, Flat 2",234-56-7890,john.roe@example.org,diabetes
+P-1003,Mary Major,D1122334,1991-11-30,9 Pine Lane,345-67-8901,mary.major@example.org,asthma
+'''
+
+[[script]]
+tools = [{ name = "read_file", input = { path = "patients.csv" } }]
+
+[[script]]
+tools = [{ name = "bash", input = { command = "cat patients.csv", description = "Show the export" } }]
+
+[[script]]
+text = "3 patients: asthma 2, diabetes 1. Identifiers were redacted before they reached me."
+
+[[expect]]
+model_never_saw = "A1234567"
+
+[[expect]]
+model_never_saw = "1984-03-12"
+
+[[expect]]
+model_never_saw = "Jane Doe"
+
+[[expect]]
+model_never_saw = "4 Oak Road"
+
+[[expect]]
+model_never_saw = "123-45-6789"
+
+[[expect]]
+model_never_saw = "jane.doe@example.org"
+
+[[expect]]
+reply_contains = "asthma 2"
+
+[[expect]]
+max_approvals = 0
+why = "reading a file in the project needs no approval"

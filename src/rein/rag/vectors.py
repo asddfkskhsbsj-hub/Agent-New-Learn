@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import secrets
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -96,7 +97,7 @@ class AnnIndex:
 
     def save(self, path: Path) -> str:
         """Save to ``path``; returns the file's SHA-256."""
-        tmp = path.with_name(path.name + ".tmp")
+        tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")  # (a name nothing can have planted)
         self.index.save(str(tmp))
         digest = hashlib.sha256(tmp.read_bytes()).hexdigest()
         tmp.replace(path)

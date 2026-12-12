@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 from rein.core.events import IncidentUpdated
 from rein.core.permissions import Decision, PermissionCheck
 from rein.packs import Runbook, project_runbooks
-from rein.paths import project_state_dir
+from rein.paths import atomic_write, project_state_dir, state_dir
 from rein.tools.base import Tool, ToolContext, ToolResult, error
 
 Severity = Literal["sev1", "sev2", "sev3", "sev4"]
@@ -304,13 +304,11 @@ def _cell(text: str) -> str:
 
 
 def export_postmortem(root: Path, inc: dict[str, Any]) -> Path:
-    d = project_state_dir(root) / "incidents"
-    d.mkdir(parents=True, exist_ok=True)
+    project_state_dir(root)
+    d = state_dir(root, "incidents")
     slug = re.sub(r"[^a-z0-9]+", "-", inc["title"].lower()).strip("-")[:40] or "incident"
     path = d / f"{inc['id']}-{slug}.md"
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(render_postmortem(inc), encoding="utf-8")
-    tmp.replace(path)
+    atomic_write(path, render_postmortem(inc).encode("utf-8"))
     inc["exported"] = path.name
     return path
 
