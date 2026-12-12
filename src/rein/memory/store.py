@@ -28,6 +28,7 @@ import logging
 import math
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -101,11 +102,19 @@ class MemoryStore:
         embedder: Embedder | None = None,
         *,
         guard: SecretGuard | None = None,
+        redact: Callable[[str], str] | None = None,
+        user_scope: bool = True,
     ) -> None:
+        """``redact``: the pack's redactor, applied to everything stored (memories, episodes, what the extractor
+        reads) and to everything read back, so a memory never carries what the pack keeps from the model.
+        ``user_scope=False``: memories stay in this project (a pack whose data stays on this machine: a
+        user-wide memory would reach other projects' prompts and models)."""
         self.db = db
         self.project = project
         self.embedder = embedder
         self.guard = guard or SecretGuard()
+        self._redact = redact or (lambda text: text)
+        self.user_scope = user_scope
         self._stale = True  # memories may lack a vector of this model (until a refresh finds none)
         self._embedding = asyncio.Lock()
         self._mask_stored()
@@ -127,7 +136,7 @@ class MemoryStore:
             r["id"],
             r["scope"],
             r["kind"],
-            self.guard.mask(r["content"]),
+            self._redact(self.guard.mask(r["content"])),
             r["importance"],
             bool(r["pinned"]),
             r["created_at"],
@@ -149,12 +158,12 @@ class MemoryStore:
         dedupe: bool = True,
     ) -> tuple[int, bool]:
         """Insert a memory; returns (id, created). A near-duplicate updates the existing row instead."""
-        content = " ".join(content.split())
+        content = self._redact(" ".join(content.split()))
         if not content:
             raise ValueError("empty memory")
         self.guard.check(content)
         kind = kind if kind in KINDS else "fact"
-        scope = "user" if scope == "user" else "project"
+        scope = "user" if scope == "user" and self.user_scope else "project"
         importance = max(1, min(5, int(importance)))
         emb = await self._embed(content)
         if dedupe:
@@ -198,7 +207,7 @@ class MemoryStore:
         sets: builtins.list[str] = ["updated_at=?"]
         params: builtins.list[Any] = [time.time()]
         if content is not None:
-            content = " ".join(content.split())
+            content = self._redact(" ".join(content.split()))
             if not content:
                 raise ValueError("empty memory")
             self.guard.check(content)  # (every write path, not just add)
@@ -230,7 +239,7 @@ class MemoryStore:
         return cur.rowcount > 0
 
     async def add_episode(self, summary: str, session_id: str) -> None:
-        text = self.guard.mask(" ".join(summary.split()))[:1500]  # (a summary is kept, its secrets not)
+        text = self._redact(self.guard.mask(" ".join(summary.split())))[:1500]  # kept, its secrets not
         if text:
             await self.add(
                 f"Earlier session ({time.strftime('%Y-%m-%d')}): {text}",
@@ -272,7 +281,7 @@ class MemoryStore:
             " ORDER BY pinned DESC, importance DESC, updated_at DESC LIMIT ?",
             (*self._visible_params(), limit),
         )
-        return [f"[{r['scope']}/{r['kind']}] {self.guard.mask(r['content'])}" for r in rows]
+        return [f"[{r['scope']}/{r['kind']}] {self._redact(self.guard.mask(r['content']))}" for r in rows]
 
     async def search(
         self, query: str, k: int = 5, *, kinds: tuple[str, ...] | None = None, exclude: set[int] | None = None
@@ -405,7 +414,7 @@ class MemoryStore:
     ) -> builtins.list[str]:
         """Review recent turns and apply add/update/delete operations. Returns a change log; raises
         ExtractionError when the model's answer can't be used."""
-        excerpt = self.guard.mask(render_excerpt(messages))  # the extractor never sees a secret
+        excerpt = self._redact(self.guard.mask(render_excerpt(messages)))  # nor what the pack redacts
         if len(excerpt) < 200:
             return []
         related = await self.search(excerpt[-3000:], 12)
@@ -444,12 +453,13 @@ class MemoryStore:
                     )
                     changes.append(f"{'+' if created else '~'} #{mid} {op['content']}")
                 elif op["op"] == "update" and op.get("id") in visible:
-                    self.guard.check(op["content"])  # (before its text goes to an embedding API)
+                    content = self._redact(op["content"])
+                    self.guard.check(content)  # (before its text goes to an embedding API)
                     if self.update(
                         int(op["id"]),
-                        content=op["content"],
+                        content=content,
                         importance=op["importance"],
-                        embedding=await self._embed(op["content"]),
+                        embedding=await self._embed(content),
                     ):
                         changes.append(f"~ #{op['id']} {op['content']}")
                 elif op["op"] == "delete" and op.get("id") in visible:

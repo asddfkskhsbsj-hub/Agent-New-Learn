@@ -187,7 +187,12 @@ class Runtime:
         if settings.memory.enabled:
             known = all_key_envs(settings)
             rt.services.memory = MemoryStore(
-                db, str(root), embedder, guard=SecretGuard(lambda: creds.secret_values(known))
+                db,
+                str(root),
+                embedder,
+                guard=SecretGuard(lambda: creds.secret_values(known)),
+                redact=(lambda text: rt.redactor.text(text)[0]) if rt.redactor else None,
+                user_scope=not guarded,  # a local-only pack's memories never reach another project
             )
         if settings.mcp.enabled and start_mcp:
             specs = load_mcp_specs(root, lookup=creds.get, trusted=trusted)

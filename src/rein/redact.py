@@ -461,7 +461,9 @@ def _patterns(*patterns: str) -> Kind:
 
 
 _UP, _LETTER = "A-ZÀ-ÖØ-Þ", "A-Za-zÀ-ÖØ-öø-ÿ"
-_WORD = rf"[{_UP}][{_LETTER}'’\-]{{1,30}}"
+# A whole word (no backtracking into a shorter one) that isn't a label: "Jane Doe, MRN: A123" names Jane Doe
+# and leaves "MRN:" for the record-number pattern.
+_WORD = rf"[{_UP}][{_LETTER}'’\-]{{1,30}}(?![{_LETTER}'’\-])(?![ \t]{{0,3}}[:#=])"
 _NAME = rf"{_WORD}(?:,?[ \t]{{1,2}}(?:{_WORD}|[{_UP}]\.)){{0,3}}"
 # Words that start a sentence after "Patient:" rather than a name.
 _NOT_A_NAME = (

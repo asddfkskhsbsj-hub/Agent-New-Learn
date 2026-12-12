@@ -471,3 +471,80 @@ async def test_turns_are_retried_after_unusable_answers_then_skipped(make_runtim
         assert int(s.state.get("memory_cursor", 0)) == 0  # kept: the same turns are tried again
     assert await rt.extract_memories(s) == []
     assert s.state["memory_cursor"] == len(s.messages) and "memory_failures" not in s.state  # skipped
+
+
+# ---------------------------------------------------------------------------- a pack's data in memory
+
+
+def _healthcare_redact(text: str) -> str:
+    from rein.redact import Redactor
+
+    from .conftest import builtin_packs
+
+    spec = builtin_packs()["healthcare"].spec
+    r = Redactor(spec.redact, [(x.name, x.regex) for x in spec.redact_patterns])
+    return r.text(text)[0]
+
+
+async def test_what_the_pack_redacts_is_never_stored_or_read_back(db) -> None:
+    mem = MemoryStore(db, "/clinic", redact=_healthcare_redact, user_scope=False)
+    mid, _ = await mem.add("Patient: Jane Doe, MRN: A1234567, prefers morning calls", scope="user")
+    (m,) = mem.list()
+    assert m.id == mid and m.scope == "project"  # this pack's memories stay in its project
+    assert "Jane Doe" not in m.content and "A1234567" not in m.content and "morning calls" in m.content
+    raw = db.query("SELECT content FROM memories WHERE id=?", (mid,))[0]["content"]
+    assert "Jane Doe" not in raw  # at rest too
+    await mem.add_episode("Reviewed Mrs. Roe's discharge on 2026-11-02.", "s1")
+    assert all(
+        "Roe" not in r["content"] and "2026-11-02" not in r["content"]
+        for r in db.query("SELECT content FROM memories")
+    )
+    # A row stored before (by an older version, or without the pack) is redacted when read back.
+    db.execute(
+        "INSERT INTO memories(scope, project, kind, content, importance, pinned, created_at, updated_at)"
+        " VALUES ('project', '/clinic', 'fact', 'Patient: Mary Major', 5, 0, 0, 0)"
+    )
+    assert all("Mary Major" not in line for line in mem.core())
+    assert all("Mary Major" not in x.content for x in mem.list())
+
+
+async def test_the_extractor_stores_a_patient_neither_user_wide_nor_named(db) -> None:
+    mem = MemoryStore(db, "/clinic", redact=_healthcare_redact, user_scope=False)
+    ops = {
+        "operations": [
+            {"op": "add", "id": None, "content": "Patient: Jane Doe has asthma", "kind": "fact",
+             "scope": "user", "importance": 5}
+        ]
+    }  # fmt: skip
+    provider = FakeProvider([[text(json.dumps(ops))]])
+    convo = [user_message("Patient: Jane Doe, asthma review. " * 10)]
+    await mem.extract(provider, "m", convo, "s1")
+    assert "Jane Doe" not in json.dumps(provider.requests[0].messages)  # the extractor never read the name
+    (m,) = mem.list()
+    assert m.scope == "project" and "Jane Doe" not in m.content
+
+
+async def test_a_patient_from_a_healthcare_project_never_reaches_another_project(tmp_path) -> None:
+    from rein.runtime import Runtime
+
+    clinic, other = tmp_path / "clinic", tmp_path / "other"
+    for d in (clinic, other):
+        (d / ".git").mkdir(parents=True)
+    rt = await Runtime.create(
+        cwd=clinic, provider=FakeProvider([]), overrides={"pack": "healthcare"}, persist=True, start_mcp=False
+    )
+    try:
+        assert rt.services.memory is not None
+        await rt.services.memory.add("Patient: Jane Doe prefers phone calls", scope="user", importance=5)
+    finally:
+        await rt.aclose()
+        rt.db.close()
+    rt2 = await Runtime.create(cwd=other, provider=FakeProvider([]), persist=True, start_mcp=False)
+    try:
+        assert rt2.services.memory is not None
+        assert rt2.services.memory.list() == []  # not user-wide, so not visible here at all
+        assert await rt2.services.memory.search("Jane Doe phone calls") == []
+        assert "Jane Doe" not in json.dumps(rt2.system_prompt(rt2.new_session().model))
+    finally:
+        await rt2.aclose()
+        rt2.db.close()

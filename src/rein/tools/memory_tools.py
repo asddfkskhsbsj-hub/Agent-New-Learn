@@ -54,7 +54,12 @@ class MemorySave(Tool):
         except ValueError as e:
             return error(f"Not saved: {e}.")
         verb = "Saved" if created else "Merged into existing"
-        return ToolResult(f"{verb} memory #{mid}.", summary=f"{verb.lower()} #{mid}")
+        note = (
+            " It is kept for this project only: this pack's data stays here."
+            if args.scope == "user" and not store.user_scope
+            else ""
+        )
+        return ToolResult(f"{verb} memory #{mid}.{note}", summary=f"{verb.lower()} #{mid}")
 
 
 class MemorySearchInput(BaseModel):

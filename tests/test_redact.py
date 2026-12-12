@@ -402,6 +402,9 @@ def test_a_name_nothing_marks_is_not_found() -> None:
     [
         ("Name: Zoë Ångström-Lee", "name", "Name: [redacted:name]"),
         ("Doe, Jane", "name", "Doe, Jane"),  # no label: not a name to a pattern
+        # The next label is not part of the name, so its own pattern still sees it.
+        ("Patient: Jane Doe, MRN: A123", "name", "Patient: [redacted:name], MRN: A123"),
+        ("Patient: Doe, Jane DOB: 1/2/33", "name", "Patient: [redacted:name] DOB: 1/2/33"),
         ("Signed by Dr Ana P. Ruiz", "name", "Signed by Dr [redacted:name]"),
         ("Mother: unknown", "name", "Mother: unknown"),
         ("12/2026", "date", "12/2026"),  # a month and year without a day: kept, as is 3/4 (a ratio)
