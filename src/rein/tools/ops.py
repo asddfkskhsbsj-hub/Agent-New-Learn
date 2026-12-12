@@ -23,6 +23,7 @@ import platform
 import re
 import shutil
 import socket
+import subprocess
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -141,6 +142,72 @@ def _loopback(host: str) -> bool:
         return False
 
 
+CLUSTER_PROBES = {
+    "k8s_pods": "kubectl",
+    "k8s_events": "kubectl",
+    "k8s_describe": "kubectl",
+    "k8s_logs": "kubectl",
+    "docker_ps": "docker",
+    "docker_logs": "docker",
+}
+
+
+def _probe_env(ctx: ToolContext) -> dict[str, str]:
+    env = {**os.environ, "LC_ALL": "C", "SYSTEMD_PAGER": "", "PAGER": "cat", "NO_COLOR": "1"}
+    # rein's own API keys are removed; cloud and cluster credentials stay, kubectl needs them.
+    scrub_env(env, all_key_envs(ctx.settings), ctx.settings.shell.scrub_env_extra, credentials=False)
+    return env
+
+
+def cluster_target(program: str, ctx: ToolContext) -> tuple[str, str] | None:
+    """(what, endpoint) ``program`` (kubectl or docker) would reach as configured now: the context and its
+    API server, or the daemon. None when it isn't installed (the probe then reaches nothing); ("", "") when
+    rein can't tell."""
+    exe = which(program, exclude=[ctx.root])
+    if exe is None:
+        return None
+    env = _probe_env(ctx)
+    if program == "docker" and env.get("DOCKER_HOST"):
+        return ("DOCKER_HOST", env["DOCKER_HOST"])
+    argv = (
+        [
+            exe,
+            "config",
+            "view",
+            "--minify",
+            "-o",
+            'jsonpath={.current-context}{"\\t"}{.clusters[0].cluster.server}',
+        ]
+        if program == "kubectl"
+        else [exe, "context", "inspect", "--format", "{{.Name}}\t{{.Endpoints.docker.Host}}"]
+    )
+    try:
+        out = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=env,
+            cwd=str(ctx.root),
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ("", "")
+    name, _, endpoint = out.stdout.strip().partition("\t")
+    return (name, endpoint.strip()) if out.returncode == 0 and endpoint.strip() else ("", "")
+
+
+def _local_endpoint(endpoint: str) -> bool:
+    """A unix socket, a Windows named pipe, or a loopback address: this machine."""
+    if endpoint.startswith(("unix://", "npipe://")):
+        return True
+    try:
+        host = urlsplit(endpoint).hostname or ""
+    except ValueError:
+        return False
+    return bool(host) and _loopback(host)
+
+
 def _host_of(args: ProbeInput) -> str:
     t = (args.target or "").strip()
     if args.probe == "http":
@@ -229,7 +296,8 @@ class Probe(Tool):
         "Run a read-only diagnostic on this machine or its services: system overview, disk, memory, "
         "processes, listening ports, systemd units and journal, Docker containers and logs, Kubernetes pods, "
         "events, describe and logs, DNS, TCP reachability, an HTTP check. Prefer it over the shell for "
-        "these questions: it needs no approval (except network probes to other hosts) and its output is "
+        "these questions: it needs no approval (except network probes, and Docker or Kubernetes probes whose "
+        "configured target is another machine) and its output is "
         "bounded. Missing tools (no kubectl, no systemd) are reported, not fatal."
     )
     Input = ProbeInput
@@ -254,6 +322,23 @@ class Probe(Tool):
                     detail=f"rein will contact {where} ({PROBE_HELP[args.probe]})"
                     + ("; the response goes to the model." if args.probe == "http" else "."),
                     subjects=[f"{args.probe} {host}"],
+                    read_only=True,
+                )
+        if (program := CLUSTER_PROBES.get(args.probe)) is not None:
+            # kubectl and docker reach whatever their configuration points at: a remote cluster's pod names,
+            # events and logs would go to the model without the approval a network probe gets.
+            target = cluster_target(program, ctx)
+            if target is not None and not _local_endpoint(target[1]):
+                name, endpoint = target
+                kind = "Kubernetes" if program == "kubectl" else "Docker"
+                where = f"{endpoint} ({name})" if endpoint else "a target rein couldn't determine"
+                return PermissionCheck(
+                    Decision.ASK,
+                    title=f"{kind} probe on {endpoint or 'an unknown target'}",
+                    detail=f"rein will run {program} against {where}; what it returns ("
+                    + ("pod names, events, logs" if program == "kubectl" else "container names, logs")
+                    + ") goes to the model.",
+                    subjects=[f"{args.probe} {endpoint}"],
                     read_only=True,
                 )
         return PermissionCheck(Decision.ALLOW, read_only=True)
@@ -296,9 +381,7 @@ async def _run_argv(argv: list[str], ctx: ToolContext, *, limit_lines: int | Non
     exe = which(argv[0], exclude=[ctx.root])
     if exe is None:
         raise _Unavailable(f"{argv[0]} is not installed (or not on PATH)")
-    env = {**os.environ, "LC_ALL": "C", "SYSTEMD_PAGER": "", "PAGER": "cat", "NO_COLOR": "1"}
-    # rein's own API keys are removed; cloud and cluster credentials stay, kubectl needs them.
-    scrub_env(env, all_key_envs(ctx.settings), ctx.settings.shell.scrub_env_extra, credentials=False)
+    env = _probe_env(ctx)
     proc = await asyncio.create_subprocess_exec(
         exe,
         *argv[1:],

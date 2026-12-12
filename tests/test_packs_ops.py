@@ -23,12 +23,14 @@ from rein.redact import Redactor
 from rein.templates import prompt_templates
 from rein.tools import ops
 from rein.tools.incident import IncidentInput, RunbookInput, Runbooks, render_postmortem
-from rein.tools.ops import LogSearchInput, ProbeInput, plan_probe, signature
+from rein.tools.ops import LogSearchInput, Probe, ProbeInput, plan_probe, signature
 
 from .conftest import (
+    POSIX,
     Approvals,
     collect,
     runtime_ctx,
+    tool_ctx,
     write_config,
 )
 
@@ -643,3 +645,67 @@ async def test_log_search_refuses_unsafe_patterns_and_stops_at_its_deadline(
     monkeypatch.setattr(ops, "SEARCH_DEADLINE", 0.05)
     late = await search.run(LogSearchInput(path="app.log", pattern="disk", level="any"), ctx)
     assert late.is_error and "stopped after" in str(late.content)
+
+
+# ---------------------------------------------------------------------------- cluster probes' targets
+
+
+def _fake(bin_dir: Path, name: str, out: str, code: int = 0) -> None:
+    script = bin_dir / name
+    script.write_text(f"#!/bin/sh\nprintf '%s' '{out}'\nexit {code}\n")
+    script.chmod(0o755)
+
+
+@POSIX
+@pytest.mark.parametrize(
+    ("program", "out", "code", "asks", "named"),
+    [
+        ("kubectl", "kind-dev\thttps://127.0.0.1:6443", 0, False, ""),
+        (
+            "kubectl",
+            "prod-eu\thttps://k8s.example.com:6443",
+            0,
+            True,
+            "https://k8s.example.com:6443 (prod-eu)",
+        ),
+        ("kubectl", "", 1, True, "a target rein couldn't determine"),  # can't tell: fail closed
+        ("docker", "default\tunix:///var/run/docker.sock", 0, False, ""),
+        ("docker", "remote\tssh://ops@build.example.com", 0, True, "ssh://ops@build.example.com (remote)"),
+        ("docker", "local\ttcp://127.0.0.1:2375", 0, False, ""),
+    ],
+)
+def test_a_cluster_probe_asks_when_it_would_reach_another_machine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, program: str, out: str, code: int, asks: bool, named: str
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _fake(bin_dir, program, out, code)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    probe = "k8s_pods" if program == "kubectl" else "docker_ps"
+    root = tmp_path / "proj"
+    root.mkdir()
+    check = Probe().permission(ProbeInput(probe=probe), tool_ctx(root))
+    assert (check.decision is Decision.ASK) is asks
+    if asks:
+        assert named in check.detail and "goes to the model" in check.detail
+
+
+@POSIX
+def test_docker_host_in_the_environment_is_the_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _fake(bin_dir, "docker", "default\tunix:///var/run/docker.sock")
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("DOCKER_HOST", "tcp://10.0.0.5:2376")
+    check = Probe().permission(ProbeInput(probe="docker_logs", target="api"), tool_ctx(tmp_path))
+    assert check.decision is Decision.ASK and "tcp://10.0.0.5:2376" in check.detail
+
+
+def test_a_cluster_probe_without_its_program_reaches_nothing_and_needs_no_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    assert Probe().permission(ProbeInput(probe="k8s_events"), tool_ctx(tmp_path)).decision is Decision.ALLOW

@@ -265,7 +265,9 @@ Each pack ships scenarios that `rein eval` runs to show it does what this table 
 argument list with validated parameters and no shell, using the usual system tools (`df`, `ss`, `systemctl`,
 `journalctl`, `docker`, `kubectl`, ...) and saying so when one isn't installed. `http` probes ask every time,
 also for this machine (a local service can be an admin endpoint such as `kubectl proxy`, and its response goes
-to the model); `dns` and `tcp` checks ask unless they target this machine. `log_search` reads plain or gzipped
+to the model); `dns` and `tcp` checks ask unless they target this machine. Docker and Kubernetes probes
+ask when the configured daemon or cluster (`DOCKER_HOST`, the current Docker or kubectl context) is another
+machine, or when rein can't tell, and the prompt names it. `log_search` reads plain or gzipped
 logs from the workspace or the pack's log directories, filters by pattern, level and time window, and clusters
 similar lines into signatures with counts and first/last timestamps, so 40,000 lines become the five errors
 that matter. The `incident` tool keeps a board for the chat: severity, hypotheses with their status, evidence
