@@ -512,11 +512,24 @@ invariants (§3) intact:
   timeout and an output cap) and never a shell; its http check asks every time, also for loopback (the
   body reaches the model, and a local service can be an admin endpoint), and reads at most 16 KB of it;
   `log_search` judges every file of a directory it was allowed by its real path (a link out of the allowed
-  roots, or to a secret, is skipped) and inflates at most 512 MB of a `.gz`;
+  roots, or to a secret, is skipped) and inflates at most 512 MB of a `.gz`. `reconcile` is a thin tool
+  (`tools/reconcile.py`: files, permissions, the saved report) over a pure engine (`rein/reconcile.py`: no
+  I/O, integer minor units, the rules in a fixed order, each row used once). The engine indexes free rows by
+  (currency, amount) with their dates sorted for bisecting and keeps the free rows as ordered dicts, so a
+  run is about linear (40,000 rows a side, matched and reported, take about 0.6 s); combination search is
+  bounded per row (12 candidates, sets of 2 to 4) and per currency (skipped above 2,000 unmatched rows, with
+  a note). Its
+  `rule_name` is `read_file`, so read rules decide it, and the tie-out identity is asserted, not assumed;
 - its permission rules are merged into the configured ones (deny still wins). Rules match command
   prefixes, so a pack's deny list (ops refuses common spellings of `mkfs`, `reboot` and `kubectl delete
   namespace`) is best-effort, not a sandbox;
-- its `redact` kinds, `redact_patterns` and `redact_columns` build a `Redactor` (`rein/redact.py`).
+- its `redact` kinds, `redact_patterns` and `redact_columns` build a `Redactor` (`rein/redact.py`);
+- `models = "local"` engages `rein/residency.py`: `Runtime.create` checks the model and the retrieval
+  services before it opens anything (a `ConfigError`), and `ProviderRouter.guard` checks the model of every
+  request (a `ProviderError`, which the agent shows as an error), so a session's model switch, sub-agents,
+  titles and compaction can't go around it; `Runtime.model_refusal` lets `/model` and the web picker refuse
+  up front. Local means a literal loopback or private address in the URL. Consent is read from rein home's
+  `config.toml` alone; `load_settings` refuses `[packs]` in a project's files.
 
 The redactor runs in `ToolExecutor._finish`, after a tool has produced its result and before the result
 is spilled to disk or appended, and it covers every derivative: the content the model gets, the preview and
@@ -533,8 +546,12 @@ bounded, and the two that need judgment (cards, `key = value`) find candidates w
 in Python. Cards are found as whole digit groups, so a card next to an expiry or a CVV is still a card; a
 value that looks like code (`api_key=None`, `password = os.environ.get(...)`, an identifier, a call) is not
 treated as a secret, so a source file reads the same with or without the pack. `tests/test_redact.py`
-times every detector on hostile input. All of them together take about 0.4 s per MB of ordinary log, so a
-result over 64 KB is redacted in a worker thread rather than on the event loop.
+times every detector on hostile input. All of them together take about 0.4 s per MB of ordinary log (the
+healthcare pack's, with the free-text kinds, about 0.6 s per MB of notes, 0.9 s when every line holds an
+identifier), so a result over 64 KB is redacted in a worker thread rather than on the event loop. The
+free-text kinds (`name`, `date`, `address`, `zip`, `age`) are several bounded patterns each, merged in text
+order; `ToolCallFinished.redacted` carries a call's counts by kind to the UI, and a replayed chat counts the
+`[redacted:<kind>]` markers in what the model got.
 
 Column rules (`redact.columns`) run before the value detectors. They scan line by line: a line whose cells,
 split at a tab, comma, semicolon or pipe (double quotes respected, at most 4,096 cells, a header of any length), include a header matching

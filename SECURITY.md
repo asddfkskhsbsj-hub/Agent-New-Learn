@@ -97,6 +97,20 @@ packs do not make rein compliant with PCI DSS, HIPAA or anything else. Regular e
 (and the model's `log_search` pattern) are checked before they run, and a search with the model's pattern
 runs in a separate process that is killed at a deadline.
 
+A pack with `models = "local"` (`healthcare`) keeps its text on this machine, because no pattern finds a
+name that nothing marks as one ("Jane was admitted"). rein refuses to start it with a model, embedding
+service or reranker whose URL isn't a loopback or private-network address, and the router checks every
+request again, so a model switch, a sub-agent or background work can't reach a remote provider either. A
+server named by any other host name counts as remote. Only `[packs.<name>] allow_remote = true` in your own
+`~/.rein/config.toml` lifts this; a project's config that sets `[packs]` is refused, so a repository can't
+send its own notes to a provider. Its free-text redaction (labelled names, dates, street addresses, ZIP
+codes, ages over 89) is a second layer, not the one this rests on. MCP servers and web tools are not
+covered: don't configure remote ones for such a pack.
+
+The `finance` pack's `reconcile` reads two files under `read_file`'s rules and saves its report, redacted,
+in `.rein/reconciliations/`, which keeps a `.gitignore` of its own so the transaction rows in it are never
+committed by accident.
+
 `run_checks` (the `software` and `data` packs) runs the project's own test, lint and build commands, which
 execute the project's code: it is gated exactly like bash (bash's rules decide it, it asks otherwise, and
 bash's hooks see it). `rein eval` runs a pack's scenario setup commands without asking, in a temporary

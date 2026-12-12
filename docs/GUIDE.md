@@ -253,8 +253,8 @@ rein web --pack ops        # the same in the browser (each other project keeps i
 | `ops` | Production troubleshooting and on-call | `probe`, `log_search`, `incident`, `runbook` tools; 6 runbooks (disk full, service down, HTTP 5xx, crash-looping pods, CPU/memory, TLS/DNS); `/triage`, `/postmortem`, `/health`; refuses common spellings of `mkfs`, `shutdown`/`reboot`/`poweroff` and `kubectl delete namespace` (best-effort prefix rules, not a sandbox); redacts secrets; withholds images |
 | `software` | Changing code with evidence | `run_checks`, `runbook` tools; 5 runbooks (failing test, code review, refactoring, dependency upgrade, flaky test); `/fix`, `/review`, `/refactor`; refuses force, mirror and delete pushes (prefix rules, as above); redacts secrets |
 | `data` | Data engineering and analytics | `run_checks`, `runbook` tools; 3 runbooks (profiling, metric definition, backfill); `/profile`, `/metric`; redacts emails, phone numbers, card numbers, IBANs, SSNs and secrets; withholds images |
-| `finance` | Reconciliations and variance analysis (not accounting, tax, audit or investment advice) | Redacts card numbers (brand prefix, length and Luhn checked), IBANs (mod-97), SSNs, secrets and account-number columns; withholds images; month-end and variance runbooks; `/reconcile`, `/variance` |
-| `healthcare` | Handling clinical data exports (not HIPAA de-identification, not clinical advice) | Redacts SSNs, emails and phone numbers anywhere, record numbers and dates of birth after a label, and the record number, birth date, name and address columns of tables; withholds images; a de-identification runbook; `/deidentify` |
+| `finance` | Reconciliations and variance analysis (not accounting, tax, audit or investment advice) | `reconcile`, `runbook` tools; redacts card numbers (brand prefix, length and Luhn checked), IBANs (mod-97), SSNs, secrets and account-number columns; withholds images; month-end and variance runbooks; `/reconcile`, `/variance` |
+| `healthcare` | Clinical data and notes on a local model (not HIPAA de-identification, not clinical advice) | Refuses a remote model unless you allow one; redacts SSNs, emails and phone numbers anywhere, labelled names, dates, street addresses, ZIP codes and ages over 89 in free text, record numbers and dates of birth after a label, and the record number, birth date, name and address columns of tables; withholds images; a de-identification runbook; `/deidentify` |
 
 Each pack ships scenarios that `rein eval` runs to show it does what this table says (see
 [Evaluating a pack](#evaluating-a-pack)).
@@ -284,13 +284,47 @@ and deny rules apply to its command line, it asks unless a rule allows it, and `
 `bash` see it. The packs tell the agent to reproduce a failure before fixing it and to run the whole check
 before calling the work done.
 
+**The finance pack.** `reconcile` matches two CSV or TSV files of transactions (a bank statement and a
+ledger export, two systems' exports) by rules in code, never by the model's reading of them. Amounts are
+parsed exactly into minor units: one with more decimals than the currency has, or written so it could be read
+two ways (`1,234` in a file whose decimals are commas), is rejected with the reason, and a row it can't read
+makes the result "incomplete" rather than disappearing. Rows match, each at most once, by reference and
+amount; as a reversal (an entry and its negative with one reference, on one side); as a split (one
+reference's rows summing to the same amount on both sides); by amount within `date_window_days` (default 3)
+when each row is the other's only candidate; and as a combination (one row equal to the sum of 2 to 4 others
+in the window, when only one set adds up). A row with more than one candidate is never matched: it is listed
+for review as ambiguous, with partial payments, duplicates and currency mismatches. Rows whose reference
+appears on both sides are settled by the reference rules or reviewed, never paired with another reference by
+amount. The tie-out per currency (left total - right total = unmatched left - unmatched right) is stated and
+checked. Columns are recognized by name (`date`, `posted`, `amount`, `debit`/`credit`, `reference`,
+`currency`, ...) or named in the call, with `date_format`, `decimal_separator`, `decimals`, a period and a
+sign flip per file. The report is saved as JSON in `.rein/reconciliations/` and shown in the web UI, in the
+chat and in Artifacts, with each match's rows.
+
+**The healthcare pack.** No pattern can tell that "Jane" in "Jane was admitted" is a patient, so this pack
+runs on a local model: rein refuses to start it, or to switch to a model, embedding service or reranker,
+whose address isn't this machine or a private network (`localhost`, `127.0.0.1`, `10.x`, `192.168.x`,
+...). Use `--model ollama/<model>` or a `[providers.<name>]` endpoint on such an address. If your agreement
+with a provider covers this data, allow it for the pack in your own `~/.rein/config.toml` (a project's config
+can't):
+
+```toml
+[packs.healthcare]
+allow_remote = true  # notes, letters and other free text can reach the provider unredacted
+```
+
 **Redaction.** The pack's `redact` kinds, plus any in the `redact` setting, are applied to every tool result
 before it enters the transcript, to what the UI shows of it, to the audit trail, and to files attached with
-`@`; the result line says what was redacted (`· redacted 2 card`). Kinds: `card` (a card brand's prefix and
+`@`; the result line says what was redacted (`· redacted 2 card`), and in the web UI each call lists it by
+kind, with where the result went. Kinds: `card` (a card brand's prefix and
 length plus the Luhn digit), `iban` (mod-97), `ssn`, `email`, `phone`, `secrets` (API keys and tokens of
 common services, private keys also when cut off, passwords in URLs, `Bearer` tokens, `--password` values) and
 `assignments` (`password=...`, `PGPASSWORD=...`, `"api_key": "..."`; values that look like code, such as
-`api_key=None` or `password = os.environ.get(...)`, are left alone so source files stay intact). Packs can add
+`api_key=None` or `password = os.environ.get(...)`, are left alone so source files stay intact). For notes
+and letters: `name` (after a label such as `Patient:`, `Next of kin:` or `Seen by`, or a title such as `Mrs.`
+or `Dr.`), `date` (every date: ISO, numeric, with a month's name), `address` (a street address, a PO box),
+`zip` (after a label or a US state, a UK postcode) and `age` (90 and over); they run in the order listed, and
+`healthcare` lists `address` before `name`, so a street's "Dr" isn't read as a title. Packs can add
 their own patterns (checked when the pack loads: a pattern that can backtrack badly, such as `(a+)+`,
 `(a|aa){0,500}` or `\w+\w+x`, is refused with the reason, and the timing check runs in a separate process that
 is killed at a deadline; each pattern then sees one line of at most 8,192 characters at a time). Packs can also name
@@ -317,11 +351,12 @@ project can ship packs in `.rein/packs/` (they never replace one of yours or a b
 name = "payments"                       # lowercase, the folder name
 title = "Payments support"
 description = "Investigate failed payments."
-tools = ["log_search", "incident", "runbook"]   # any of probe, log_search, incident, runbook, checks
+tools = ["log_search", "incident", "runbook"]   # any of probe, log_search, incident, runbook, checks, reconcile
 redact = ["card", "secrets"]
 redact_patterns = [{ name = "merchant-id", regex = "MID-(?P<v>[0-9]{8})" }]  # group v: what to replace
 redact_columns = { account = ["account_number", "iban*"] }   # header globs: the cells under them
 log_dirs = ["/var/log/payments"]        # log_search reads here without asking
+models = "any"                          # "local": refuse a remote model, as healthcare does
 starters = ["Why did payments to ACME fail this morning?"]
 
 [permissions]
@@ -414,6 +449,7 @@ every option.** The most common ones:
 | `shell.scrub_env_extra` | `[]` | More variable names (fnmatch patterns) to remove from commands and hooks |
 | `pack` | none | Domain pack for new sessions (`ops`, `finance`, `healthcare` or your own); `--pack` and the web project list override it |
 | `redact` | `[]` | Redaction kinds applied to every tool result, on top of the pack's; accumulate across config files |
+| `packs.<name>.allow_remote` | `false` | Let a pack with `models = "local"` use a remote model; read from `~/.rein/config.toml` only |
 
 Project instructions are read from `AGENTS.md`, `REIN.md` or `CLAUDE.md` at the project root and from
 `~/.rein/AGENTS.md`. MCP servers come from `.mcp.json`, `.rein/mcp.json` or `~/.rein/mcp.json`
