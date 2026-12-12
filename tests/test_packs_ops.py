@@ -700,7 +700,9 @@ def test_docker_host_in_the_environment_is_the_target(
     _fake(bin_dir, "docker", "default\tunix:///var/run/docker.sock")
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
     monkeypatch.setenv("DOCKER_HOST", "tcp://10.0.0.5:2376")
-    check = Probe().permission(ProbeInput(probe="docker_logs", target="api"), tool_ctx(tmp_path))
+    root = tmp_path / "proj"  # (not tmp_path: rein never runs a program from inside the project)
+    root.mkdir()
+    check = Probe().permission(ProbeInput(probe="docker_logs", target="api"), tool_ctx(root))
     assert check.decision is Decision.ASK and "tcp://10.0.0.5:2376" in check.detail
 
 
