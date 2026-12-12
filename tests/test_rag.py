@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import shutil
 import threading
@@ -538,3 +539,28 @@ async def test_text_sent_to_embedding_and_reranking_services_carries_no_credenti
         "ghp_abcdefghijklmnopqrstuvwxyz0123456789" in hits[0].text
     )  # (the model's own view goes through the executor's redactor)
     kb.close()
+
+
+@pytest.mark.parametrize("pack", ["finance", "data"])
+async def test_contextual_retrieval_sends_only_what_the_pack_lets_through(project: Path, pack: str) -> None:
+    from rein.llm.fake import FakeProvider, text
+    from rein.runtime import Runtime
+
+    (project / "docs").mkdir()
+    (project / "docs" / "accounts.md").write_text(
+        "# Payouts\n\nSupplier ACME is paid to IBAN GB82 WEST 1234 5698 7654 32 from card 4111 1111 1111 1111.\n"
+    )
+    provider = FakeProvider([[text("About supplier payouts.")]] * 4)
+    rag = {"paths": ["docs"], "contextual": True, "embeddings": "hash", "auto_index": False}
+    rt = await Runtime.create(
+        cwd=project, provider=provider, overrides={"pack": pack, "rag": rag}, start_mcp=False
+    )
+    try:
+        assert rt.services.knowledge is not None
+        await rt.services.knowledge.index()
+        sent = json.dumps([r.messages for r in provider.requests])
+        assert provider.requests and "Supplier ACME" in sent  # the document did go to the model...
+        assert "4111" not in sent and "GB82" not in sent  # ...without what the pack redacts
+    finally:
+        await rt.aclose()
+        rt.db.close()

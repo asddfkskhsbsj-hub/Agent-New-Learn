@@ -305,13 +305,16 @@ class KnowledgeBase:
         conn.execute("DELETE FROM documents WHERE id=?", (doc_id,))  # type: ignore[attr-defined]
 
     async def _contextualize(self, doc: str, chunks: list[Chunk]) -> list[str]:
+        """A model's line of context per chunk. The document and the chunk leave the machine, so they go
+        through the pack's redaction first, as embeddings and reranking do (_egress)."""
         assert self.contextualizer is not None
         sem = asyncio.Semaphore(4)
+        doc = self._egress(doc)
 
         async def one(ch: Chunk) -> str:
             async with sem:
                 try:
-                    return (await self.contextualizer(doc, ch.text)).strip()[:600]  # type: ignore[misc]
+                    return (await self.contextualizer(doc, self._egress(ch.text))).strip()[:600]  # type: ignore[misc]
                 except Exception as e:
                     log.warning("contextual retrieval failed for a chunk: %s", e)
                     return ""
