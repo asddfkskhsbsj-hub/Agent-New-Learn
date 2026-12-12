@@ -518,3 +518,33 @@ async def test_redaction_counts_and_where_the_model_runs(project: Path) -> None:
     finally:
         await rt.aclose()
         rt.db.close()
+
+
+async def test_a_checks_result_shows_the_same_live_and_after_a_reload(project: Path) -> None:
+    import sys
+
+    from .conftest import write_config
+
+    (project / "check.py").write_text(
+        "import sys\nprint('FAILED t.py::a - boom')\nprint('1 failed, 2 passed in 0.1s')\nsys.exit(1)\n"
+    )
+    command = f"{Path(sys.executable).as_posix()} check.py"
+    write_config(project, f"[checks]\ntest = '{command}'\n[permissions]\nallow = ['bash({command})']\n")
+    rt = await Runtime.create(
+        cwd=project,
+        provider=FakeProvider([[tool("run_checks", check="test")], [text("One failure.")]]),
+        overrides={"pack": "software"},
+        start_mcp=False,
+    )
+    try:
+        ctl = WebController(rt)
+        events = await collect(ctl.agent.run("run the tests"))
+        live = next(e for e in events if type(e).__name__ == "ToolCallFinished").display
+        assert (
+            live is not None and live["status"] == "failed" and live["failures"] == ["FAILED t.py::a - boom"]
+        )
+        (replayed,) = [e for e in ctl.hello()["events"] if e["type"] == "ToolCallFinished"]
+        assert replayed["display"] == live and replayed["preview"] == ""
+    finally:
+        await rt.aclose()
+        rt.db.close()

@@ -247,7 +247,9 @@ def digest(output: str) -> Digest:
 
 
 def render(check: CheckCommand, command: str, ran: Execution) -> ToolResult:
-    """The result the model gets: a line when it passed, the digest and the output's end when not."""
+    """The result the model gets: a line when it passed, the digest and the output's end when not. The UI's
+    view (``display`` kind ``checks``) is parsed back from that same text, so a reloaded chat, which has only
+    the text, shows exactly what the live call showed."""
     passed = not ran.timed_out and ran.code == 0
     d = digest(ran.output)
     if ran.timed_out:
@@ -259,15 +261,17 @@ def render(check: CheckCommand, command: str, ran: Execution) -> ToolResult:
     head = f"check {check.name} {status} in {ran.seconds:.1f}s: {command}"
     counts = "; ".join(d.summary)
     if passed:
+        text = head + (f"\n{counts}" if counts else "")
         return ToolResult(
-            head + (f"\n{counts}" if counts else ""),
+            text,
             summary=f"{check.name} passed" + (f" · {d.summary[-1][:80]}" if d.summary else ""),
+            display=check_display(text),
         )
     parts = [head]
     if counts:
         parts.append(counts)
     if d.failures:
-        parts.append("Failures and error locations:\n" + "\n".join(f"  {f}" for f in d.failures))
+        parts.append(_FAILURES + "\n".join(f"  {f}" for f in d.failures))
         if len(d.failures) == _MAX_FAILURES:
             parts.append(f"  (first {_MAX_FAILURES} shown)")
     if "bytes of output omitted" in ran.output:  # bash spilled it: say where the full log is
@@ -275,13 +279,59 @@ def render(check: CheckCommand, command: str, ran: Execution) -> ToolResult:
             if line.startswith("[... ") and "omitted" in line:
                 parts.append(line)
                 break
-    parts.append("End of the output:\n" + (d.tail or "(no output)"))
+    parts.append(_TAIL + (d.tail or "(no output)"))
+    text = "\n\n".join(parts)
     return ToolResult(
-        "\n\n".join(parts),
+        text,
         is_error=True,
         summary=f"{check.name} {status}" + (f" · {d.summary[-1][:80]}" if d.summary else ""),
-        preview="\n".join(d.failures[:5]),
+        display=check_display(text),
     )
+
+
+_FAILURES = "Failures and error locations:\n"
+_TAIL = "End of the output:\n"
+_HEAD = re.compile(
+    r"check (?P<name>\S{1,64}) (?P<status>passed|FAILED \(exit (?P<code>-?\d{1,6})\)|timed out after \d{1,6}s)"
+    r" in (?P<seconds>\d{1,7}(?:\.\d)?)s: (?P<command>.*)"
+)
+
+
+def check_display(text: str) -> dict[str, Any] | None:
+    """The structured view of a result ``render`` wrote (None for any other text): status, command, time,
+    the tools' summary lines, the failures and error locations, where the full log is, the output's end."""
+    first, _, rest = text.partition("\n")
+    m = _HEAD.fullmatch(first)
+    if m is None:
+        return None
+    status = m["status"]
+    out: dict[str, Any] = {
+        "kind": "checks",
+        "check": m["name"],
+        "status": "passed" if status == "passed" else "timed_out" if status.startswith("timed") else "failed",
+        "exit_code": int(m["code"]) if m["code"] is not None else (0 if status == "passed" else None),
+        "seconds": float(m["seconds"]),
+        "command": m["command"],
+        "summary": [],
+        "failures": [],
+        "failures_capped": False,
+        "log": None,
+        "tail": None,
+    }
+    body, sep, tail = text.partition("\n\n" + _TAIL)  # the tail last: it may hold blank lines itself
+    if sep:
+        out["tail"] = tail
+    after_head = body.partition("\n")[2] if sep else rest
+    for part in after_head.strip("\n").split("\n\n") if after_head.strip() else []:
+        if part.startswith(_FAILURES):
+            out["failures"] = [ln.strip() for ln in part[len(_FAILURES) :].splitlines() if ln.strip()]
+        elif part.strip() == f"(first {_MAX_FAILURES} shown)":
+            out["failures_capped"] = True
+        elif part.startswith("[... "):
+            out["log"] = part.strip()
+        else:
+            out["summary"] = [x for x in part.split("; ") if x]
+    return out
 
 
 # ---------------------------------------------------------------------------- the tool

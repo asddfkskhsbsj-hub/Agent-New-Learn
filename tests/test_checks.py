@@ -323,3 +323,67 @@ async def test_an_unknown_check_lists_the_available_ones(tmp_path: Path) -> None
     empty.mkdir()
     res = await RunChecks().run(RunChecksInput(check="test"), tool_ctx(empty))
     assert res.is_error and "no checks rein can detect" in str(res.content)
+
+
+# ---------------------------------------------------------------------------- the structured view
+
+
+def _ran(output: str, code: int | None = 0, *, timed_out: bool = False) -> Any:
+    from rein.tools.shell import Execution
+
+    return Execution(output, code, timed_out, 300.0, 12.34, Path("."))
+
+
+@pytest.mark.parametrize(
+    ("output", "code", "timed_out", "status"),
+    [
+        ("....\n4 passed in 0.10s\n", 0, False, "passed"),
+        ("nothing printed", 0, False, "passed"),
+        ("FAILED t.py::a - boom\n\nmore\n\n1 failed, 3 passed in 0.2s\n", 1, False, "failed"),
+        ("no summary at all", 2, False, "failed"),
+        (
+            "".join(f"FAILED t.py::case_{i} - x\n" for i in range(40)) + "40 failed in 1s\n",
+            1,
+            False,
+            "failed",
+        ),
+        (
+            "[... 9000 bytes of output omitted; full log: .rein/outputs/x.log ...]\nFAILED a\n",
+            1,
+            False,
+            "failed",
+        ),
+        ("hanging", None, True, "timed_out"),
+    ],
+)
+def test_the_view_is_parsed_from_the_text_the_model_got(
+    output: str, code: int | None, timed_out: bool, status: str
+) -> None:
+    from rein.tools.checks import CheckCommand, check_display, render
+
+    res = render(
+        CheckCommand("test", "pytest -q", "config"), "pytest -q -x", _ran(output, code, timed_out=timed_out)
+    )
+    assert isinstance(res.content, str)
+    shown = res.display
+    assert shown is not None and shown == check_display(res.content)  # a reloaded chat shows the same
+    assert (shown["kind"], shown["check"], shown["status"]) == ("checks", "test", status)
+    assert shown["command"] == "pytest -q -x" and shown["seconds"] == 12.3
+    if status == "passed":
+        assert shown["exit_code"] == 0 and shown["tail"] is None and shown["failures"] == []
+    else:
+        assert shown["tail"] is not None and shown["tail"] in res.content
+    if "40 failed" in output:
+        assert len(shown["failures"]) == 25 and shown["failures_capped"]  # all the digest has, not 5
+        assert shown["summary"] == ["40 failed"]
+    if "omitted" in output:
+        assert shown["log"] is not None and ".rein/outputs/x.log" in shown["log"]
+    if output.startswith("FAILED t.py::a"):
+        assert shown["failures"] == ["FAILED t.py::a - boom"] and "\n\nmore\n\n" in shown["tail"]
+
+
+def test_other_text_is_not_mistaken_for_a_check() -> None:
+    from rein.tools.checks import check_display
+
+    assert check_display("check this out: it passed in 3s") is None
+    assert check_display("Unknown check 'deploy'.") is None

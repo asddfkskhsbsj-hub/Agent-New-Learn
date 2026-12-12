@@ -466,6 +466,29 @@ def test_a_call_shows_what_was_redacted_and_where_it_went(page: Any, serve: Any,
     assert page.locator(".thread .redaction-dest").count() == 0
 
 
+def test_a_checks_result_shows_every_failure_and_the_output(page: Any, serve: Any, project: Path) -> None:
+    import sys
+
+    from .conftest import write_config
+
+    failures = "".join(f"print('FAILED t.py::case_{i} - boom')\n" for i in range(8))
+    (project / "check.py").write_text(f"import sys\n{failures}print('8 failed in 0.1s')\nsys.exit(1)\n")
+    command = f"{Path(sys.executable).as_posix()} check.py"
+    write_config(project, f"[checks]\ntest = '{command}'\n[permissions]\nallow = ['bash({command})']\n")
+    s = serve([[tool("run_checks", check="test")], [text("Eight failures.")]], pack="software")
+    page.goto(s.url)
+    send(page, "run the tests")
+    page.wait_for_selector("text=Eight failures.")
+    idle(page)
+    page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
+    view = page.locator(".thread .check")
+    assert view.locator(".check-head .badge").inner_text() == "Failed"
+    assert "8 failed" in view.locator(".check-summary").inner_text()
+    assert view.locator(".check-out").first.inner_text().count("FAILED t.py::case_") == 8  # all, not five
+    page.reload()
+    page.wait_for_selector(".thread .check", state="attached")  # the same view, from the stored text
+
+
 def test_settings_save_instructions_memory_and_mode(page: Any, serve: Any, rein_home: Path) -> None:
     s = serve([])
     page.goto(s.url)

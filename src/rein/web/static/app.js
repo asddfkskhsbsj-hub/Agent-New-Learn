@@ -282,10 +282,13 @@
     const removed = Object.keys(ev.redacted || {}).length > 0;
     // The redaction note says what the summary's "· redacted ..." suffix says, by kind.
     const summary = removed ? (ev.summary || "").replace(/ · redacted .*$/, "") : ev.summary;
-    if (summary) t.body.append(el("div", "summary", summary));
+    // A structured view states the verdict in its own header; the plain summary would repeat it.
+    const structured = ["checks", "reconciliation"].includes(ev.display?.kind);
+    if (summary && !structured) t.body.append(el("div", "summary", summary));
     if (removed) t.body.append(redactionNote(ev.redacted, !ev.replay));
     if (ev.display?.kind === "diff" && ev.display.diff) t.body.append(diffView(ev.display.diff));
     else if (ev.display?.kind === "reconciliation") t.body.append(reconView(ev.display));
+    else if (ev.display?.kind === "checks") t.body.append(checkView(ev.display));
     else if (ev.preview) t.body.append(el("div", "out", ev.preview));
     groupSummary(t.group);
   }
@@ -313,6 +316,32 @@
           : `Sent to ${dest.host} with these values removed.` +
             (risky ? " A name that nothing marks as one (a first name in a sentence) is not found." : "")));
     }
+    return box;
+  }
+
+  // ------------------------------------------------------------------ a check's result
+
+  const CHECK_STATUS = { passed: ["Passed", "ok"], failed: ["Failed", "danger"], timed_out: ["Timed out", "danger"] };
+
+  // run_checks' result (display kind "checks", parsed from the text the model got, see rein.tools.checks):
+  // the verdict and what ran, the tools' own counts, every failure the digest found, then the output's end.
+  function checkView(d) {
+    const box = el("div", "check");
+    const [label, tone] = CHECK_STATUS[d.status] || [d.status, ""];
+    const head = el("div", "check-head");
+    head.append(badge(label, tone), el("code", "check-command", d.command), el("span", "check-time", d.seconds < 10 ? `${d.seconds.toFixed(1)}s` : fmtSecs(d.seconds)));
+    if (d.status === "failed" && d.exit_code != null) head.append(el("span", "check-time", `exit ${d.exit_code}`));
+    box.append(head);
+    for (const line of d.summary || []) box.append(el("div", "check-summary", line));
+    const failures = d.failures || [];
+    if (failures.length) {
+      box.append(reconSection("Failures and error locations", failures.length, [
+        el("div", "out check-out", failures.join("\n")),
+        d.failures_capped ? el("p", "recon-note", "The first ones; the end of the output, or the full log, has the rest.") : null,
+      ], true));
+    }
+    if (d.log) box.append(el("p", "recon-note", d.log));
+    if (d.tail != null) box.append(reconSection("End of the output", "", [el("div", "out check-out", d.tail || "(no output)")], !failures.length));
     return box;
   }
 

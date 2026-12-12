@@ -581,7 +581,12 @@ _REPORT = re.compile(r"^Report: (\.rein/reconciliations/[^\s/]+\.json)$", re.MUL
 
 
 def _replayed_display(rt: Runtime, tool: Any, text: str) -> dict[str, Any] | None:
-    """A reloaded chat's reconciliation view, rebuilt from the report the call saved (if it's still there)."""
+    """A reloaded chat's structured view of a call: a check's result parsed from its text by the parser that
+    made the live view, a reconciliation from the report it saved (if that's still there)."""
+    if tool == "run_checks":
+        from rein.tools.checks import check_display
+
+        return check_display(text)
     if tool != "reconcile" or (m := _REPORT.search(text)) is None:
         return None
     from rein.tools.reconcile import saved_display

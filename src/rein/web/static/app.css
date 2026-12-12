@@ -239,6 +239,12 @@ code, pre, kbd, .mono { font-family: var(--mono); }
 .redaction-kinds .badge { height: 20px; font-size: 11.5px; font-variant-numeric: tabular-nums; }
 .redaction-dest { margin: 0; color: var(--muted); font-size: 12px; }
 .redaction-dest.warn { color: var(--warn-ink); }
+.check { display: grid; gap: 8px; margin: 6px 0 10px; }
+.check-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.check-command { padding: 2px 6px; border-radius: var(--r-xs); background: var(--sunken); color: var(--ink-2); font: 12px/1.5 var(--mono); overflow-wrap: anywhere; }
+.check-time { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.check-summary { color: var(--ink-2); font: 12px/1.5 var(--mono); }
+.check-out { margin: 4px 0 0; }
 .recon { display: grid; gap: 10px; margin: 6px 0 10px; }
 .recon-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .recon-sources { color: var(--ink-2); font-weight: 500; }
