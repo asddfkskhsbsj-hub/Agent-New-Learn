@@ -36,25 +36,26 @@ CONSENT = "[packs.healthcare]\nallow_remote = true\n"
         ("http://gpu.localhost/v1", True),
         ("http://127.0.0.1:8080", True),
         ("http://[::1]:8080/v1", True),
-        ("http://10.0.4.2/v1", True),
-        ("https://192.168.1.20", True),
-        ("http://172.20.0.5", True),
-        ("http://[fd00::5]/v1", True),
-        ("http://169.254.1.1", True),
+        ("http://10.0.4.2/v1", False),  # a private address: anyone's machine
+        ("https://192.168.1.20", False),  # a private address: anyone's machine
+        ("http://172.20.0.5", False),  # a private address: anyone's machine
+        ("http://[fd00::5]/v1", False),  # a private address: anyone's machine
+        ("http://169.254.1.1", False),  # a private address: anyone's machine
         ("https://api.anthropic.com", False),
         ("https://llm.hospital.internal/v1", False),  # a name: rein can't tell where it is
         ("http://8.8.8.8", False),
         ("http://localhost.evil.com", False),
         ("http://[2002:808:808::1]", False),  # 6to4: carries 8.8.8.8, though ipaddress calls it private
         ("http://[::ffff:8.8.8.8]", False),
-        ("http://[::ffff:10.0.0.1]", True),
+        ("http://[::ffff:10.0.0.1]", False),  # a private address: anyone's machine
+        ("http://[::ffff:127.0.0.1]", True),
         ("http://100.64.0.1", False),  # carrier-grade NAT: not your network
         ("http://127.0.0.1.nip.io", False),
         ("", False),
         (None, False),
     ],
 )
-def test_local_means_a_loopback_or_private_address(url: str | None, local: bool) -> None:
+def test_local_means_this_machine(url: str | None, local: bool) -> None:
     assert residency.is_local(url) is local
 
 
@@ -164,7 +165,23 @@ def test_automatic_embeddings_choose_only_local_ones() -> None:
     remote_url = RagConfig(embedding_base_url="https://embed.example.com/v1")
     assert not isinstance(make_embedder(remote_url, keys, local_only=True), HttpEmbedder)
     lan = make_embedder(RagConfig(embedding_base_url="http://192.168.0.9/v1"), keys, local_only=True)
-    assert isinstance(lan, HttpEmbedder)
+    assert not isinstance(lan, HttpEmbedder)  # auto: only this machine (a LAN server is named explicitly)
+    here = make_embedder(RagConfig(embedding_base_url="http://127.0.0.1:11434/v1"), keys, local_only=True)
+    assert isinstance(here, HttpEmbedder)
+
+
+def test_a_server_on_your_network_counts_only_when_you_list_it(rein_home: Path, project: Path) -> None:
+    lan = "http://10.0.4.2:8000/v1"
+    assert residency.where(HEALTHCARE, lan) == "remote"
+    assert residency.where(HEALTHCARE, "http://127.0.0.1:8000") == "machine"
+    (rein_home / "config.toml").write_text(
+        '[packs.healthcare]\nlocal_hosts = ["10.0.4.2", "GPU.lab.internal."]\n'
+    )
+    assert residency.where(HEALTHCARE, lan) == "listed"
+    assert residency.where(HEALTHCARE, "https://gpu.lab.internal/v1") == "listed"
+    assert residency.where(HEALTHCARE, "http://10.0.4.3/v1") == "remote"
+    assert residency.where(builtin_packs()["finance"], lan) == "remote"  # listed for healthcare only
+    assert residency.local_only(HEALTHCARE)  # listing a server isn't allow_remote
 
 
 # ---------------------------------------------------------------------------- MCP servers
@@ -245,4 +262,25 @@ def test_a_remote_mcp_server_is_refused_even_if_it_was_started(project: Path) ->
     check = tool_.permission(tool_.validate({"q": "Jane"}), tool_ctx(project, pack=HEALTHCARE))
     assert check.decision is Decision.DENY and "mcp.example.com" in check.reason
     lan = McpServerSpec("lab", url="http://10.0.0.4/mcp", transport="http")
-    assert residency.mcp_refusal(HEALTHCARE, lan) is None  # a private address: asked, not refused
+    assert residency.mcp_refusal(HEALTHCARE, lan) is not None  # a private address is not this machine
+    here = McpServerSpec("lab", url="http://127.0.0.1:9000/mcp", transport="http")
+    assert residency.mcp_refusal(HEALTHCARE, here) is None  # this machine: asked each call, not refused
+
+
+async def test_a_listed_server_may_serve_the_model_and_the_refusal_never_suggests_a_provider(
+    rein_home: Path, project: Path
+) -> None:
+    lab = {"providers": {"lab": {"base_url": "http://10.0.4.2:8000/v1"}}, "model": {"name": "lab/qwen3"}}
+    with pytest.raises(ConfigError) as refused:
+        await _runtime(project, **lab)
+    assert 'local_hosts = ["10.0.4.2"]' in str(refused.value)  # a private address: likely yours
+    with pytest.raises(ConfigError) as remote:
+        await _runtime(project)
+    assert "api.anthropic.com" not in str(remote.value).split("local_hosts")[1]  # never suggested as "yours"
+    (rein_home / "config.toml").write_text('[packs.healthcare]\nlocal_hosts = ["10.0.4.2"]\n')
+    rt = await _runtime(project, **lab)
+    try:
+        assert WebController(rt).state()["destination"]["where"] == "listed"
+    finally:
+        await rt.aclose()
+        rt.db.close()

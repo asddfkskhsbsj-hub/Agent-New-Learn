@@ -512,7 +512,12 @@ async def test_redaction_counts_and_where_the_model_runs(project: Path) -> None:
     )
     try:
         ctl = WebController(rt)
-        assert ctl.state()["destination"] == {"host": "localhost", "local": True, "local_only": True}
+        assert ctl.state()["destination"] == {
+            "host": "localhost",
+            "where": "machine",
+            "local": True,
+            "local_only": True,
+        }
         await collect(ctl.agent.run("summarise"))
         (finished,) = [e for e in ctl.hello()["events"] if e["type"] == "ToolCallFinished"]
         assert finished["redacted"] == {"date": 2, "name": 1}  # counted from the markers the model got

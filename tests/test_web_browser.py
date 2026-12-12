@@ -496,7 +496,7 @@ def test_a_call_shows_what_was_redacted_and_where_it_went(page: Any, serve: Any,
     page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
     note = page.locator(".thread .redaction")
     assert [b.inner_text() for b in note.locator(".badge").all()] == ["date 1", "name 1"]
-    assert "runs at localhost" in note.inner_text()
+    assert "runs on this machine (localhost)" in note.inner_text()
     assert "· redacted" not in page.inner_text(".thread .tool .summary")  # said once, by the note
     page.reload()
     page.wait_for_selector(".thread .redaction", state="attached")

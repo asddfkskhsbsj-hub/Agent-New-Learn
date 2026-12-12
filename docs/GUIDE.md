@@ -310,17 +310,19 @@ and every later run of the same two files applies it again (before the rules), a
 there as they were; one that no longer fits is reported, not forced. The model can't make such a decision.
 
 **The healthcare pack.** No pattern can tell that "Jane" in "Jane was admitted" is a patient, so this pack
-runs on a local model: rein refuses to start it, or to switch to a model, embedding service or reranker,
-whose address isn't this machine or a private network (`localhost`, `127.0.0.1`, `10.x`, `192.168.x`,
-...). Use `--model ollama/<model>` or a `[providers.<name>]` endpoint on such an address. If your agreement
-with a provider covers this data, allow it for the pack in your own `~/.rein/config.toml` (a project's config
-can't). Until you do, an MCP server reached by URL that isn't local is not started (rein says so at start),
-and every call to another MCP server asks you, showing what it would send, even for a server marked
-`trust`:
+runs on this machine: rein refuses to start it, or to switch to a model, embedding service or reranker,
+whose address isn't this machine (`localhost`, `127.0.0.1`, `::1`). A private-network address could be anyone's
+machine, so it counts as remote until you name it. Use `--model ollama/<model>`, name a server on your network
+you trust with this data in `local_hosts`, or, if your agreement with a provider covers it, allow any provider,
+in your own `~/.rein/config.toml` (a project's config can't). Until you allow remote use, an MCP server reached
+by a URL that isn't allowed is not started (rein says so at start), and every call to another MCP server asks
+you, showing what it would send, even for a server marked `trust`. The web UI says, with each result, whether
+it stayed on this machine, went to a server you listed, or went elsewhere.
 
 ```toml
 [packs.healthcare]
-allow_remote = true  # notes, letters and other free text can reach the provider unredacted
+local_hosts = ["10.0.4.2"]  # inference servers on your network you trust with this data
+allow_remote = true         # or any provider: notes, letters and other free text can reach it unredacted
 ```
 
 **Redaction.** The pack's `redact` kinds, plus any in the `redact` setting, are applied to every tool result
@@ -460,6 +462,7 @@ every option.** The most common ones:
 | `pack` | none | Domain pack for new sessions (`ops`, `finance`, `healthcare` or your own); `--pack` and the web project list override it |
 | `redact` | `[]` | Redaction kinds applied to every tool result, on top of the pack's; accumulate across config files |
 | `packs.<name>.allow_remote` | `false` | Let a pack with `models = "local"` use a remote model; read from `~/.rein/config.toml` only |
+| `packs.<name>.local_hosts` | `[]` | Servers on your network such a pack may use, besides this machine; `~/.rein/config.toml` only |
 
 Project instructions are read from `AGENTS.md`, `REIN.md` or `CLAUDE.md` at the project root and from
 `~/.rein/AGENTS.md`. MCP servers come from `.mcp.json`, `.rein/mcp.json` or `~/.rein/mcp.json`

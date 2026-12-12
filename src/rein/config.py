@@ -61,6 +61,9 @@ class PackConsent(_Model):
     # A pack with models = "local" may use a remote model, embedding service and reranker: free text
     # (notes, letters) then reaches that provider unredacted.
     allow_remote: bool = False
+    # Hosts on your network you trust with this pack's data (an inference server you run): names or addresses
+    # as they appear in the URLs. Without them, only this machine (loopback) counts as local.
+    local_hosts: list[str] = Field(default_factory=list)
 
 
 class ApiConfig(_Model):

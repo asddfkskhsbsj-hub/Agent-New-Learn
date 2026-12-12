@@ -99,10 +99,11 @@ runs in a separate process that is killed at a deadline.
 
 A pack with `models = "local"` (`healthcare`) keeps its text on this machine, because no pattern finds a
 name that nothing marks as one ("Jane was admitted"). rein refuses to start it with a model, embedding
-service or reranker whose URL isn't a loopback or private-network address, and the router checks every
-request again, so a model switch, a sub-agent or background work can't reach a remote provider either. A
-server named by any other host name counts as remote. Only `[packs.<name>] allow_remote = true` in your own
-`~/.rein/config.toml` lifts this; a project's config that sets `[packs]` is refused, so a repository can't
+service or reranker whose URL isn't this machine (a loopback address or `localhost`), and the router checks
+every request again, so a model switch, a sub-agent or background work can't reach a remote provider either.
+A private-network address or any other host name counts as remote: it says nothing about whose machine it is.
+Only your own `~/.rein/config.toml` widens this, for one pack: `local_hosts` names servers on your network
+you trust with the data, `allow_remote = true` allows any provider; a project's config that sets `[packs]` is refused, so a repository can't
 send its own notes to a provider. Its free-text redaction (labelled names, dates, street addresses, ZIP
 codes, ages over 89) is a second layer, not the one this rests on. An MCP server reached by URL that isn't
 local is not started for such a pack. Any other MCP server is a program rein can't see into, so each of its

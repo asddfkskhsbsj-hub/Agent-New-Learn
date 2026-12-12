@@ -182,10 +182,12 @@ class WebController:
 
     def _destination(self) -> dict[str, Any]:
         """Where this chat's model runs: the UI states it next to what redaction removed."""
-        where = residency.model_endpoint(self.session.model, self.rt.settings)
+        endpoint = residency.model_endpoint(self.session.model, self.rt.settings)
+        where = residency.where(self.rt.pack, endpoint)
         return {
-            "host": urlsplit(where).hostname or where or "an unknown host",
-            "local": residency.is_local(where),
+            "host": urlsplit(endpoint).hostname or endpoint or "an unknown host",
+            "where": where,  # machine | listed (a server you named for this pack) | remote
+            "local": where == "machine",
             "local_only": residency.local_only(self.rt.pack),
         }
 

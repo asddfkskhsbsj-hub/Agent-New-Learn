@@ -309,12 +309,13 @@
     const dest = live ? S.state?.destination : null;
     if (dest) {
       const freeText = (S.state.redaction || []).some((k) => FREE_TEXT_KINDS.includes(k));
-      const risky = freeText && !dest.local;
-      box.append(el("p", `redaction-dest${risky ? " warn" : ""}`,
-        dest.local
-          ? `The model runs at ${dest.host}: this result stayed on your machine or network.`
-          : `Sent to ${dest.host} with these values removed.` +
-            (risky ? " A name that nothing marks as one (a first name in a sentence) is not found." : "")));
+      const risky = freeText && dest.where === "remote";
+      const text = {
+        machine: `The model runs on this machine (${dest.host}): this result stayed here.`,
+        listed: `Sent to ${dest.host}, a server you listed for this pack, with these values removed.`,
+      }[dest.where] ?? `Sent to ${dest.host} with these values removed.` +
+        (risky ? " A name that nothing marks as one (a first name in a sentence) is not found." : "");
+      box.append(el("p", `redaction-dest${risky ? " warn" : ""}`, text));
     }
     return box;
   }
