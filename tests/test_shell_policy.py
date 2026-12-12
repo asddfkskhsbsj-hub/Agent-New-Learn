@@ -678,3 +678,64 @@ def test_bare_bash_grant_and_deny_rules_still_apply_to_redirections(project: Pat
     eng2 = PermissionEngine(s2, project, persist=False)
     check = eng2.evaluate(Bash(), BashInput(command="npm test > out.txt"), tool_ctx(project, s2, engine=eng2))
     assert check.decision is Decision.DENY
+
+
+# ---------------------------------------------------------------------------- destructive pushes
+
+
+DESTRUCTIVE_PUSHES = [
+    "git push --force origin main",
+    "git push origin main --force",
+    "git push origin main -f",
+    "git push -fu origin main",
+    "git push -uf origin main",
+    "git push origin +main",
+    "git push origin +HEAD:main",
+    "git push --force-with-lease origin main",
+    "git push origin main --force-with-lease=main:abc123",
+    "git push origin main --force-if-includes",
+    "git -C repo push origin main --force",
+    "git -c push.default=current push origin -f",
+    "GIT_TRACE=1 git push origin main -f",
+    "git push origin --delete feature",
+    "git push origin -d feature",
+    "git push origin :feature",
+    "git push --prune origin",
+    "git push origin --mirror",
+    "cd repo && git push origin main --force",
+    "git push origin 'main' '--force'",
+]
+SAFE_PUSHES = [
+    "git push origin main",
+    "git push -u origin feature",
+    "git push --tags",
+    "git push origin HEAD:refs/heads/feature",
+    "echo git push --force",
+]
+
+
+def _software_engine(tmp_path: Path, mode: str) -> tuple[PermissionEngine, Settings]:
+    from .conftest import builtin_packs
+
+    deny = builtin_packs()["software"].spec.permissions.deny
+    s = Settings(permissions={"deny": deny})
+    engine = PermissionEngine(s, tmp_path, persist=False)
+    engine.mode = mode  # type: ignore[assignment]
+    return engine, s
+
+
+@pytest.mark.parametrize("mode", ["default", "accept-edits", "bypass"])
+@pytest.mark.parametrize("command", DESTRUCTIVE_PUSHES)
+def test_a_destructive_push_is_refused_whatever_its_order_and_mode(
+    tmp_path: Path, mode: str, command: str
+) -> None:
+    engine, s = _software_engine(tmp_path, mode)
+    check = engine.evaluate(Bash(), BashInput(command=command), tool_ctx(tmp_path, s))
+    assert check.decision is Decision.DENY, command
+
+
+@pytest.mark.parametrize("command", SAFE_PUSHES)
+def test_an_ordinary_push_is_not_refused(tmp_path: Path, command: str) -> None:
+    engine, s = _software_engine(tmp_path, "bypass")
+    check = engine.evaluate(Bash(), BashInput(command=command), tool_ctx(tmp_path, s))
+    assert check.decision is Decision.ALLOW, command

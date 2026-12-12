@@ -94,9 +94,55 @@ def subject(tokens: list[str]) -> str:
 
 
 def fragments(command: str) -> list[str]:
-    """Every place a command could start in ``command`` (deny rules are checked against all of them)."""
-    pieces = re.split(r"&&|\|\||[;&|\n(){}`]|\$\(|[<>]\(", command)
-    return [p.strip() for p in [command, *pieces] if p.strip()]
+    """Every place a command could start in ``command`` (deny rules are checked against all of them), and
+    for a destructive ``git push`` its canonical forms (``push_forms``), wherever its options were written."""
+    pieces = [
+        p.strip() for p in [command, *re.split(r"&&|\|\||[;&|\n(){}`]|\$\(|[<>]\(", command)] if p.strip()
+    ]
+    return [*pieces, *(f for p in pieces for f in push_forms(p.split()))]
+
+
+# git's options that take the next word as their value, before the subcommand (git -C dir push ...).
+_GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"})
+
+
+def push_forms(words: list[str]) -> list[str]:
+    """For a ``git push`` that rewrites or deletes remote history, the forms a deny rule names, whatever the
+    order its options and refspecs were written in: ``git push --force`` (--force, -f in a cluster like -fu,
+    --force-with-lease, --force-if-includes, a +refspec), ``git push --delete`` (--delete, -d, --prune, a
+    :refspec) and ``git push --mirror``. A deny rule matches prefixes, so ``git push origin main --force``
+    would slip past ``git push --force*`` without these. Empty for anything else."""
+    w = [x.strip("'\"") for x in words]
+    i = 0
+    while i < len(w) and "=" in w[i] and not w[i].startswith("-"):  # VAR=value git push
+        i += 1
+    if i >= len(w) or w[i].rsplit("/", 1)[-1] != "git":
+        return []
+    i += 1
+    while i < len(w) and w[i].startswith("-"):
+        i += 2 if w[i] in _GIT_VALUE_OPTIONS else 1
+    if i >= len(w) or w[i] != "push":
+        return []
+    force = delete = mirror = False
+    for arg in w[i + 1 :]:
+        if arg == "--":
+            continue
+        if arg.startswith("--"):
+            name = arg.split("=", 1)[0]
+            force |= name in ("--force", "--force-with-lease", "--force-if-includes")
+            delete |= name in ("--delete", "--prune")
+            mirror |= name == "--mirror"
+        elif arg.startswith("-") and len(arg) > 1:
+            force |= "f" in arg[1:]
+            delete |= "d" in arg[1:]
+        else:
+            force |= arg.startswith("+")
+            delete |= arg.startswith(":") and len(arg) > 1
+    return [
+        *(["git push --force", "git push -f"] if force else []),
+        *(["git push --delete", "git push -d"] if delete else []),
+        *(["git push --mirror"] if mirror else []),
+    ]
 
 
 # ----------------------------------------------------------------------------- strict lexer

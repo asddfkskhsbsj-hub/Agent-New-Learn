@@ -12,8 +12,9 @@ starters = [
 
 [permissions]
 # Everything that isn't read-only already asks. These rewrite history other people depend on, so they are
-# refused even when approved or in bypass mode; run them yourself if you mean it. Rules match command
-# prefixes (`git push origin main --force` is not covered): best effort, not a sandbox.
+# refused even when approved or in bypass mode; run them yourself if you mean it. A push is recognized
+# wherever its options and refspecs are written (-fu, a +ref or :ref, --force-with-lease, after the
+# remote): see shell_policy.push_forms.
 deny = [
   "bash(git push --force*)", "bash(git push -f:*)", "bash(git push --mirror*)",
   "bash(git push --delete*)", "bash(git push -d:*)",

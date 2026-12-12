@@ -53,6 +53,7 @@ from rein.tools.shell_policy import (
     fragments,
     is_read_only,
     lex,
+    push_forms,
     split_command,
     suggest_rule,
     unsafe_parts,
@@ -127,6 +128,7 @@ class Bash(Tool):
             )
         unsafe = _unsafe_parts(parts, ctx)
         subjects = [" ".join(p.texts) for p in parts]
+        deny_subjects += [f for p in parts for f in push_forms(list(p.texts))]  # (quotes removed by lex)
         if not unsafe and warning is None:
             return PermissionCheck(
                 Decision.ALLOW, subjects=subjects, deny_subjects=[*subjects, *deny_subjects], read_only=True
