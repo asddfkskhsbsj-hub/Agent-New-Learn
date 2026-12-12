@@ -560,6 +560,25 @@ def test_a_checks_result_shows_every_failure_and_the_output(page: Any, serve: An
     page.wait_for_selector(".thread .check", state="attached")  # the same view, from the stored text
 
 
+def test_a_listed_server_still_gets_the_redaction_caveat(
+    page: Any, serve: Any, project: Path, rein_home: Path
+) -> None:
+    (rein_home / "config.toml").write_text(
+        '[providers.lab]\nbase_url = "http://10.0.4.2:8000/v1"\n\n[packs.healthcare]\nlocal_hosts = ["10.0.4.2"]\n'
+    )
+    (project / "note.txt").write_text("Patient: Jane Doe\nAdmitted 2026-11-02 with asthma.\n")
+    s = serve([[tool("read_file", path="note.txt")], [text("Asthma.")]], pack="healthcare", model="lab/qwen3")
+    page.goto(s.url)
+    send(page, "summarise")
+    page.wait_for_selector("text=Asthma.")
+    idle(page)
+    page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
+    note = page.locator(".thread .redaction-dest")
+    assert "a server you listed for this pack" in note.inner_text()
+    assert "is not found" in note.inner_text()  # the residual holds for any other machine
+    assert "warn" in (note.get_attribute("class") or "")
+
+
 def test_settings_save_instructions_memory_and_mode(page: Any, serve: Any, rein_home: Path) -> None:
     s = serve([])
     page.goto(s.url)

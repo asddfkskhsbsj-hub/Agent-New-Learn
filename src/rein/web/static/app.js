@@ -309,12 +309,14 @@
     const dest = live ? S.state?.destination : null;
     if (dest) {
       const freeText = (S.state.redaction || []).some((k) => FREE_TEXT_KINDS.includes(k));
-      const risky = freeText && dest.where === "remote";
-      const text = {
-        machine: `The model runs on this machine (${dest.host}): this result stayed here.`,
-        listed: `Sent to ${dest.host}, a server you listed for this pack, with these values removed.`,
-      }[dest.where] ?? `Sent to ${dest.host} with these values removed.` +
-        (risky ? " A name that nothing marks as one (a first name in a sentence) is not found." : "");
+      // The residual is redaction's, not the destination's: it holds for any other machine, listed or not.
+      const risky = freeText && dest.where !== "machine";
+      const text = dest.where === "machine"
+        ? `The model runs on this machine (${dest.host}): this result stayed here.`
+        : (dest.where === "listed"
+          ? `Sent to ${dest.host}, a server you listed for this pack, with these values removed.`
+          : `Sent to ${dest.host} with these values removed.`) +
+          (risky ? " A name that nothing marks as one (a first name in a sentence) is not found." : "");
       box.append(el("p", `redaction-dest${risky ? " warn" : ""}`, text));
     }
     return box;
