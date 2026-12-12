@@ -503,3 +503,62 @@ def test_state_is_never_written_through_a_link(tmp_path: Path) -> None:
         open_for_write(link, append=True)
     atomic_write(link, b"new")  # replaces the link itself, never writes through it
     assert victim.read_text() == "keep" and not link.is_symlink() and link.read_bytes() == b"new"
+
+
+@POSIX
+def test_saved_grants_are_never_read_or_written_through_a_link(tmp_path: Path) -> None:
+    from rein.config import granted_rules, persist_allow_rule, revoke_allow_rule
+    from rein.paths import UnsafePath
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "grants.json"
+    target.write_text('{"allow": ["bash"]}')  # a grant someone wants you to have
+    root = tmp_path / "repo"
+    (root / ".rein").mkdir(parents=True)
+    (root / ".rein" / "permissions.local.json").symlink_to(target)
+    assert granted_rules(root) == []  # a linked grants file grants nothing
+    assert revoke_allow_rule(root, "bash") is False
+    persist_allow_rule(root, "bash(npm test)")  # replaces the link, never writes through it
+    assert target.read_text() == '{"allow": ["bash"]}'
+    assert granted_rules(root) == ["bash(npm test)"]
+
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    (linked / ".rein").symlink_to(outside)
+    with pytest.raises(UnsafePath):
+        persist_allow_rule(linked, "bash(make)")
+    assert sorted(p.name for p in outside.iterdir()) == ["grants.json"]
+
+
+@POSIX
+def test_revoking_a_grant_never_writes_through_a_linked_state_folder(tmp_path: Path) -> None:
+    from rein.config import persist_allow_rule, revoke_allow_rule
+    from rein.paths import UnsafePath
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    persist_allow_rule(root, "bash(make)")
+    outside = tmp_path / "outside"
+    (root / ".rein").rename(outside)  # the repository now ships .rein as a link to a folder elsewhere
+    (root / ".rein").symlink_to(outside)
+    before = (outside / "permissions.local.json").read_text()
+    with pytest.raises(UnsafePath):
+        revoke_allow_rule(root, "bash(make)")
+    assert (outside / "permissions.local.json").read_text() == before
+    assert not list(outside.glob("*.tmp")) and not list(outside.glob(".*.tmp"))
+
+
+@POSIX
+def test_the_knowledge_base_never_opens_a_linked_database(tmp_path: Path) -> None:
+    from rein.config import RagConfig
+    from rein.paths import UnsafePath
+    from rein.rag.knowledge import KnowledgeBase
+
+    outside = tmp_path / "elsewhere.db"
+    root = tmp_path / "repo"
+    (root / ".rein").mkdir(parents=True)
+    (root / ".rein" / "knowledge.db").symlink_to(outside)
+    with pytest.raises(UnsafePath):
+        KnowledgeBase(root, RagConfig(paths=["docs"]))
+    assert not outside.exists()

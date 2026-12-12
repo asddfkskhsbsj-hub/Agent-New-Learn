@@ -27,6 +27,7 @@ import numpy as np
 
 from rein import textio
 from rein.config import RagConfig
+from rein.paths import UnsafePath, project_state_dir
 from rein.rag.chunking import TEXT_EXT, Chunk, chunk_document
 from rein.rag.embeddings import Embedder
 from rein.rag.rerank import Reranker
@@ -114,6 +115,10 @@ class KnowledgeBase:
         self.reranker = reranker
         self.redact = redact  # the pack's redaction, for what leaves the machine (see _egress)
         self._outside: list[str] = []  # configured paths the last collection skipped (outside the project)
+        if db_path is None:  # the project's own: in a real .rein folder, and not a link (SQLite follows one)
+            project_state_dir(root)
+            if (root / ".rein" / "knowledge.db").is_symlink():
+                raise UnsafePath(f"{root / '.rein' / 'knowledge.db'} is a link: rein won't write through it")
         path = db_path or (root / ".rein" / "knowledge.db")
         self.db = Database(path, migrations=KB_MIGRATIONS)
         self._ann_path = path.with_name(path.name + ".usearch")  # (git-ignored with knowledge.db*)

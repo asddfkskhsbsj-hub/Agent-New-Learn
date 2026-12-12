@@ -402,7 +402,7 @@ def _grants_file(project_root: Path) -> Path:
 
 def _granted_permissions(project_root: Path) -> dict[str, Any]:
     f = _grants_file(project_root)
-    if not f.is_file():
+    if f.is_symlink() or not f.is_file():  # (a linked grants file grants nothing)
         return {}
     try:
         allow = json.loads(f.read_text(encoding="utf-8-sig")).get("allow", [])
@@ -418,7 +418,7 @@ def persist_allow_rule(project_root: Path, rule: str) -> None:
     project_state_dir(project_root)
     f = _grants_file(project_root)
     try:
-        current = json.loads(f.read_text(encoding="utf-8-sig")) if f.is_file() else {}
+        current = json.loads(f.read_text(encoding="utf-8-sig")) if f.is_file() and not f.is_symlink() else {}
     except (OSError, ValueError):
         current = {}
     previous = current.get("allow", []) if isinstance(current, dict) else []
@@ -441,12 +441,11 @@ def revoke_allow_rule(project_root: Path, rule: str) -> bool:
     if rule not in current:
         return False
     was_trusted = trust.real_is_trusted(project_root)
+    project_state_dir(project_root)  # (UnsafePath if .rein is a link: nothing is written)
     f = _grants_file(project_root)
-    tmp = f.with_suffix(".tmp")
-    tmp.write_text(
-        json.dumps({"allow": [r for r in current if r != rule]}, indent=2) + "\n", encoding="utf-8"
+    atomic_write(
+        f, (json.dumps({"allow": [r for r in current if r != rule]}, indent=2) + "\n").encode("utf-8")
     )
-    tmp.replace(f)
     if was_trusted:
         trust.repin(project_root)  # rein's own write doesn't withdraw the trust the user gave
     return True

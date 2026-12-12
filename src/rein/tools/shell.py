@@ -42,7 +42,7 @@ from pydantic import BaseModel, Field
 from rein import textio
 from rein.core.events import ToolProgress
 from rein.core.permissions import Decision, PermissionCheck
-from rein.paths import expand_user, is_within, open_for_write, outputs_dir
+from rein.paths import create_new, expand_user, is_within, open_for_write, outputs_dir
 from rein.procutil import group_kwargs, kill_tree, scrub_env, which
 from rein.providers import all_key_envs
 from rein.tools.base import Tool, ToolContext, ToolResult, error
@@ -266,7 +266,7 @@ def _redact_file(path: Path, redactor: Any) -> None:
     """Rewrite a saved log with its sensitive values redacted, a megabyte of whole lines at a time."""
     tmp = path.with_name(path.name + ".redacting")
     try:
-        with path.open("rb") as src, tmp.open("wb") as dst:
+        with path.open("rb") as src, os.fdopen(create_new(tmp), "wb") as dst:  # (never through a link)
             while block := src.read(1 << 20):
                 block += src.readline()  # end on a line boundary
                 dst.write(redactor.text(block.decode("utf-8", "replace"))[0].encode("utf-8"))

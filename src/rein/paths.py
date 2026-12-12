@@ -84,6 +84,11 @@ def atomic_write(path: Path, data: bytes, mode: int = 0o644) -> None:
         raise
 
 
+def create_new(path: Path, mode: int = 0o644) -> int:
+    """A file descriptor to a file created now at ``path``: it fails if anything (a link included) is there."""
+    return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _BINARY, mode)
+
+
 def open_for_write(path: Path, *, append: bool = False, mode: int = 0o644) -> int:
     """A file descriptor to write ``path`` (created if missing), refusing a link at ``path``."""
     _not_a_link(path)
