@@ -112,7 +112,10 @@ allow". Hooks you configure receive tool inputs, as always: they are your own co
 
 The `finance` pack's `reconcile` reads two files under `read_file`'s rules and saves its report, redacted,
 in `.rein/reconciliations/`, which keeps a `.gitignore` of its own so the transaction rows in it are never
-committed by accident.
+committed by accident. Matches you make by hand in the web UI are recorded there too (`decisions.jsonl`,
+your reason redacted like anything rein saves) and in the audit trail; rows are identified by a hash keyed
+with a per-project `.key` in that folder, so a row holding a card number can't be checked against guesses.
+Only the browser endpoint records a decision; no tool does.
 
 `run_checks` (the `software` and `data` packs) runs the project's own test, lint and build commands, which
 execute the project's code: it is gated exactly like bash (bash's rules decide it, it asks otherwise, and

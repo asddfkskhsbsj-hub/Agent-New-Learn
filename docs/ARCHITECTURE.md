@@ -519,7 +519,11 @@ invariants (§3) intact:
   run is about linear (40,000 rows a side, matched and reported, take about 0.6 s); combination search is
   bounded per row (12 candidates, sets of 2 to 4) and per currency (skipped above 2,000 unmatched rows, with
   a note). Its
-  `rule_name` is `read_file`, so read rules decide it, and the tie-out identity is asserted, not assumed;
+  `rule_name` is `read_file`, so read rules decide it, and the tie-out identity is asserted, not assumed. A
+  person's match (`reconcile.Decision`) names rows by `row_keys` (an HMAC of a row's side and content, and
+  its position among identical rows), is checked by `decision_problem` when it is made (the web endpoint
+  `reconciliation/resolve`, `tools.reconcile.resolve`, which applies it to the saved report with
+  `apply_decision`) and again when a later run applies it before the rules;
 - its permission rules are merged into the configured ones (deny still wins). Rules match command
   prefixes, so a pack's deny list (ops refuses common spellings of `mkfs`, `reboot` and `kubectl delete
   namespace`) is best-effort, not a sandbox;

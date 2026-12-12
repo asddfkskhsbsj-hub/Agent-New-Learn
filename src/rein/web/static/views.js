@@ -376,6 +376,7 @@
     approved_always: ["always", "ok"],
     denied: ["denied", "danger"],
     denied_by_user: ["you denied", "warn"],
+    by_user: ["you decided", "ok"],
     blocked: ["blocked", "danger"],
     needs_approval: ["no approver", "warn"],
     invalid: ["invalid", "danger"],

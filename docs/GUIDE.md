@@ -302,6 +302,13 @@ stated and checked. Columns are recognized by name (`date`, `posted`, `amount`, 
 currency), a period and a sign flip per file. The report is saved as JSON in `.rein/reconciliations/` and
 shown in the web UI, in the chat and in Artifacts, with each match's rows.
 
+What the rules leave open, you can match by hand in the web UI: tick the unmatched rows on each side, and the
+bar under them shows the running difference; Match is enabled when the rows are in one currency and balance,
+and needs your reason. The decision is recorded in `.rein/reconciliations/decisions.jsonl` (which rows, the
+amount, your reason, when) and in the audit trail as yours, the report's tie-out and status are recomputed,
+and every later run of the same two files applies it again (before the rules), as long as its rows are still
+there as they were; one that no longer fits is reported, not forced. The model can't make such a decision.
+
 **The healthcare pack.** No pattern can tell that "Jane" in "Jane was admitted" is a patient, so this pack
 runs on a local model: rein refuses to start it, or to switch to a model, embedding service or reranker,
 whose address isn't this machine or a private network (`localhost`, `127.0.0.1`, `10.x`, `192.168.x`,

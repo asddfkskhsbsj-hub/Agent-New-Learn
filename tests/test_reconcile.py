@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import time
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -481,3 +482,84 @@ def test_each_currency_keeps_its_own_minor_units() -> None:
     totals = {t["currency"]: (t["left"], t["decimals"]) for t in r["totals"]}
     assert totals == {"JPY": ("15000", 0), "USD": ("12.50", 2), "KWD": ("1.234", 3)}
     assert r["status"] == "reconciled"
+
+
+# ---------------------------------------------------------------------------- decisions a person makes
+
+
+def test_row_keys_survive_renumbering_and_tell_duplicates_apart() -> None:
+    text = "date,reference,amount\n2026-01-01,A,5.00\n2026-01-01,A,5.00\n2026-01-02,B,7.00"
+    first = engine.row_keys(_entries("left", text), b"k" * 32)
+    shifted = _entries("left", text.replace("amount\n", "amount\n\n\n"))  # two blank lines: rows move down
+    for e in shifted:
+        object.__setattr__(e, "row", e.row + 2)
+    again = engine.row_keys(shifted, b"k" * 32)
+    assert sorted(first.values()) == sorted(again.values())
+    assert len(set(first.values())) == 3  # the duplicate payment has a key of its own
+    assert set(engine.row_keys(_entries("left", text), b"x" * 32).values()).isdisjoint(first.values())
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "problem"),
+    [
+        ([("USD", Decimal("40.00"))], [("USD", Decimal("40.00"))], None),
+        ([("USD", Decimal("25")), ("USD", Decimal("15"))], [("USD", Decimal("40.00"))], None),
+        ([], [("USD", Decimal("40"))], "at least one row on each side"),
+        ([("USD", Decimal("40"))], [("EUR", Decimal("40"))], "one currency only"),
+        ([("USD", Decimal("40"))], [("USD", Decimal("39.99"))], "differ by 0.01"),
+    ],
+)
+def test_a_match_by_hand_must_balance_in_one_currency(left: Any, right: Any, problem: str | None) -> None:
+    got = engine.decision_problem(left, right)
+    assert got is None if problem is None else (got is not None and problem in got)
+
+
+async def test_a_decision_is_recorded_applied_and_applied_again(tmp_path: Path) -> None:
+    from rein.tools.reconcile import load_decisions, resolve
+
+    bank = "date,reference,amount\n2026-11-20,CHQ 1,40.00\n2026-11-21,CHQ 2,40.00\n"
+    ledger = "date,reference,amount\n2026-11-20,INV-6001,40.00\n"
+    root = _project(tmp_path, {"bank.csv": bank, "ledger.csv": ledger})
+    tool = Reconcile()
+    args = ReconcileInput(left="bank.csv", right="ledger.csv")
+    await tool.run(args, tool_ctx(root))
+    (path,) = (root / ".rein" / "reconciliations").glob("*.json")
+    rel = path.relative_to(root).as_posix()
+    report = json.loads(path.read_text())
+    assert report["review"][0]["kind"] == "ambiguous"
+    chq1 = next(e for e in report["unmatched"] if e["reference"] == "CHQ 1")
+    inv = next(e for e in report["unmatched"] if e["reference"] == "INV-6001")
+    chq2 = next(e for e in report["unmatched"] if e["reference"] == "CHQ 2")
+
+    with pytest.raises(engine.ReconcileError, match="say why"):
+        resolve(root, rel, [chq1["key"]], [inv["key"]], "   ")
+    with pytest.raises(engine.ReconcileError, match="differ by 40"):
+        resolve(root, rel, [chq1["key"], chq2["key"]], [inv["key"]], "both")
+    with pytest.raises(engine.ReconcileError, match="not an unmatched row"):
+        resolve(root, rel, [inv["key"]], [chq1["key"]], "sides swapped")
+    with pytest.raises(engine.ReconcileError, match="not a reconciliation report"):
+        resolve(root, "bank.csv", [chq1["key"]], [inv["key"]], "x")
+
+    shown, record = resolve(
+        root, rel, [chq1["key"]], [inv["key"]], "Cheque 1 paid INV-6001 (remittance advice)"
+    )
+    assert record["left_rows"] == [2] and record["right_rows"] == [2] and record["amount"] == "40.00"
+    saved = json.loads(path.read_text())
+    manual = saved["matches"][-1]
+    assert manual["rule"] == "manual" and manual["decision"]["note"].startswith("Cheque 1 paid")
+    assert [e["reference"] for e in saved["unmatched"]] == ["CHQ 2"]
+    assert saved["review"] == []  # the ambiguity is settled: CHQ 2 is plainly unmatched now
+
+    (t,) = saved["totals"]
+    assert (t["unmatched_left"], t["unmatched_right"], t["balanced"]) == ("40.00", "0.00", True)
+    assert saved["counts"]["by_rule"] == {"manual": 1} and shown["counts"]["matched_groups"] == 1
+    assert len(load_decisions(root, "bank.csv", "ledger.csv")) == 1
+
+    # The next run of the same files applies it again, before the rules.
+    res = await tool.run(args, tool_ctx(root))
+    assert "manual 1" in str(res.content)
+    # A row that changed: the decision is reported as not applied, never forced.
+    (root / "bank.csv").write_text(bank.replace("CHQ 1,40.00", "CHQ 1,41.00"))
+    res = await tool.run(args, tool_ctx(root))
+    assert "not applied: its rows are not in the files as they were" in str(res.content)
+    assert "manual" not in str(res.content).split("Matched")[1].split("\n")[0]

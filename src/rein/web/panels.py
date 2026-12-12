@@ -500,6 +500,37 @@ async def memory_add(ctl: WebController, text: str, scope: str) -> dict[str, Any
     return {"id": mid, "created": created}
 
 
+def resolve_reconciliation(
+    ctl: WebController, report: str, left: list[str], right: list[str], note: str
+) -> dict[str, Any]:
+    """You match rows a reconciliation left open (rein.tools.reconcile.resolve). The reason is redacted like
+    anything rein saves; the decision goes to the audit trail as yours."""
+    from rein.reconcile import ReconcileError
+    from rein.tools.reconcile import resolve
+
+    redactor = ctl.rt.redactor
+    if redactor:
+        note = redactor.text(note)[0]
+    try:
+        shown, record = resolve(ctl.rt.root, report, left, right, note)
+    except ReconcileError as e:
+        raise ValueError(str(e)) from None
+    if ctl.rt.audit is not None:
+        rows = f"{record['left_rows']} = {record['right_rows']}"
+        ctl.rt.audit.record(
+            ctl.session.id,
+            {
+                "tool": "reconcile",
+                "label": f"manual match {rows}",
+                "input": record,
+                "decision": "by_user",
+                "reason": "matched by hand in the web UI",
+                "summary": f"{record['amount']} {record['currency']}: {record['note'][:120]}".strip(),
+            },
+        )
+    return {"display": shown, "decision": record}
+
+
 def memory_delete(ctl: WebController, mid: Any) -> dict[str, Any]:
     mem = ctl.rt.services.memory
     if mem is None or isinstance(mid, bool) or not isinstance(mid, int):

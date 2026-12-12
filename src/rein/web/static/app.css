@@ -267,6 +267,14 @@ code, pre, kbd, .mono { font-family: var(--mono); }
 .recon-count { color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
 .recon-note { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
 .recon-path { margin: 0; color: var(--muted); font: 11.5px/1.4 var(--mono); overflow-wrap: anywhere; }
+.recon-table input[type="checkbox"] { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.recon-resolve { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--raised); }
+.recon-resolve[hidden] { display: none; }
+.recon-resolve-state { flex: 1 1 100%; margin: 0; color: var(--ink-2); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.recon-resolve-state.warn { color: var(--warn-ink); }
+.recon-reason { flex: 1 1 16rem; height: 32px; }
+.recon-decided { display: grid; gap: 2px; }
+.recon-decided .recon-note { margin: 0; }
 .sub { color: var(--muted); font: 12px/1.6 var(--mono); overflow-wrap: anywhere; }
 .diff { white-space: pre; overflow-wrap: normal; padding: 6px 0; }
 .diff span { display: block; padding: 0 12px; }

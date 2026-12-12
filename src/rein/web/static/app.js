@@ -391,6 +391,83 @@
   }
 
   const rowList = (entries) => (entries || []).map((e) => e.row).join(", ");
+
+  // An amount string ("-1,234.5" is never one: the report writes "-1234.50") in minor units, exactly.
+  function minor(amount, places) {
+    const neg = amount.startsWith("-");
+    const [whole, frac = ""] = amount.replace(/^[-+]/, "").split(".");
+    const units = BigInt(whole || "0") * 10n ** BigInt(places) + BigInt((frac + "0".repeat(places)).slice(0, places) || "0");
+    return neg ? -units : units;
+  }
+  function fromMinor(units, places) {
+    const neg = units < 0n;
+    const s = (neg ? -units : units).toString().padStart(places + 1, "0");
+    const out = places ? `${s.slice(0, -places)}.${s.slice(-places)}` : s;
+    return neg ? `-${out}` : out;
+  }
+
+  // The bar under the unmatched rows: what is chosen on each side, the difference, the reason, and Match,
+  // which is enabled only when the server would accept it (both sides, one currency, a zero difference).
+  function resolveBar(d, picked, sideName, replace) {
+    const places = Object.fromEntries((d.totals || []).map((t) => [t.currency || "", t.decimals ?? 2]));
+    const node = el("div", "recon-resolve");
+    const state = el("p", "recon-resolve-state");
+    const note = el("input", "field recon-reason");
+    note.placeholder = "Why these rows match (recorded with the decision)";
+    note.maxLength = 500;
+    note.setAttribute("aria-label", "Reason for the match");
+    const go = el("button", "btn primary small", "Match");
+    go.type = "button";
+    node.append(state, note, go);
+    const sides = () => {
+      const rows = [...picked.values()];
+      const currencies = new Set(rows.map((e) => e.currency || ""));
+      const cur = currencies.size === 1 ? [...currencies][0] : null;
+      const sum = (side) => rows.filter((e) => e.side === side).reduce((a, e) => a + minor(e.amount, places[e.currency || ""] ?? 2), 0n);
+      return { rows, cur, sum };
+    };
+    function update() {
+      const { rows, cur, sum } = sides();
+      node.hidden = rows.length === 0;
+      const p = cur == null ? 2 : places[cur] ?? 2;
+      const parts = ["left", "right"].map((s) => {
+        const n = rows.filter((e) => e.side === s).length;
+        return `${sideName(s)}: ${n} row${n === 1 ? "" : "s"}${n && cur != null ? `, ${fromMinor(sum(s), p)}` : ""}`;
+      });
+      const counts = ["left", "right"].map((s) => rows.filter((e) => e.side === s).length);
+      let why = "";
+      if (cur == null && rows.length) why = "Choose rows in one currency.";
+      else if (counts.includes(0)) why = "Choose rows on both sides.";
+      else if (sum("left") !== sum("right")) why = `Difference ${fromMinor(sum("left") - sum("right"), p)}${cur ? ` ${cur}` : ""}: a match has to balance.`;
+      state.textContent = `${parts.join(" · ")}${why ? ` — ${why}` : " — balances."}`;
+      state.classList.toggle("warn", Boolean(why));
+      go.disabled = Boolean(why) || !note.value.trim();
+    }
+    note.addEventListener("input", update);
+    go.addEventListener("click", async () => {
+      go.disabled = true;
+      const rows = [...picked.values()];
+      const r = await api("reconciliation/resolve", {
+        report: d.report_path,
+        left: rows.filter((e) => e.side === "left").map((e) => e.key),
+        right: rows.filter((e) => e.side === "right").map((e) => e.key),
+        note: note.value,
+      });
+      if (r && r.display) {
+        toast("Matched by hand: recorded, and applied again when these files are reconciled.");
+        replace(r.display);
+      } else update();
+    });
+    update();
+    return { node, update };
+  }
+
+  function decided(decision) {
+    const cell = el("span", "recon-decided");
+    cell.append(document.createTextNode("manual"), el("span", "recon-note", decision.note));
+    cell.title = `Decided ${decision.decided_at}`;
+    return cell;
+  }
   const money = (amount, currency) => `${amount}${currency ? ` ${currency}` : ""}`;
 
   // A reconciliation's result (display kind "reconciliation", see rein.tools.reconcile): status and
@@ -442,18 +519,31 @@
     }
     const unmatched = d.unmatched || [];
     if (unmatched.length) {
+      // Rows the rules left open can be matched by hand: tick them on both sides, give the reason.
+      const resolvable = Boolean(d.report_path && d.report_path.startsWith(".rein/") && unmatched.some((e) => e.key));
+      const picked = new Map();
+      const bar = resolvable ? resolveBar(d, picked, sideName, (next) => box.replaceWith(reconView(next))) : null;
+      const pick = (e) => {
+        if (!e.key) return "";
+        const box_ = el("input");
+        box_.type = "checkbox";
+        box_.setAttribute("aria-label", `Choose ${sideName(e.side)} row ${e.row}`);
+        box_.addEventListener("change", () => { box_.checked ? picked.set(e.key, e) : picked.delete(e.key); bar.update(); });
+        return box_;
+      };
       box.append(reconSection("Unmatched", (c.unmatched_left ?? 0) + (c.unmatched_right ?? 0), [
-        gridTable(["File", "Row", "Date", "Reference", "Amount", ""],
-          unmatched.map((e) => [sideName(e.side), e.row, e.date, e.reference || null, money(e.amount, e.currency),
-            e.category === "charge" ? badge("fee or interest", "muted") : ""]), [1, 4]),
-        more("unmatched")], true));
+        gridTable([...(resolvable ? [""] : []), "File", "Row", "Date", "Reference", "Amount", ""],
+          unmatched.map((e) => [...(resolvable ? [pick(e)] : []), sideName(e.side), e.row, e.date, e.reference || null,
+            money(e.amount, e.currency), e.category === "charge" ? badge("fee or interest", "muted") : ""]),
+          resolvable ? [2, 5] : [1, 4]),
+        more("unmatched"), bar?.node], true));
     }
     const matches = d.matches || [];
     if (matches.length) {
       box.append(reconSection("Matched", c.matched_groups ?? matches.length, [
         gridTable(["Rule", `${left} rows`, `${right} rows`, "Amount", "References", "Days apart"],
-          matches.map((m) => [m.rule, rowList(m.left), rowList(m.right), money(m.amount, m.currency),
-            (m.references || []).join(", "), m.days_apart]), [1, 2, 3, 5]),
+          matches.map((m) => [m.decision ? decided(m.decision) : m.rule, rowList(m.left), rowList(m.right),
+            money(m.amount, m.currency), (m.references || []).join(", "), m.days_apart]), [1, 2, 3, 5]),
         more("matches")], false));
     }
     for (const n of d.notes || []) box.append(el("p", "recon-note", n));

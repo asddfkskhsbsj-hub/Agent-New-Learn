@@ -444,6 +444,44 @@ def test_a_reconciliation_shows_its_result_and_comes_back_after_a_reload(
     assert "bank.csv ↔ ledger.csv" in page.inner_text(".split-preview .recon-head")
 
 
+def test_rows_the_rules_left_open_can_be_matched_by_hand(page: Any, serve: Any, project: Path) -> None:
+    (project / "bank.csv").write_text(
+        "date,reference,amount\n2026-11-20,CHQ 1,40.00\n2026-11-21,CHQ 2,40.00\n"
+    )
+    (project / "ledger.csv").write_text("date,reference,amount\n2026-11-20,INV-6001,40.00\n")
+    s = serve(
+        [[tool("reconcile", left="bank.csv", right="ledger.csv")], [text("One cheque to match.")]],
+        pack="finance",
+    )
+    page.goto(s.url)
+    send(page, "reconcile")
+    page.wait_for_selector("text=One cheque to match.")
+    idle(page)
+    page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
+    view = page.locator(".thread .recon")
+    bar = view.locator(".recon-resolve")
+    assert bar.is_hidden()  # nothing chosen yet
+    view.get_by_label("Choose bank.csv row 2").check()
+    view.get_by_label("Choose bank.csv row 3").check()
+    view.get_by_label("Choose ledger.csv row 2").check()
+    assert "Difference 40.00" in bar.inner_text() and bar.locator("button").is_disabled()
+    view.get_by_label("Choose bank.csv row 3").uncheck()
+    assert "balances" in bar.inner_text() and bar.locator("button").is_disabled()  # still needs a reason
+    bar.get_by_label("Reason for the match").fill("Cheque 1 paid INV-6001 (remittance advice)")
+    bar.locator("button").click()
+    page.wait_for_selector(
+        ".thread .recon .recon-decided", state="attached"
+    )  # replaced by the updated report
+    page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
+    updated = page.locator(".thread .recon")
+    assert "manual 1" in updated.locator(".recon-rules").inner_text()
+    unmatched = updated.locator(
+        ".recon-section:has(> summary .recon-title:text-is('Unmatched'))"
+    ).inner_text()
+    assert "CHQ 2" in unmatched and "CHQ 1" not in unmatched
+    assert "Cheque 1 paid INV-6001" in updated.locator(".recon-decided").inner_text()
+
+
 def test_a_call_shows_what_was_redacted_and_where_it_went(page: Any, serve: Any, project: Path) -> None:
     (project / "note.txt").write_text("Patient: Jane Doe\nAdmitted 2026-11-02 with asthma.\n")
     s = serve(

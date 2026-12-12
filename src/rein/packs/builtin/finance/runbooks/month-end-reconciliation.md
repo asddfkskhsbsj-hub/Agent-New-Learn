@@ -19,4 +19,6 @@ triggers: reconcile, reconciliation, bank statement, ledger, mismatch, differenc
      on one side.
 4. The tie-out per currency proves the result: left total - right total = unmatched left - unmatched right.
 5. Report the counts per rule, each open item with its file and row and what would resolve it, and the
-   path of the saved report.
+   path of the saved report. The user can match open rows by hand in the web UI (the reconciliation
+   view: tick the rows, give the reason); you can't, so don't say an item is resolved until a run shows
+   it matched (rule `manual`). A decision that no longer fits its rows is listed in the notes.

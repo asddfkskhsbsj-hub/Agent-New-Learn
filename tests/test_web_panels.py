@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -545,6 +546,39 @@ async def test_a_checks_result_shows_the_same_live_and_after_a_reload(project: P
         )
         (replayed,) = [e for e in ctl.hello()["events"] if e["type"] == "ToolCallFinished"]
         assert replayed["display"] == live and replayed["preview"] == ""
+    finally:
+        await rt.aclose()
+        rt.db.close()
+
+
+async def test_a_match_by_hand_is_audited_as_yours_and_its_reason_redacted(project: Path) -> None:
+    (project / "bank.csv").write_text(
+        "date,reference,amount\n2026-11-20,CHQ 1,40.00\n2026-11-21,CHQ 2,40.00\n"
+    )
+    (project / "ledger.csv").write_text("date,reference,amount\n2026-11-20,INV-6001,40.00\n")
+    script = [[tool("reconcile", left="bank.csv", right="ledger.csv")], [text("Two cheques, one line.")]]
+    rt = await Runtime.create(
+        cwd=project, provider=FakeProvider(script), overrides={"pack": "finance"}, start_mcp=False
+    )
+    try:
+        ctl = WebController(rt)
+        await collect(ctl.agent.run("reconcile"))
+        (item,) = [a for a in panels.artifacts(ctl)["items"] if a["kind"] == "reconciliation"]
+        report = panels.read_file(ctl, item["path"])["display"]
+        chq1 = next(e for e in report["unmatched"] if e["reference"] == "CHQ 1")
+        inv = next(e for e in report["unmatched"] if e["reference"] == "INV-6001")
+        with pytest.raises(ValueError, match="chosen twice"):
+            panels.resolve_reconciliation(ctl, item["path"], [chq1["key"]], [inv["key"], inv["key"]], "x")
+        out = panels.resolve_reconciliation(
+            ctl, item["path"], [chq1["key"]], [inv["key"]], "paid by card 4111 1111 1111 1111"
+        )
+        assert out["display"]["status"] == "differences" and out["display"]["counts"]["by_rule"] == {
+            "manual": 1
+        }
+        assert "4111" not in json.dumps(out["decision"])  # the reason is redacted like anything rein saves
+        audit = panels.audit(ctl)["items"][0]
+        assert audit["tool"] == "reconcile" and audit["decision"] == "by_user"
+        assert audit["label"] == "manual match [2] = [2]"
     finally:
         await rt.aclose()
         rt.db.close()

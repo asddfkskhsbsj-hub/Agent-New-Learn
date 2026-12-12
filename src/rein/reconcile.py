@@ -15,7 +15,9 @@ and each row is used at most once:
 5. ``combination``: one row equals the sum of 2 to 4 rows on the other side within the date window, and no
    other set of those rows does.
 
-Rule 4 runs again after rule 5, because a combination can leave a pair unique. A row with more than one
+Before the rules, the decisions a person recorded for these files (rule ``manual``, see ``Decision``) are
+applied, each checked again as when it was made. Rule 4 runs again after rule 5, because a combination can
+leave a pair unique. A row with more than one
 candidate is never matched by guessing: it stays unmatched and goes to review as ``ambiguous``. Near misses
 go to review too: ``partial`` (one reference, different totals), ``duplicate`` and ``currency_mismatch``.
 Every row ends in exactly one place, so the tie-out is an identity the report states per currency:
@@ -26,6 +28,8 @@ from __future__ import annotations
 
 import bisect
 import datetime as dt
+import hashlib
+import hmac
 import itertools
 import re
 from collections import defaultdict
@@ -278,11 +282,24 @@ def split_period(
 # ---------------------------------------------------------------------------- matching
 
 
+@dataclass(frozen=True, slots=True)
+class Decision:
+    """A match a person made of rows the rules left open (rule ``manual``): which rows (by ``row_keys``), why,
+    and when. Recorded once, applied again to every later run of the same files while those rows are there."""
+
+    id: str
+    left: tuple[str, ...]
+    right: tuple[str, ...]
+    note: str
+    decided_at: str  # ISO 8601
+
+
 @dataclass(slots=True)
 class Match:
     rule: str
     left: list[Entry]
     right: list[Entry]
+    decision: Decision | None = None
 
 
 @dataclass(slots=True)
@@ -299,6 +316,44 @@ class Result:
     unmatched: list[Entry] = field(default_factory=list)
     review: list[Review] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+
+
+def row_keys(entries: Iterable[Entry], secret: bytes) -> dict[Entry, str]:
+    """A stable identity for each row that doesn't depend on its line number: a keyed hash of its side and
+    what it says, and its position among identical rows (so a duplicate payment keeps a key of its own). Keyed
+    with ``secret``, because a row can hold a card number, and a plain hash of it could be checked against
+    guesses."""
+    seen: dict[str, int] = defaultdict(int)
+    out: dict[Entry, str] = {}
+    for e in sorted(entries, key=lambda e: (e.side, e.row)):
+        what = "\x1f".join(
+            (
+                e.side,
+                e.date.isoformat() if e.date else "",
+                e.reference,
+                str(e.amount),
+                e.currency,
+                e.description,
+            )
+        )
+        n = seen[what]
+        seen[what] += 1
+        out[e] = hmac.new(secret, f"{what}\x1e{n}".encode(), hashlib.sha256).hexdigest()[:24]
+    return out
+
+
+def decision_problem(left: Sequence[tuple[str, Decimal]], right: Sequence[tuple[str, Decimal]]) -> str | None:
+    """Why rows (currency, amount) on each side can't be matched by hand, or None: one side is empty, they
+    are in more than one currency, or their sums differ (the difference is stated)."""
+    if not left or not right:
+        return "choose at least one row on each side"
+    currencies = {c for c, _ in (*left, *right)}
+    if len(currencies) > 1:
+        return f"the rows are in {', '.join(sorted(c or '(no currency)' for c in currencies))}: one currency only"
+    delta = sum((a for _, a in left), Decimal(0)) - sum((a for _, a in right), Decimal(0))
+    if delta:
+        return f"the sums differ by {delta}: a match has to balance"
+    return None
 
 
 def _order(e: Entry) -> tuple[dt.date, int]:
@@ -318,9 +373,18 @@ def format_minor(amount: int, decimals: int = 2) -> str:
 class _Matcher:
     """One run. ``free`` holds the unmatched rows of each side in date order (dicts used as ordered sets)."""
 
-    def __init__(self, entries: list[Entry], window: int, places: Places) -> None:
+    def __init__(
+        self,
+        entries: list[Entry],
+        window: int,
+        places: Places,
+        decisions: Sequence[Decision] = (),
+        keys: dict[Entry, str] | None = None,
+    ) -> None:
         self.window = window
         self.places = places
+        self.decisions = decisions
+        self.keys = keys or {}
         self.free: dict[Side, dict[Entry, None]] = {
             s: dict.fromkeys(sorted((e for e in entries if e.side == s), key=_order)) for s in SIDES
         }
@@ -336,15 +400,39 @@ class _Matcher:
             self.by_amount[s] = dict(groups)
         # References found on both sides: their rows are settled by the reference rules (1-3) or go to review,
         # never paired with another reference's row by amount alone (rules 4 and 5).
-        keys = {s: {e.key for e in self.free[s] if e.key} for s in SIDES}
-        self.linked = keys["left"] & keys["right"]
+        refs = {s: {e.key for e in self.free[s] if e.key} for s in SIDES}
+        self.linked = refs["left"] & refs["right"]
         self.result = Result()
         self.combination_reviews: list[Review] = []
 
-    def _take(self, rule: str, left: list[Entry], right: list[Entry]) -> None:
+    def _take(
+        self, rule: str, left: list[Entry], right: list[Entry], decision: Decision | None = None
+    ) -> None:
         for e in left + right:
             del self.free[e.side][e]
-        self.result.matches.append(Match(rule, sorted(left, key=_order), sorted(right, key=_order)))
+        self.result.matches.append(Match(rule, sorted(left, key=_order), sorted(right, key=_order), decision))
+
+    def manual(self) -> None:
+        """The recorded decisions, each checked again; one that no longer fits is noted, never forced."""
+        by_key = {k: e for e, k in self.keys.items()}
+        for d in self.decisions:
+            rows = {s: [by_key.get(k) for k in (d.left if s == "left" else d.right)] for s in SIDES}
+            found = {s: [e for e in rows[s] if e is not None and e.side == s] for s in SIDES}
+            if any(len(found[s]) != len(rows[s]) for s in SIDES):
+                problem: str | None = "its rows are not in the files as they were when it was made"
+            elif any(e not in self.free[e.side] for s in SIDES for e in found[s]):
+                problem = "one of its rows is matched by another decision"
+            else:
+                problem = decision_problem(
+                    *(
+                        [(e.currency, Decimal(e.amount).scaleb(-self.places(e.currency))) for e in found[s]]
+                        for s in SIDES
+                    )
+                )
+            if problem is None:
+                self._take("manual", found["left"], found["right"], d)
+            else:
+                self.result.notes.append(f"decision {d.id} ({d.note[:60]}) not applied: {problem}")
 
     def _candidates(self, e: Entry, limit: int | None = None) -> list[Entry]:
         """Free rows on the other side with e's amount and currency, dated within the window."""
@@ -566,6 +654,7 @@ class _Matcher:
                 )
 
     def run(self) -> Result:
+        self.manual()
         self.by_reference_and_amount()
         self.reversals()
         self.splits()
@@ -577,15 +666,23 @@ class _Matcher:
         return self.result
 
 
-def match(entries: list[Entry], *, date_window_days: int = 3, places: Places | None = None) -> Result:
-    return _Matcher(entries, date_window_days, places or Format().places).run()
+def match(
+    entries: list[Entry],
+    *,
+    date_window_days: int = 3,
+    places: Places | None = None,
+    decisions: Sequence[Decision] = (),
+    keys: dict[Entry, str] | None = None,
+) -> Result:
+    """``decisions`` find their rows by ``keys`` (``row_keys`` of ``entries``)."""
+    return _Matcher(entries, date_window_days, places or Format().places, decisions, keys).run()
 
 
 # ---------------------------------------------------------------------------- the report
 
 
-def _row(e: Entry, places: Places) -> dict[str, Any]:
-    """A row as evidence: where it is in its file and what it says."""
+def _row(e: Entry, places: Places, keys: dict[Entry, str] | None = None) -> dict[str, Any]:
+    """A row as evidence: where it is in its file and what it says (and its key, for a decision)."""
     out: dict[str, Any] = {
         "row": e.row,
         "date": e.date.isoformat() if e.date else None,
@@ -594,12 +691,14 @@ def _row(e: Entry, places: Places) -> dict[str, Any]:
     }
     if e.description:
         out["description"] = e.description
+    if keys is not None and e in keys:
+        out["key"] = keys[e]
     return out
 
 
-def _entry(e: Entry, places: Places) -> dict[str, Any]:
+def _entry(e: Entry, places: Places, keys: dict[Entry, str] | None = None) -> dict[str, Any]:
     """A row on its own (unmatched, excluded): with its side and currency."""
-    return {"side": e.side, **_row(e, places), "currency": e.currency}
+    return {"side": e.side, **_row(e, places, keys), "currency": e.currency}
 
 
 def _days_apart(m: Match) -> int | None:
@@ -616,9 +715,11 @@ def report(
     *,
     places: Places,
     settings: dict[str, Any],
+    keys: dict[Entry, str] | None = None,
 ) -> dict[str, Any]:
     """The result as JSON-ready data, amounts as exact decimal strings. ``sources``: each side's name and
-    file. ``entries``: the rows that took part (those inside the period)."""
+    file. ``entries``: the rows that took part (those inside the period). ``keys``: each row's key, so a person
+    can record a decision about unmatched rows (``apply_decision``)."""
     unmatched = set(result.unmatched)
     totals = []
     for currency in sorted({e.currency for e in entries}):
@@ -651,7 +752,7 @@ def report(
         by_rule[m.rule] += 1
     items = []
     for e in result.unmatched:
-        item = _entry(e, places)
+        item = _entry(e, places, keys)
         if _CHARGE.search(f"{e.reference} {e.description}"):
             item["category"] = "charge"
         items.append(item)
@@ -686,6 +787,7 @@ def report(
                 "right": [_row(e, places) for e in m.right],
                 "references": sorted({e.reference for e in m.left + m.right if e.reference}),
                 "days_apart": _days_apart(m),
+                **({"decision": _decision(m.decision)} if m.decision else {}),
             }
             for m in result.matches
         ],
@@ -694,8 +796,8 @@ def report(
             {
                 "kind": r.kind,
                 "detail": r.detail,
-                "left": [_entry(e, places) for e in r.left],
-                "right": [_entry(e, places) for e in r.right],
+                "left": [_entry(e, places, keys) for e in r.left],
+                "right": [_entry(e, places, keys) for e in r.right],
             }
             for r in result.review
         ],
@@ -703,3 +805,108 @@ def report(
         "excluded": [_entry(e, places) for e in excluded],
         "notes": list(result.notes),
     }
+
+
+def _decision(d: Decision) -> dict[str, Any]:
+    return {"id": d.id, "note": d.note, "decided_at": d.decided_at}
+
+
+def decision_rows(
+    report: dict[str, Any], left: Sequence[str], right: Sequence[str]
+) -> dict[Side, list[dict[str, Any]]]:
+    """The unmatched rows of ``report`` with these keys, by side. ReconcileError when a key is not an
+    unmatched row of that side (already matched, from the other file, or not in this report) or repeats."""
+    unmatched = {(r.get("side"), r.get("key")): r for r in report.get("unmatched") or [] if r.get("key")}
+    out: dict[Side, list[dict[str, Any]]] = {"left": [], "right": []}
+    for side, keys in (("left", left), ("right", right)):
+        if len(set(keys)) != len(keys):
+            raise ReconcileError("a row is chosen twice")
+        for k in keys:
+            row = unmatched.get((side, k))
+            if row is None:
+                raise ReconcileError(f"a chosen {side} row is not an unmatched row of this report")
+            out[side].append(row)  # type: ignore[index]
+    return out
+
+
+def apply_decision(report: dict[str, Any], decision: Decision) -> dict[str, Any]:
+    """``report`` with ``decision``'s rows moved from unmatched (and review) to a ``manual`` match, and its
+    counts, tie-out and status recomputed. ReconcileError when the rows don't qualify (``decision_problem``)."""
+    rows = decision_rows(report, decision.left, decision.right)
+    problem = decision_problem(
+        *([(r.get("currency") or "", Decimal(r["amount"])) for r in rows[s]] for s in SIDES)
+    )
+    if problem is not None:
+        raise ReconcileError(problem)
+    chosen = {(r["side"], r["key"]) for s in SIDES for r in rows[s]}
+    out = dict(report)
+    out["unmatched"] = [r for r in report["unmatched"] if (r.get("side"), r.get("key")) not in chosen]
+    review = []
+    for item in report.get("review") or []:
+        kept = {s: [r for r in item[s] if (r.get("side"), r.get("key")) not in chosen] for s in SIDES}
+        # An item about rows on both sides (ambiguous, partial, currency) that lost one side is settled: what
+        # is left is plainly unmatched. A one-sided item (a duplicate) stays while its row does.
+        both_before = bool(item["left"]) and bool(item["right"])
+        if (kept["left"] and kept["right"]) or (not both_before and (kept["left"] or kept["right"])):
+            review.append({**item, **kept})
+    out["review"] = review
+    currency = rows["left"][0].get("currency") or ""
+    dates = [dt.date.fromisoformat(r["date"]) for s in SIDES for r in rows[s] if r.get("date")]
+
+    def bare(r: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in r.items() if k not in ("side", "currency", "category", "key")}
+
+    out["matches"] = [
+        *report["matches"],
+        {
+            "rule": "manual",
+            "currency": currency,
+            "amount": rows["left"][0]["amount"] if len(rows["left"]) == 1 else _sum_text(rows["left"]),
+            "left": [bare(r) for r in rows["left"]],
+            "right": [bare(r) for r in rows["right"]],
+            "references": sorted({r["reference"] for s in SIDES for r in rows[s] if r.get("reference")}),
+            "days_apart": (max(dates) - min(dates)).days if dates else None,
+            "decision": _decision(decision),
+        },
+    ]
+    totals = []
+    for t in report["totals"]:
+        if t["currency"] != currency:
+            totals.append(t)
+            continue
+        places = int(t.get("decimals", 2))
+        open_ = {
+            s: [r for r in out["unmatched"] if r["side"] == s and (r.get("currency") or "") == currency]
+            for s in SIDES
+        }
+        ul, ur = (sum((Decimal(r["amount"]) for r in open_[s]), Decimal(0)) for s in SIDES)
+        difference = Decimal(t["left"]) - Decimal(t["right"])
+        totals.append(
+            {
+                **t,
+                "unmatched_left": f"{ul:.{places}f}",
+                "unmatched_right": f"{ur:.{places}f}",
+                "balanced": difference == ul - ur,
+            }
+        )
+    out["totals"] = totals
+    by_rule = dict(report["counts"].get("by_rule") or {})
+    by_rule["manual"] = by_rule.get("manual", 0) + 1
+    out["counts"] = {
+        **report["counts"],
+        "matched_groups": len(out["matches"]),
+        "by_rule": dict(sorted(by_rule.items())),
+        "unmatched_left": sum(r["side"] == "left" for r in out["unmatched"]),
+        "unmatched_right": sum(r["side"] == "right" for r in out["unmatched"]),
+        "review": len(review),
+    }
+    out["status"] = (
+        "incomplete" if report.get("rejected") else "differences" if out["unmatched"] else "reconciled"
+    )
+    return out
+
+
+def _sum_text(rows: Sequence[dict[str, Any]]) -> str:
+    amounts = [Decimal(r["amount"]) for r in rows]
+    places = max((-a.as_tuple().exponent for a in amounts), default=0)  # type: ignore[operator]
+    return f"{sum(amounts, Decimal(0)):.{places}f}"

@@ -6,6 +6,11 @@ why, the totals per currency. It is returned as a digest, shown in the UI (``dis
 ``reconciliation``) and saved as JSON under ``.rein/reconciliations/`` (redacted like everything else a
 tool saves), so a reviewer can check every row against its file.
 
+What the rules leave open, a person can match in the web UI (``resolve``): the rows' amounts and currency
+must agree and a reason is required. The decision is recorded in ``.rein/reconciliations/decisions.jsonl``
+and the report is updated; later runs of the same two files apply it again while its rows are there (rows
+are found by ``engine.row_keys``, keyed with this project's ``.key``). The model can't make one.
+
 Reading the files is gated as ``read_file`` is: inside the workspace it is allowed, outside it or for a
 file that looks secret it asks, and ``read_file(...)`` allow and deny rules apply (``rule_name``).
 """
@@ -13,6 +18,7 @@ file that looks secret it asks, and ``read_file(...)`` allow and deny rules appl
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import csv
 import datetime as dt
 import io
@@ -200,7 +206,11 @@ class Reconcile(Tool):
         if (args.period_start or args.period_end) and any(e.date is None for e in entries):
             raise engine.ReconcileError("a period needs a date column in both files")
         inside, excluded = engine.split_period(entries, args.period_start, args.period_end)
-        result = engine.match(inside, date_window_days=args.date_window_days, places=places)
+        keys = engine.row_keys(inside, _secret(ctx.root))
+        decisions = load_decisions(ctx.root, sources["left"]["file"], sources["right"]["file"])
+        result = engine.match(
+            inside, date_window_days=args.date_window_days, places=places, decisions=decisions, keys=keys
+        )
         settings = {
             "date_window_days": args.date_window_days,
             "decimals": args.decimals,
@@ -212,7 +222,9 @@ class Reconcile(Tool):
             "left_negate": args.left_negate,
             "right_negate": args.right_negate,
         }
-        return engine.report(sources, inside, rejected, excluded, result, places=places, settings=settings)
+        return engine.report(
+            sources, inside, rejected, excluded, result, places=places, settings=settings, keys=keys
+        )
 
 
 def _read_table(path: Path, delimiter: str | None = None) -> tuple[list[str], list[tuple[int, list[str]]]]:
@@ -256,12 +268,118 @@ def _shown_path(path: Path, root: Path) -> str:
         return str(path)
 
 
-def _save(root: Path, report: dict[str, Any], args: ReconcileInput) -> Path:
+def _reports_dir(root: Path) -> Path:
     d = project_state_dir(root) / Path(REPORTS).name
     d.mkdir(parents=True, exist_ok=True)
     ignore = d / ".gitignore"
     if not ignore.exists():  # the reports hold transaction rows: never committed by accident
         ignore.write_text("*\n", encoding="utf-8")
+    return d
+
+
+def _secret(root: Path) -> bytes:
+    """This project's key for row keys (created once; only rein reads it)."""
+    path = _reports_dir(root) / ".key"
+    try:
+        key = path.read_bytes()
+        if len(key) >= 32:
+            return key
+    except FileNotFoundError:
+        pass
+    key = secrets.token_bytes(32)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_bytes(key)
+    with contextlib.suppress(OSError):
+        tmp.chmod(0o600)
+    tmp.replace(path)
+    return key
+
+
+def _decisions_path(root: Path) -> Path:
+    return root / REPORTS / "decisions.jsonl"
+
+
+def load_decisions(root: Path, left_file: str, right_file: str) -> list[engine.Decision]:
+    """The decisions recorded for this pair of files, oldest first (a malformed line is skipped, logged)."""
+    path = _decisions_path(root)
+    if not path.is_file():
+        return []
+    out = []
+    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            d = json.loads(line)
+            if d["left_file"] != left_file or d["right_file"] != right_file:
+                continue
+            out.append(
+                engine.Decision(
+                    str(d["id"]),
+                    tuple(map(str, d["left"])),
+                    tuple(map(str, d["right"])),
+                    str(d["note"]),
+                    str(d["decided_at"]),
+                )
+            )
+        except (ValueError, KeyError, TypeError) as e:
+            log.warning("skipping line %d of %s: %s", n, path, e)
+    return out
+
+
+MAX_NOTE = 500
+
+
+def resolve(
+    root: Path, rel: str, left: list[str], right: list[str], note: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """A person's match of unmatched rows of the saved report ``rel``: checked (unmatched rows of each side,
+    one currency, equal sums, a reason), recorded for later runs, applied to the report. Returns the report's
+    new view and the decision as recorded. ReconcileError says why it can't be made."""
+    note = " ".join(note.split())
+    if not note:
+        raise engine.ReconcileError("say why these rows match: the reason is recorded with the decision")
+    if len(note) > MAX_NOTE:
+        raise engine.ReconcileError(f"keep the reason under {MAX_NOTE} characters")
+    path = _report_file(root, rel)
+    if path is None:
+        raise engine.ReconcileError(f"{rel} is not a reconciliation report of this project")
+    report = json.loads(path.read_text(encoding="utf-8"))
+    decision = engine.Decision(
+        secrets.token_hex(4),
+        tuple(left),
+        tuple(right),
+        note,
+        dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+    )
+    rows = engine.decision_rows(report, decision.left, decision.right)
+    updated = engine.apply_decision(report, decision)  # raises when the rows don't qualify
+    record = {
+        "id": decision.id,
+        "decided_at": decision.decided_at,
+        "left_file": report["sources"]["left"]["file"],
+        "right_file": report["sources"]["right"]["file"],
+        "left": list(decision.left),
+        "right": list(decision.right),
+        "left_rows": [r["row"] for r in rows["left"]],
+        "right_rows": [r["row"] for r in rows["right"]],
+        "currency": rows["left"][0].get("currency") or "",
+        "amount": updated["matches"][-1]["amount"],
+        "note": note,
+        "report": path.relative_to(root.resolve()).as_posix(),
+    }
+    decisions = _decisions_path(root)
+    with decisions.open(
+        "a", encoding="utf-8"
+    ) as f:  # first: a later run applies it even if the next step fails
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(updated, indent=1, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+    return display(updated, record["report"]), record
+
+
+def _save(root: Path, report: dict[str, Any], args: ReconcileInput) -> Path:
+    d = _reports_dir(root)
 
     def slug(raw: str) -> str:
         return re.sub(r"[^a-z0-9]+", "-", Path(raw).stem.lower()).strip("-")[:30] or "file"
@@ -350,12 +468,19 @@ def display(r: dict[str, Any], rel: str) -> dict[str, Any]:
     return out
 
 
+def _report_file(root: Path, rel: str) -> Path | None:
+    """``rel`` resolved, when it is a report in ``root``'s reconciliations folder (not a link out of it)."""
+    path = (root / rel).resolve()
+    if path.parent != (root / REPORTS).resolve() or path.suffix != ".json" or not path.is_file():
+        return None
+    return path
+
+
 def saved_display(root: Path, rel: str) -> dict[str, Any] | None:
     """The view of a saved report (``.rein/reconciliations/*.json`` in ``root``), or None when ``rel`` is
     not one: the web UI rebuilds a reloaded chat's view and the Artifacts preview from it."""
-    base = (root / REPORTS).resolve()
-    path = (root / rel).resolve()
-    if path.parent != base or path.suffix != ".json" or not path.is_file():
+    path = _report_file(root, rel)
+    if path is None:
         return None
     try:
         if path.stat().st_size > MAX_SHOWN_REPORT:  # parsed on the server's event loop: keep it short
