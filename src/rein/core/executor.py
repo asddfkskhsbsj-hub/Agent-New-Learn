@@ -146,15 +146,20 @@ class ToolExecutor:
         elapsed = time.monotonic() - t0
 
         if self.hooks.has("PostToolUse"):
+            response = _as_text(res.content)
+            shown = response[:20_000]
+            if self.redactor is not None:  # what the model will see; a value cut at the end is still caught
+                shown = self.redactor.text(response[:20_256])[0][:20_000]
             hr = await self.hooks.run(
                 "PostToolUse",
                 {
                     "tool_name": name,
                     "tool_input": tool.hook_input(args, raw, ctx),
-                    "tool_response": _as_text(res.content)[:20_000],
+                    "tool_response": shown,
                     "is_error": res.is_error,
                 },
                 tool_name=name,
+                raw={"tool_response": response[:20_000]},
                 also_matches=tool.rule_name,
             )
             extra = [*hr.context, *([f"[hook] {hr.reason}"] if hr.blocked else [])]

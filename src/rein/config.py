@@ -178,6 +178,9 @@ class HookConfig(_Model):
     # What a hook that fails (crashes, times out, exits with a code other than 0 and 2) means:
     # "warn" (default) carries on; "block" makes a PreToolUse/UserPromptSubmit guard fail closed.
     on_error: Literal["warn", "block"] = "warn"
+    # PostToolUse: the tool's output before the pack's redaction. Default: as the model sees it, so a hook
+    # that logs or forwards its payload keeps the pack's data rules. Opt in only for a hook you trust with it.
+    raw_output: bool = False
 
     @field_validator("matcher")
     @classmethod

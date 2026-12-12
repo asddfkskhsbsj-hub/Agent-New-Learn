@@ -553,6 +553,9 @@ Hooks follow the Claude Code contract (JSON on stdin, exit 2 blocks with stderr 
 `PostToolUse` and `Stop`; Python callables can be registered too. A failing hook only warns, unless it sets
 `on_error = "block"`: then a `PreToolUse` or `UserPromptSubmit` hook that crashes, times out, exits with
 another code or answers something unreadable (invalid JSON, a non-object, an unknown decision) blocks.
+A `PostToolUse` hook gets the tool's output as the model sees it, with the pack's redaction applied, so a
+hook that logs or forwards its payload keeps the pack's data rules; `raw_output = true` on a hook gives it
+the original output instead.
 
 **Observability.** Every API call is logged with tokens, cache reads/writes, cost (per model, including
 fallback and compaction hops) and latency; `/cost` and `/context` read it. Logs go to `~/.rein/logs/rein.log`
