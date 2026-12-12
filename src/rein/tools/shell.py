@@ -42,7 +42,7 @@ from pydantic import BaseModel, Field
 from rein import textio
 from rein.core.events import ToolProgress
 from rein.core.permissions import Decision, PermissionCheck
-from rein.paths import expand_user, is_within, outputs_dir
+from rein.paths import expand_user, is_within, open_for_write, outputs_dir
 from rein.procutil import group_kwargs, kill_tree, scrub_env, which
 from rein.providers import all_key_envs
 from rein.tools.base import Tool, ToolContext, ToolResult, error
@@ -335,7 +335,7 @@ class _Capture:
     def _open_log(self) -> None:
         try:
             path = outputs_dir(self.ctx.root) / f"bash-{self.ctx.tool_use_id[-10:] or int(time.time())}.log"
-            self._log = open(path, "wb")
+            self._log = os.fdopen(open_for_write(path), "wb")
         except OSError as e:  # the head and tail are still kept: the command runs on
             self.log_error = str(e)
             return

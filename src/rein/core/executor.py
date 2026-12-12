@@ -24,7 +24,7 @@ from rein.core.events import Event, ToolCallFinished, ToolCallReady
 from rein.core.hooks import HookManager
 from rein.core.messages import Block, tool_result_block
 from rein.core.permissions import ApprovalRequest, Decision, PermissionEngine
-from rein.paths import outputs_dir
+from rein.paths import atomic_write, outputs_dir
 from rein.redact import Redactor, describe
 from rein.tools.base import Tool, ToolContext, ToolRegistry, ToolResult, error, format_validation_error
 
@@ -343,7 +343,7 @@ class ToolExecutor:
         try:
             root = self.make_ctx(call_id).root
             path = outputs_dir(root) / f"{name}-{call_id[-10:]}.txt"
-            path.write_text(text, encoding="utf-8")
+            atomic_write(path, text.encode("utf-8"))
             where = f"The full output ({len(text):,} chars) was saved to {path}; page through it with read_file (offset/limit) or grep."
         except OSError:
             where = f"The full output was {len(text):,} chars."

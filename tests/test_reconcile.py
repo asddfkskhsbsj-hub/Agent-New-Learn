@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import time
 from decimal import Decimal
 from pathlib import Path
@@ -563,3 +564,34 @@ async def test_a_decision_is_recorded_applied_and_applied_again(tmp_path: Path) 
     res = await tool.run(args, tool_ctx(root))
     assert "not applied: its rows are not in the files as they were" in str(res.content)
     assert "manual" not in str(res.content).split("Matched")[1].split("\n")[0]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+@pytest.mark.parametrize("link", [".rein", ".rein/reconciliations", ".rein/reconciliations/decisions.jsonl"])
+async def test_reconciliation_never_writes_through_a_link(tmp_path: Path, link: str) -> None:
+    from rein.tools.reconcile import resolve
+
+    bank = "date,reference,amount\n2026-11-20,CHQ 1,40.00\n2026-11-21,CHQ 2,40.00\n"
+    root = _project(
+        tmp_path, {"bank.csv": bank, "ledger.csv": "date,reference,amount\n2026-11-20,INV-1,40.00\n"}
+    )
+    args = ReconcileInput(left="bank.csv", right="ledger.csv")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    if link == ".rein/reconciliations/decisions.jsonl":
+        await Reconcile().run(args, tool_ctx(root))  # a real report first, then the link next to it
+        (path,) = (root / ".rein" / "reconciliations").glob("*.json")
+        report = json.loads(path.read_text())
+        rows = {e["reference"]: e["key"] for e in report["unmatched"]}
+        target = outside / "decisions.jsonl"
+        target.write_text("")
+        (root / link).symlink_to(target)
+        with pytest.raises(OSError, match="is a link"):
+            resolve(root, path.relative_to(root).as_posix(), [rows["CHQ 1"]], [rows["INV-1"]], "by hand")
+        assert target.read_text() == ""  # not appended to
+        return
+    (root / link).parent.mkdir(parents=True, exist_ok=True)
+    (root / link).symlink_to(outside, target_is_directory=True)
+    res = await Reconcile().run(args, tool_ctx(root))
+    assert res.is_error and "is a link" in str(res.content)
+    assert list(outside.iterdir()) == []  # no report, key or .gitignore landed outside

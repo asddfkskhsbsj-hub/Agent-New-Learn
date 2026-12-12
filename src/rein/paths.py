@@ -9,8 +9,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import secrets
 from pathlib import Path
 
 
@@ -35,14 +37,67 @@ def find_project_root(start: Path | None = None) -> Path:
     return start
 
 
+class UnsafePath(OSError):
+    """A path rein writes its state to is a link, or leads out of the project."""
+
+
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)  # (POSIX; on Windows the link check before opening stands alone)
+_BINARY = getattr(os, "O_BINARY", 0)
+
+
+def _not_a_link(p: Path) -> None:
+    isjunction = getattr(os.path, "isjunction", None)  # Windows junctions (Python 3.12+)
+    if p.is_symlink() or (isjunction is not None and isjunction(p)):
+        raise UnsafePath(
+            f"{p} is a link: rein writes its state only into real files and folders of the project"
+        )
+
+
+def state_dir(root: Path, *parts: str) -> Path:
+    """``root/.rein[/parts...]``, created as needed. Every component must be a real folder (a repository can
+    ship a link at ``.rein`` or below it), and the result must resolve inside the resolved project root:
+    UnsafePath otherwise, and nothing is written."""
+    real_root = root.resolve()
+    d = root
+    for name in (".rein", *parts):
+        d = d / name
+        _not_a_link(d)
+        d.mkdir(exist_ok=True)
+        _not_a_link(d)  # (made by someone else between the check and mkdir)
+    if not is_within(d.resolve(), real_root):
+        raise UnsafePath(f"{d} leads out of the project")
+    return d
+
+
+def atomic_write(path: Path, data: bytes, mode: int = 0o644) -> None:
+    """Replace ``path`` with ``data`` through a new temporary file: neither the temporary name nor ``path``
+    is followed if it is a link (os.replace replaces a link itself), so a write can't land elsewhere."""
+    tmp = path.parent / f".{path.name}.{secrets.token_hex(4)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _BINARY, mode)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+def open_for_write(path: Path, *, append: bool = False, mode: int = 0o644) -> int:
+    """A file descriptor to write ``path`` (created if missing), refusing a link at ``path``."""
+    _not_a_link(path)
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC) | _NOFOLLOW | _BINARY
+    return os.open(path, flags, mode)
+
+
 def project_state_dir(root: Path) -> Path:
-    d = root / ".rein"
-    d.mkdir(parents=True, exist_ok=True)
+    d = state_dir(root)
     gi = d / ".gitignore"
-    if not gi.exists():
+    if not gi.exists() and not gi.is_symlink():
         # Machine-written state stays out of version control; config.toml,
         # commands/ and mcp.json are meant to be committed.
-        gi.write_text("knowledge.db*\noutputs/\nconfig.local.toml\npermissions.local.json\n")
+        atomic_write(gi, b"knowledge.db*\noutputs/\nconfig.local.toml\npermissions.local.json\n")
     return d
 
 
@@ -57,9 +112,8 @@ def state_db_path() -> Path:
 
 
 def outputs_dir(root: Path) -> Path:
-    d = project_state_dir(root) / "outputs"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    project_state_dir(root)
+    return state_dir(root, "outputs")
 
 
 def expand_user(raw: str) -> Path | None:

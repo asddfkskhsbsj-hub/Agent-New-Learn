@@ -18,12 +18,12 @@ file that looks secret it asks, and ``read_file(...)`` allow and deny rules appl
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import csv
 import datetime as dt
 import io
 import json
 import logging
+import os
 import re
 import secrets
 from pathlib import Path
@@ -34,7 +34,7 @@ from pydantic import BaseModel, Field
 from rein import reconcile as engine
 from rein import textio
 from rein.core.permissions import Decision, PermissionCheck
-from rein.paths import project_state_dir
+from rein.paths import atomic_write, open_for_write, project_state_dir, state_dir
 from rein.tools.base import Tool, ToolContext, ToolResult, error
 
 log = logging.getLogger(__name__)
@@ -269,11 +269,12 @@ def _shown_path(path: Path, root: Path) -> str:
 
 
 def _reports_dir(root: Path) -> Path:
-    d = project_state_dir(root) / Path(REPORTS).name
-    d.mkdir(parents=True, exist_ok=True)
+    """``.rein/reconciliations``: real folders inside the project (UnsafePath if a link is in the way)."""
+    project_state_dir(root)
+    d = state_dir(root, Path(REPORTS).name)
     ignore = d / ".gitignore"
-    if not ignore.exists():  # the reports hold transaction rows: never committed by accident
-        ignore.write_text("*\n", encoding="utf-8")
+    if not ignore.exists() and not ignore.is_symlink():  # the reports hold transaction rows: never committed
+        atomic_write(ignore, b"*\n")
     return d
 
 
@@ -287,11 +288,7 @@ def _secret(root: Path) -> bytes:
     except FileNotFoundError:
         pass
     key = secrets.token_bytes(32)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_bytes(key)
-    with contextlib.suppress(OSError):
-        tmp.chmod(0o600)
-    tmp.replace(path)
+    atomic_write(path, key, mode=0o600)
     return key
 
 
@@ -302,7 +299,7 @@ def _decisions_path(root: Path) -> Path:
 def load_decisions(root: Path, left_file: str, right_file: str) -> list[engine.Decision]:
     """The decisions recorded for this pair of files, oldest first (a malformed line is skipped, logged)."""
     path = _decisions_path(root)
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         return []
     out = []
     for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
@@ -367,14 +364,12 @@ def resolve(
         "note": note,
         "report": path.relative_to(root.resolve()).as_posix(),
     }
-    decisions = _decisions_path(root)
-    with decisions.open(
-        "a", encoding="utf-8"
-    ) as f:  # first: a later run applies it even if the next step fails
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(updated, indent=1, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    _reports_dir(root)  # (still real folders in the project)
+    # The decision first: a later run applies it even if writing the report fails.
+    fd = open_for_write(_decisions_path(root), append=True)
+    with os.fdopen(fd, "ab") as f:
+        f.write((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
+    atomic_write(path, json.dumps(updated, indent=1, ensure_ascii=False).encode("utf-8"))
     return display(updated, record["report"]), record
 
 
@@ -386,9 +381,7 @@ def _save(root: Path, report: dict[str, Any], args: ReconcileInput) -> Path:
 
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     path = d / f"{stamp}-{secrets.token_hex(2)}-{slug(args.left)}-vs-{slug(args.right)}.json"
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    atomic_write(path, json.dumps(report, indent=1, ensure_ascii=False).encode("utf-8"))
     return path
 
 
@@ -469,9 +462,17 @@ def display(r: dict[str, Any], rel: str) -> dict[str, Any]:
 
 
 def _report_file(root: Path, rel: str) -> Path | None:
-    """``rel`` resolved, when it is a report in ``root``'s reconciliations folder (not a link out of it)."""
-    path = (root / rel).resolve()
-    if path.parent != (root / REPORTS).resolve() or path.suffix != ".json" or not path.is_file():
+    """``rel`` resolved, when it is a report file in ``root``'s reconciliations folder: no link on the way
+    (not ``.rein``, the folder or the file itself), and inside the resolved project root."""
+    real_root = root.resolve()
+    reports = real_root / REPORTS
+    try:
+        path = (root / rel).resolve()
+    except (OSError, RuntimeError):
+        return None
+    if path.parent != reports or path.suffix != ".json" or not path.is_file():
+        return None
+    if any(p.is_symlink() for p in (real_root / ".rein", reports, root / rel)):
         return None
     return path
 

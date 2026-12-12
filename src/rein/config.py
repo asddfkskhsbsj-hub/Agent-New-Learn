@@ -26,7 +26,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from rein import trust
-from rein.paths import project_state_dir, rein_home
+from rein.paths import atomic_write, project_state_dir, rein_home
 
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
 PermissionMode = Literal["default", "accept-edits", "plan", "bypass"]
@@ -417,9 +417,7 @@ def persist_allow_rule(project_root: Path, rule: str) -> None:
         current = {}
     previous = current.get("allow", []) if isinstance(current, dict) else []
     allow = list(dict.fromkeys([*(str(r) for r in previous), rule]))
-    tmp = f.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"allow": allow}, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(f)  # atomic on POSIX and Windows
+    atomic_write(f, (json.dumps({"allow": allow}, indent=2) + "\n").encode("utf-8"))  # (never through a link)
     if was_trusted:
         trust.repin(project_root)  # rein's own write doesn't withdraw the trust the user gave
 

@@ -472,3 +472,34 @@ def test_a_write_that_will_be_refused_is_not_put_to_the_user(tmp_path: Path) -> 
         assert check.decision is Decision.ALLOW  # run() refuses it without side effects
     finally:
         f.chmod(0o644)
+
+
+# ---------------------------------------------------------------------------- rein's own state
+
+
+@POSIX
+def test_state_is_never_written_through_a_link(tmp_path: Path) -> None:
+    from rein.paths import UnsafePath, atomic_write, open_for_write, project_state_dir, state_dir
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / ".rein").symlink_to(outside)  # a repository can ship this
+    with pytest.raises(UnsafePath, match="is a link"):
+        project_state_dir(root)
+    assert list(outside.iterdir()) == []
+
+    (root / ".rein").unlink()
+    (root / ".rein").mkdir()
+    (root / ".rein" / "outputs").symlink_to(outside)
+    with pytest.raises(UnsafePath):
+        state_dir(root, "outputs")
+    victim = outside / "victim.txt"
+    victim.write_text("keep")
+    link = root / ".rein" / "file.txt"
+    link.symlink_to(victim)
+    with pytest.raises(UnsafePath):
+        open_for_write(link, append=True)
+    atomic_write(link, b"new")  # replaces the link itself, never writes through it
+    assert victim.read_text() == "keep" and not link.is_symlink() and link.read_bytes() == b"new"
