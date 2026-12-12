@@ -169,6 +169,7 @@
     );
     api("file", { path: item.path }).then((f) => {
       if (!f) return body.replaceChildren(empty("Could not open it."));
+      if (f.display?.kind === "reconciliation") return body.replaceChildren(R.reconView(f.display));
       if (f.text == null) return body.replaceChildren(empty(f.reason || "Can't show this file."));
       if (/\.(md|markdown)$/i.test(f.path)) {
         const p = h("div", { class: "prose compact" });
@@ -215,15 +216,16 @@
       const data = await api("artifacts");
       if (current !== "artifacts") return;
       const pane = h("div", { class: "split-preview" }, empty("Select an artifact to preview it."));
-      const kinds = { report: ["Report", "accent"], output: ["Saved output", "muted"], file: ["File", ""] };
+      const kinds = { report: ["Report", "accent"], reconciliation: ["Reconciliation", "ok"], output: ["Saved output", "muted"], file: ["File", ""] };
+      const icons = { report: "alert", reconciliation: "list", output: "box", file: "file" };
       const list = (data.items || []).map((a) =>
         h("button", { class: "list-row", type: "button", onclick: (e) => { mark(e.currentTarget); preview(pane, a); } },
-          icon(a.kind === "report" ? "alert" : a.kind === "output" ? "box" : "file"),
+          icon(icons[a.kind] || "file"),
           h("span", { class: "list-main" }, h("span", { class: "list-title" }, basename(a.path)), h("span", { class: "list-sub" }, a.path)),
           badge(...kinds[a.kind]),
           h("span", { class: "list-meta" }, ago(a.modified))));
       view.replaceChildren(frame("Artifacts", [],
-        h("p", { class: "view-note" }, "What rein produced in this project: postmortems, saved long outputs, and the files the agent wrote or edited."),
+        h("p", { class: "view-note" }, "What rein produced in this project: postmortems, reconciliation reports, saved long outputs, and the files the agent wrote or edited."),
         list.length ? h("div", { class: "split" }, h("div", { class: "split-list" }, list), pane) : empty("Nothing yet. Reports, saved outputs and files the agent writes will appear here.")));
     },
 

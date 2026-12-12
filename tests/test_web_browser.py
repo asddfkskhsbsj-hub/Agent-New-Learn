@@ -43,8 +43,9 @@ class Served:
         delay: float = 0.0,
         pack: str | None = None,
         projects: bool = False,
+        model: str | None = None,
     ):
-        self.opts: dict[str, Any] = {"pack": pack, "projects": projects}
+        self.opts: dict[str, Any] = {"pack": pack, "projects": projects, "model": model}
         self.loop = asyncio.new_event_loop()
         started = threading.Event()
         self.error: BaseException | None = None
@@ -68,9 +69,11 @@ class Served:
 
     async def _start(self, project: Path, script: list[Any], turns: int, chunk: int, delay: float) -> None:
         provider = FakeProvider(script, chunk=chunk, delay=delay)
-        overrides = {"pack": self.opts["pack"]} if self.opts["pack"] else None
+        overrides: dict[str, Any] = {"pack": self.opts["pack"]} if self.opts["pack"] else {}
+        if self.opts["model"]:
+            overrides["model"] = {"name": self.opts["model"]}
         self.rt = await Runtime.create(
-            cwd=project, overrides=overrides, provider=provider, persist=True, start_mcp=False
+            cwd=project, overrides=overrides or None, provider=provider, persist=True, start_mcp=False
         )
         session = None
         if turns:
@@ -400,6 +403,67 @@ def test_views_library_artifacts_projects_and_plugins(page: Any, serve: Any, pro
         page.wait_for_selector(f'.pack-card:has-text("{title}")')
     page.click("#new-chat")
     page.wait_for_selector("#chat:not([hidden])")
+
+
+def test_a_reconciliation_shows_its_result_and_comes_back_after_a_reload(
+    page: Any, serve: Any, project: Path
+) -> None:
+    (project / "bank.csv").write_text(
+        "date,reference,amount\n2026-11-02,INV-1,5.00\n2026-11-03,CHQ 1,7.00\n2026-11-04,CHQ 2,7.00\n"
+    )
+    (project / "ledger.csv").write_text(
+        "date,reference,amount\n2026-11-02,INV-1,5.00\n2026-11-03,INV-2,7.00\n"
+    )
+    s = serve(
+        [[tool("reconcile", left="bank.csv", right="ledger.csv")], [text("Two cheques for one line.")]],
+        pack="finance",
+    )
+    page.goto(s.url)
+    send(page, "reconcile")
+    page.wait_for_selector("text=Two cheques for one line.")
+    idle(page)
+    view = page.locator(".thread .recon")
+
+    def section(title: str) -> Any:
+        return view.locator(f".recon-section:has(> summary .recon-title:text-is('{title}'))")
+
+    # What needs a decision is open; the evidence of what matched is a click away.
+    assert section("Needs review").get_attribute("open") is not None
+    assert section("Unmatched").get_attribute("open") is not None
+    assert section("Matched").get_attribute("open") is None
+    page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
+    assert view.locator(".recon-head .badge").inner_text() == "Differences"
+    assert "ties out" in view.locator(".recon-tieout").inner_text()
+    review = section("Needs review").inner_text()
+    assert "Ambiguous" in review and "3, 4" in review  # rows are file lines: the header is line 1
+    page.reload()
+    page.wait_for_selector(".thread .recon", state="attached")  # rebuilt from the saved report
+    page.click('.side-nav [data-view="artifacts"]')
+    page.click('.split-list .list-row:has-text("Reconciliation")')
+    page.wait_for_selector(".split-preview .recon")
+    assert "bank.csv ↔ ledger.csv" in page.inner_text(".split-preview .recon-head")
+
+
+def test_a_call_shows_what_was_redacted_and_where_it_went(page: Any, serve: Any, project: Path) -> None:
+    (project / "note.txt").write_text("Patient: Jane Doe\nAdmitted 2026-11-02 with asthma.\n")
+    s = serve(
+        [[tool("read_file", path="note.txt")], [text("Asthma admission.")]],
+        pack="healthcare",
+        model="ollama/llama3",
+    )
+    page.goto(s.url)
+    send(page, "summarise")
+    page.wait_for_selector("text=Asthma admission.")
+    idle(page)
+    page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
+    note = page.locator(".thread .redaction")
+    assert [b.inner_text() for b in note.locator(".badge").all()] == ["date 1", "name 1"]
+    assert "runs at localhost" in note.inner_text()
+    assert "· redacted" not in page.inner_text(".thread .tool .summary")  # said once, by the note
+    page.reload()
+    page.wait_for_selector(".thread .redaction", state="attached")
+    # Replayed: the counts, not a destination (the chat's model may have changed since).
+    assert page.locator(".thread .redaction-dest").count() == 0
 
 
 def test_settings_save_instructions_memory_and_mode(page: Any, serve: Any, rein_home: Path) -> None:

@@ -279,10 +279,157 @@
     t.sum.querySelector(".state").replaceWith(icon(ev.is_error ? "x" : kindOf(t.name)[0], "state"));
     if (took) t.sum.append(took);
     t.body.querySelector(".progress")?.remove();
-    if (ev.summary) t.body.append(el("div", "summary", ev.summary));
+    const removed = Object.keys(ev.redacted || {}).length > 0;
+    // The redaction note says what the summary's "· redacted ..." suffix says, by kind.
+    const summary = removed ? (ev.summary || "").replace(/ · redacted .*$/, "") : ev.summary;
+    if (summary) t.body.append(el("div", "summary", summary));
+    if (removed) t.body.append(redactionNote(ev.redacted, !ev.replay));
     if (ev.display?.kind === "diff" && ev.display.diff) t.body.append(diffView(ev.display.diff));
+    else if (ev.display?.kind === "reconciliation") t.body.append(reconView(ev.display));
     else if (ev.preview) t.body.append(el("div", "out", ev.preview));
     groupSummary(t.group);
+  }
+
+  // ------------------------------------------------------------------ redaction note
+
+  // Kinds that look for identifiers in free text: what they can't find (a name nothing marks) is the risk.
+  const FREE_TEXT_KINDS = ["name", "address", "date", "zip", "age"];
+
+  // What redaction removed from one result, by kind, and where the result went. `live`: the call ran just
+  // now (a reloaded chat's model may have changed since, so its destination isn't stated).
+  function redactionNote(counts, live) {
+    const box = el("div", "redaction");
+    const kinds = el("div", "redaction-kinds");
+    kinds.append(icon("shield"), el("span", "redaction-label", "Redacted"));
+    for (const [kind, n] of Object.entries(counts)) kinds.append(badge(`${kind} ${n}`, "muted"));
+    box.append(kinds);
+    const dest = live ? S.state?.destination : null;
+    if (dest) {
+      const freeText = (S.state.redaction || []).some((k) => FREE_TEXT_KINDS.includes(k));
+      const risky = freeText && !dest.local;
+      box.append(el("p", `redaction-dest${risky ? " warn" : ""}`,
+        dest.local
+          ? `The model runs at ${dest.host}: this result stayed on your machine or network.`
+          : `Sent to ${dest.host} with these values removed.` +
+            (risky ? " A name that nothing marks as one (a first name in a sentence) is not found." : "")));
+    }
+    return box;
+  }
+
+  // ------------------------------------------------------------------ reconciliation report
+
+  const RECON_STATUS = {
+    reconciled: ["Reconciled", "ok"],
+    differences: ["Differences", "warn"],
+    incomplete: ["Incomplete: rows not read", "danger"],
+  };
+  const REVIEW_KIND = { ambiguous: "Ambiguous", partial: "Partial", duplicate: "Duplicate", currency_mismatch: "Currency" };
+
+  function badge(text, tone) {
+    return el("span", `badge${tone ? ` ${tone}` : ""}`, text);
+  }
+
+  function gridTable(head, rows, numeric) {
+    const wrap = el("div", "table recon-table");
+    const table = el("table");
+    const thead = el("thead");
+    const tr = el("tr");
+    head.forEach((h, i) => tr.append(el("th", numeric.includes(i) ? "num" : null, h)));
+    thead.append(tr);
+    const tbody = el("tbody");
+    for (const r of rows) {
+      const row = el("tr");
+      r.forEach((c, i) => {
+        const td = el("td", numeric.includes(i) ? "num" : null);
+        if (c instanceof Node) td.append(c);
+        else td.textContent = c == null ? "–" : String(c);
+        row.append(td);
+      });
+      tbody.append(row);
+    }
+    table.append(thead, tbody);
+    wrap.append(table);
+    return wrap;
+  }
+
+  function reconSection(title, count, nodes, open) {
+    const d = el("details", "recon-section");
+    d.open = open;
+    const s = el("summary");
+    s.append(icon("chev", "chev"), el("span", "recon-title", title), el("span", "recon-count", String(count)));
+    d.append(s, ...nodes.filter(Boolean));
+    return d;
+  }
+
+  const rowList = (entries) => (entries || []).map((e) => e.row).join(", ");
+  const money = (amount, currency) => `${amount}${currency ? ` ${currency}` : ""}`;
+
+  // A reconciliation's result (display kind "reconciliation", see rein.tools.reconcile): status and
+  // tie-out first, then what needs a decision, then what didn't match, then the evidence of each match.
+  function reconView(d) {
+    const box = el("div", "recon");
+    const src = d.sources || {};
+    const left = src.left?.name || "left";
+    const right = src.right?.name || "right";
+    const sideName = (side) => (side === "left" ? left : right);
+    const c = d.counts || {};
+    const [label, tone] = RECON_STATUS[d.status] || [d.status, ""];
+    const head = el("div", "recon-head");
+    head.append(badge(label, tone), el("span", "recon-sources", `${left} ↔ ${right}`));
+    box.append(head);
+    // The tie-out per currency: the difference of the totals is the difference of what didn't match.
+    for (const t of d.totals || []) {
+      // Balanced means the unmatched rows explain the whole difference; the report states it as a fact.
+      const explained = el("span", "recon-explained", t.balanced ? t.difference : "?");
+      explained.append(t.balanced ? badge("ties out", "ok") : badge("does not tie out", "danger"));
+      const table = gridTable(
+        [t.currency || "", left, right, "Difference"],
+        [["Total", t.left, t.right, t.difference], ["Unmatched", t.unmatched_left, t.unmatched_right, explained]],
+        [1, 2, 3]);
+      table.classList.add("recon-tieout");
+      box.append(table);
+    }
+    const rules = Object.entries(c.by_rule || {});
+    if (rules.length) {
+      const line = el("div", "recon-rules");
+      line.append(el("span", "recon-label", "Matched by"));
+      for (const [rule, n] of rules) line.append(badge(`${rule} ${n}`, "muted"));
+      box.append(line);
+    }
+    const more = (key) => (d.truncated?.[key]
+      ? el("p", "recon-note", `Showing ${(d[key] || []).length} of ${d.truncated[key]}; the report has all of them.`)
+      : null);
+    const rejected = d.rejected || [];
+    if (rejected.length) {
+      box.append(reconSection("Rows not read", c.rejected ?? rejected.length, [
+        gridTable(["File", "Row", "Why"], rejected.map((r) => [sideName(r.side), r.row, r.reason]), [1]), more("rejected")], true));
+    }
+    const review = d.review || [];
+    if (review.length) {
+      box.append(reconSection("Needs review", c.review ?? review.length, [
+        gridTable(["Kind", `${left} rows`, `${right} rows`, "Why"],
+          review.map((r) => [badge(REVIEW_KIND[r.kind] || r.kind, "warn"), rowList(r.left), rowList(r.right), r.detail]), [1, 2]),
+        more("review")], true));
+    }
+    const unmatched = d.unmatched || [];
+    if (unmatched.length) {
+      box.append(reconSection("Unmatched", (c.unmatched_left ?? 0) + (c.unmatched_right ?? 0), [
+        gridTable(["File", "Row", "Date", "Reference", "Amount", ""],
+          unmatched.map((e) => [sideName(e.side), e.row, e.date, e.reference || null, money(e.amount, e.currency),
+            e.category === "charge" ? badge("fee or interest", "muted") : ""]), [1, 4]),
+        more("unmatched")], true));
+    }
+    const matches = d.matches || [];
+    if (matches.length) {
+      box.append(reconSection("Matched", c.matched_groups ?? matches.length, [
+        gridTable(["Rule", `${left} rows`, `${right} rows`, "Amount", "References", "Days apart"],
+          matches.map((m) => [m.rule, rowList(m.left), rowList(m.right), money(m.amount, m.currency),
+            (m.references || []).join(", "), m.days_apart]), [1, 2, 3, 5]),
+        more("matches")], false));
+    }
+    for (const n of d.notes || []) box.append(el("p", "recon-note", n));
+    if (d.report_path) box.append(el("p", "recon-path", d.report_path));
+    return box;
   }
 
   function diffView(diff) {
@@ -968,6 +1115,7 @@
     toast,
     md,
     codeBlock,
+    reconView,
     fmtSecs,
     fmtTokens,
     replayInto,

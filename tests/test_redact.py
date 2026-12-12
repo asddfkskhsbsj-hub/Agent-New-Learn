@@ -416,3 +416,15 @@ def test_a_name_nothing_marks_is_not_found() -> None:
 )
 def test_free_text_edge_cases(text: str, kind: str, expected: str) -> None:
     assert Redactor([kind]).text(text)[0] == expected
+
+
+async def test_each_call_reports_what_it_redacted_by_kind(make_runtime: Any, project: Path) -> None:
+    (project / "note.txt").write_text(NOTE)
+    rt = await make_runtime(
+        [[tool("read_file", path="note.txt")], [text("ok")]], overrides={"pack": "healthcare"}
+    )
+    events = await collect(rt.agent_for(rt.new_session()).run("summarise"))
+    (done,) = [e for e in events if isinstance(e, E.ToolCallFinished)]
+    # the free-text kinds, and the pack's own labelled pattern for "MRN: A1234567"
+    assert done.redacted == {"name": 4, "date": 5, "address": 3, "zip": 2, "age": 2, "mrn": 1}
+    assert "redacted" in done.summary  # the terminal and the audit trail read it from the summary

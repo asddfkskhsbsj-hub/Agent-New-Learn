@@ -233,6 +233,34 @@ code, pre, kbd, .mono { font-family: var(--mono); }
 .tool .fold-body { margin-left: 9px; }
 .out { margin: 4px 0 8px; max-height: 22rem; overflow: auto; padding: 10px 12px; border-radius: var(--r-md); background: var(--sunken); font: 12px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink-2); }
 .summary { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.redaction { display: grid; gap: 4px; margin: 6px 0 8px; }
+.redaction-kinds { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.redaction-kinds svg { width: 14px; height: 14px; }
+.redaction-kinds .badge { height: 20px; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.redaction-dest { margin: 0; color: var(--muted); font-size: 12px; }
+.redaction-dest.warn { color: var(--warn-ink); }
+.recon { display: grid; gap: 10px; margin: 6px 0 10px; }
+.recon-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.recon-sources { color: var(--ink-2); font-weight: 500; }
+.recon-table table { font-size: 12.5px; }
+.recon-table th, .recon-table td { padding: 6px 10px; }
+.recon-table th { font-weight: 500; color: var(--ink-2); }
+.recon-table .num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.recon-table .badge { height: 20px; font-size: 11.5px; }
+.recon-tieout { width: fit-content; max-width: 100%; }
+.recon-tieout td:first-child { color: var(--muted); }
+.recon-explained { display: inline-flex; align-items: center; gap: 8px; }
+.recon-tieout td.num:last-child, .recon-tieout th.num:last-child { padding-left: 20px; }
+.recon-rules { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.recon-label { color: var(--muted); font-size: 12px; }
+.recon-section > summary { display: flex; align-items: center; gap: 6px; width: fit-content; min-height: 28px; padding: 2px 8px 2px 4px; margin-left: -4px; border-radius: var(--r-xs); color: var(--ink-2); font-weight: 500; list-style: none; cursor: pointer; user-select: none; }
+.recon-section > summary::-webkit-details-marker { display: none; }
+.recon-section > summary:hover { background: var(--hover); color: var(--ink); }
+.recon-section[open] > summary .chev { transform: rotate(90deg); }
+.recon-section > .table { margin-top: 4px; }
+.recon-count { color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
+.recon-note { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
+.recon-path { margin: 0; color: var(--muted); font: 11.5px/1.4 var(--mono); overflow-wrap: anywhere; }
 .sub { color: var(--muted); font: 12px/1.6 var(--mono); overflow-wrap: anywhere; }
 .diff { white-space: pre; overflow-wrap: normal; padding: 6px 0; }
 .diff span { display: block; padding: 0 12px; }

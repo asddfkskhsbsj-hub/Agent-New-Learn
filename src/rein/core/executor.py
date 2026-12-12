@@ -238,6 +238,7 @@ class ToolExecutor:
     ) -> Block:
         content = res.content
         redacted = ""
+        counts: Counter[str] = Counter()
         if self.redactor is not None:  # before spilling: the saved full output is redacted too
             if _size(content) > 65_536:  # ~0.4 s/MB: a big result is redacted off the event loop
                 try:
@@ -275,6 +276,7 @@ class ToolExecutor:
                 res.preview,
                 res.display,
                 elapsed,
+                dict(counts.most_common()),
             )
         )
         if audit is not None:

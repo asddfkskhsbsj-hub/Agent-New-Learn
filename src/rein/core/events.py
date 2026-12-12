@@ -77,6 +77,7 @@ class ToolCallFinished(Event):
     preview: str = ""
     display: dict[str, Any] | None = None  # e.g. {"kind": "diff", "diff": "..."}
     seconds: float = 0.0
+    redacted: dict[str, int] = field(default_factory=dict)  # kind -> values removed from this result
 
 
 @dataclass(slots=True)

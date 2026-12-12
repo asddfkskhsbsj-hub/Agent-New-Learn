@@ -139,7 +139,7 @@ class Reconcile(Tool):
             _digest(report, rel),
             summary=f"{report['status']}: {counts['matched_groups']} matched, "
             f"{counts['unmatched_left'] + counts['unmatched_right']} unmatched, {counts['review']} to review",
-            display=_display(report, rel),
+            display=display(report, rel),
         )
 
     @staticmethod
@@ -228,7 +228,7 @@ def _shown_path(path: Path, root: Path) -> str:
 
 
 def _save(root: Path, report: dict[str, Any], args: ReconcileInput) -> Path:
-    d = project_state_dir(root) / "reconciliations"
+    d = project_state_dir(root) / Path(REPORTS).name
     d.mkdir(parents=True, exist_ok=True)
     ignore = d / ".gitignore"
     if not ignore.exists():  # the reports hold transaction rows: never committed by accident
@@ -304,13 +304,36 @@ def _digest(r: dict[str, Any], rel: str) -> str:
     return "\n".join(lines)
 
 
-def _display(r: dict[str, Any], rel: str) -> dict[str, Any]:
-    """The UI's view: the report with each list capped (the saved file has everything)."""
+REPORTS = ".rein/reconciliations"
+
+
+def display(r: dict[str, Any], rel: str) -> dict[str, Any]:
+    """The UI's view (``display`` kind ``reconciliation``): the report with each list capped at
+    _DISPLAYED rows; ``truncated`` names the lists that are longer, with their length."""
     out: dict[str, Any] = {"kind": "reconciliation", "report_path": rel, "truncated": {}}
     for k in ("status", "sources", "counts", "totals", "notes"):
-        out[k] = r[k]
+        out[k] = r.get(k)
     for k in ("matches", "unmatched", "review", "rejected"):
-        out[k] = r[k][:_DISPLAYED]
-        if len(r[k]) > _DISPLAYED:
-            out["truncated"][k] = len(r[k])
+        items = r.get(k) or []
+        out[k] = items[:_DISPLAYED]
+        if len(items) > _DISPLAYED:
+            out["truncated"][k] = len(items)
     return out
+
+
+def saved_display(root: Path, rel: str) -> dict[str, Any] | None:
+    """The view of a saved report (``.rein/reconciliations/*.json`` in ``root``), or None when ``rel`` is
+    not one: the web UI rebuilds a reloaded chat's view and the Artifacts preview from it."""
+    base = (root / REPORTS).resolve()
+    path = (root / rel).resolve()
+    if path.parent != base or path.suffix != ".json" or not path.is_file():
+        return None
+    try:
+        if path.stat().st_size > 8 * MAX_FILE_BYTES:
+            return None
+        r = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(r, dict) or r.get("schema") != engine.SCHEMA:
+        return None
+    return display(r, path.relative_to(root.resolve()).as_posix())

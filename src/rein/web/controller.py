@@ -13,10 +13,13 @@ import contextlib
 import logging
 import re
 import secrets
+from collections import Counter
 from collections.abc import AsyncIterator
 from dataclasses import asdict
 from typing import Any
+from urllib.parse import urlsplit
 
+from rein import residency
 from rein.config import ConfigError
 from rein.core import events as E
 from rein.core.messages import blocks
@@ -172,8 +175,18 @@ class WebController:
                 else None
             ),
             "redaction": self.rt.redactor.names,
+            "destination": self._destination(),
             "incident": _incident_brief(self.session.state.get("incident")),
             "projects": self.bench.projects_state() if self.bench is not None else [],
+        }
+
+    def _destination(self) -> dict[str, Any]:
+        """Where this chat's model runs: the UI states it next to what redaction removed."""
+        where = residency.model_endpoint(self.session.model, self.rt.settings)
+        return {
+            "host": urlsplit(where).hostname or where or "an unknown host",
+            "local": residency.is_local(where),
+            "local_only": residency.local_only(self.rt.pack),
         }
 
     def push_state(self) -> None:
@@ -521,6 +534,7 @@ def transcript_events(
                 if r is not None:
                     text = _result_text(r.get("content"))
                     first = next((ln for ln in text.splitlines() if ln.strip()), "")
+                    shown = _replayed_display(rt, b.get("name"), text)
                     out.append(
                         {
                             "type": "ToolCallFinished",
@@ -528,9 +542,12 @@ def transcript_events(
                             "name": b.get("name"),
                             "is_error": bool(r.get("is_error")),
                             "summary": first[:160] or "done",
-                            "preview": text[:4000],
-                            "display": None,
+                            "preview": "" if shown else text[:4000],
+                            "display": shown,
                             "seconds": 0,
+                            # What the model got carries a marker for each value removed: exact counts.
+                            "redacted": dict(Counter(_MARKER.findall(text)).most_common()),
+                            "replay": True,
                         }
                     )
             elif t == "server_tool_use":
@@ -556,6 +573,19 @@ def _label(rt: Runtime, b: dict[str, Any]) -> str:
         with contextlib.suppress(Exception):
             return tool.label(tool.validate(b.get("input")))
     return f"{b.get('name')}(…)"
+
+
+_MARKER = re.compile(r"\[redacted:([a-z][a-z0-9_-]{0,31})\]")
+_REPORT = re.compile(r"^Report: (\.rein/reconciliations/[^\s/]+\.json)$", re.MULTILINE)
+
+
+def _replayed_display(rt: Runtime, tool: Any, text: str) -> dict[str, Any] | None:
+    """A reloaded chat's reconciliation view, rebuilt from the report the call saved (if it's still there)."""
+    if tool != "reconcile" or (m := _REPORT.search(text)) is None:
+        return None
+    from rein.tools.reconcile import saved_display
+
+    return saved_display(rt.root, m.group(1))
 
 
 def _result_text(content: Any) -> str:
