@@ -715,6 +715,11 @@ DESTRUCTIVE_PUSHES = [
     "xargs git push --force",
     "bash -c 'git push origin main --force'",
     'sh -c "cd repo && git push -f origin main"',
+    # a wrapper rein doesn't know, or a path to git: judged by the git it runs (fails closed)
+    "unknownwrap git push --force origin main",
+    "nohup git push --force origin main",
+    "/usr/bin/git push --force origin main",
+    "eval 'git push --force origin main'",
 ]
 SAFE_PUSHES = [
     "git push origin main",
