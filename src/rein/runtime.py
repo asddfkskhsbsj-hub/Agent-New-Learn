@@ -133,8 +133,9 @@ class Runtime:
         guarded = residency.local_only(pack)
         if guarded and pack is not None:  # before anything opens: a refused run leaves nothing behind
             residency.check_retrieval(pack, settings.rag)
-            if provider is None:
-                residency.check_model(pack, settings.model.name, settings)
+            if provider is None:  # the main model, and a background model you named (its failures are quiet)
+                for model in filter(None, (settings.model.name, settings.model.small_model)):
+                    residency.check_model(pack, model, settings)
         db = Database(state_db_path() if persist else ":memory:")
         if provider is None:
             router = ProviderRouter(settings, creds)

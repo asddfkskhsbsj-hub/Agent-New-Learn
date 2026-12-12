@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import re
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,10 @@ CONSENT = "[packs.healthcare]\nallow_remote = true\n"
         ("https://llm.hospital.internal/v1", False),  # a name: rein can't tell where it is
         ("http://8.8.8.8", False),
         ("http://localhost.evil.com", False),
+        ("http://[2002:808:808::1]", False),  # 6to4: carries 8.8.8.8, though ipaddress calls it private
+        ("http://[::ffff:8.8.8.8]", False),
+        ("http://[::ffff:10.0.0.1]", True),
+        ("http://100.64.0.1", False),  # carrier-grade NAT: not your network
         ("http://127.0.0.1.nip.io", False),
         ("", False),
         (None, False),
@@ -85,6 +90,8 @@ async def test_healthcare_refuses_to_start_on_a_remote_model(project: Path) -> N
         await _runtime(project)
     assert "allow_remote = true" in str(e.value) and "ollama/" in str(e.value)
     assert not (project / ".rein").exists()  # refused before anything was opened or written
+    with pytest.raises(ConfigError, match=re.escape("model gpt-5.4-nano is sent to")):
+        await _runtime(project, model={"name": "ollama/llama3", "small_model": "gpt-5.4-nano"})
 
 
 async def test_switching_to_a_remote_model_mid_session_is_refused(project: Path) -> None:
@@ -102,6 +109,10 @@ async def test_switching_to_a_remote_model_mid_session_is_refused(project: Path)
         assert errors and "gpt-5.4-mini is sent to https://api.openai.com" in errors[0].text
         with pytest.raises(ProviderError):  # background work (titles, memory) asks the same router
             router.backend(rt.small_model("claude-opus-5-5"))
+        # Informational calls on a refused model answer "unknown" and send nothing (/context, /doctor).
+        request = dataclasses.replace(rt.agent_for(rt.new_session()).request(), model="claude-opus-5-5")
+        assert await router.count_tokens(request) is None
+        assert await router.model_info("claude-opus-5-5") is None
         # A switch is refused before the next turn: the terminal's /model and the web UI's picker.
         assert rt.model_refusal("ollama/qwen3") is None
         assert "allow_remote" in (rt.model_refusal("claude-opus-5-5") or "")

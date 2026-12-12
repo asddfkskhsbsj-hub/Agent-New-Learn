@@ -420,3 +420,42 @@ def test_reading_the_files_follows_read_file_rules(tmp_path: Path) -> None:
         )
         is Decision.ALLOW
     )
+
+
+async def test_rows_cite_the_first_line_of_their_record(tmp_path: Path) -> None:
+    bank = (
+        'date,reference,amount,description\n2026-11-02,A,5.00,"a memo\nover two lines"\n2026-11-03,B,7.00,\n'
+    )
+    root = _project(tmp_path, {"bank.csv": bank, "ledger.csv": "date,reference,amount\n2026-11-02,A,5.00"})
+    await Reconcile().run(ReconcileInput(left="bank.csv", right="ledger.csv"), tool_ctx(root))
+    (saved,) = (root / ".rein" / "reconciliations").glob("*.json")
+    report = json.loads(saved.read_text(encoding="utf-8"))
+    assert [e["row"] for e in report["unmatched"]] == [4]  # B starts on line 4; A spans lines 2 and 3
+    assert report["matches"][0]["left"][0]["row"] == 2
+
+
+async def test_a_delimiter_the_header_hides_can_be_named(tmp_path: Path) -> None:
+    pipes = "date|reference, a, b, c|amount\n2026-11-02|A|5.00\n"  # more commas than pipes in the header
+    root = _project(
+        tmp_path, {"bank.csv": pipes, "ledger.csv": "date|reference, a, b, c|amount\n2026-11-02|A|5.00"}
+    )
+    guessed = await Reconcile().run(ReconcileInput(left="bank.csv", right="ledger.csv"), tool_ctx(root))
+    assert guessed.is_error and "no amount column" in str(guessed.content)
+    named = await Reconcile().run(
+        ReconcileInput(left="bank.csv", right="ledger.csv", delimiter="|"), tool_ctx(root)
+    )
+    assert not named.is_error and named.summary is not None and named.summary.startswith("reconciled")
+
+
+async def test_a_report_that_cannot_be_saved_still_gives_the_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rein.tools.reconcile as tool
+
+    def full(*_: Any) -> Path:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(tool, "_save", full)
+    root = _project(tmp_path, {"bank.csv": BANK, "ledger.csv": LEDGER})
+    res = await Reconcile().run(ReconcileInput(left="bank.csv", right="ledger.csv"), tool_ctx(root))
+    assert not res.is_error and "Report: not saved (No space left on device)" in str(res.content)

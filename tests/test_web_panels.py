@@ -495,6 +495,9 @@ def test_only_a_report_in_its_folder_is_shown_as_a_reconciliation(project: Path)
     assert saved_display(project, ".rein/reconciliations/broken.json") is None
     assert saved_display(project, ".rein/reconciliations/../../outside.json") is None
     assert saved_display(project, "outside.json") is None
+    big = reports / "big.json"
+    big.write_text('{"schema": "rein.reconciliation/1", "pad": "' + "x" * (8 << 20) + '"}')
+    assert saved_display(project, ".rein/reconciliations/big.json") is None  # not parsed on the event loop
 
 
 async def test_redaction_counts_and_where_the_model_runs(project: Path) -> None:

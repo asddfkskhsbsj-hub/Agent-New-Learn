@@ -33,6 +33,15 @@ if TYPE_CHECKING:
     from rein.packs import Pack
 
 ANTHROPIC_DEFAULT = "https://api.anthropic.com"
+# Loopback, RFC 1918, link-local, IPv6 unique-local. Not ipaddress's is_private: it counts 2002::/16 (6to4,
+# which embeds any IPv4 address) as private, and its definition changes between Python versions.
+_LOCAL_NETWORKS = tuple(
+    ipaddress.ip_network(n)
+    for n in (
+        *("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"),
+        *("::1/128", "fc00::/7", "fe80::/10"),
+    )
+)
 
 
 def is_local(url: str | None) -> bool:
@@ -43,10 +52,12 @@ def is_local(url: str | None) -> bool:
     if host == "localhost" or host.endswith(".localhost"):
         return True
     try:
-        ip = ipaddress.ip_address(host)
+        ip: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(host)
     except ValueError:
         return False
-    return ip.is_loopback or ip.is_private or ip.is_link_local
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:  # ::ffff:10.0.0.1
+        ip = ip.ipv4_mapped
+    return any(ip in net for net in _LOCAL_NETWORKS)
 
 
 def model_endpoint(model: str, settings: Settings) -> str:

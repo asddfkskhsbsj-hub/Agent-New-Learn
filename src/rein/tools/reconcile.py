@@ -17,6 +17,7 @@ import csv
 import datetime as dt
 import io
 import json
+import logging
 import re
 import secrets
 from pathlib import Path
@@ -30,8 +31,11 @@ from rein.core.permissions import Decision, PermissionCheck
 from rein.paths import project_state_dir
 from rein.tools.base import Tool, ToolContext, ToolResult, error
 
+log = logging.getLogger(__name__)
+
 MAX_FILE_BYTES = 20 << 20
 MAX_ROWS = 200_000
+MAX_SHOWN_REPORT = 8 << 20  # a saved report larger than this isn't rebuilt as a view (a month's is KBs)
 _SHOWN = 40  # rows of each list in the digest for the model
 _DISPLAYED = 200  # rows of each list in the UI's view (the saved report has them all)
 _DELIMITERS = (",", ";", "\t", "|")
@@ -74,6 +78,10 @@ class ReconcileInput(BaseModel):
     period_end: dt.date | None = Field(None, description="Only rows dated on or before this day.")
     default_currency: str = Field(
         "", description="Currency of files without a currency column, e.g. USD.", max_length=8
+    )
+    delimiter: Literal[",", ";", "\t", "|"] | None = Field(
+        None,
+        description="Column separator, when the header doesn't show it (default: guessed from the header).",
     )
 
 
@@ -132,8 +140,11 @@ class Reconcile(Tool):
             raise AssertionError(f"reconciliation does not tie out: {report['totals']}")
         redactor = ctx.services.redactor
         saved, _ = redactor.value(report) if redactor is not None else (report, None)
-        path = _save(ctx.root, saved, args)
-        rel = path.relative_to(ctx.root).as_posix()
+        try:
+            rel = _save(ctx.root, saved, args).relative_to(ctx.root).as_posix()
+        except OSError as e:  # the matching stands; only the file is missing, and the digest says so
+            log.warning("could not save the reconciliation report: %s", e)
+            rel = f"not saved ({e.strerror or e})"
         counts = report["counts"]
         return ToolResult(
             _digest(report, rel),
@@ -153,7 +164,7 @@ class Reconcile(Tool):
         )
         for side, raw, cols, negate in sides:
             path = ctx.resolve(raw)
-            header, rows = _read_table(path)
+            header, rows = _read_table(path, args.delimiter)
             colmap = engine.resolve_columns(header, engine.Columns(**cols.model_dump()) if cols else None)
             fmt = engine.Format(
                 decimals=args.decimals,
@@ -189,8 +200,8 @@ class Reconcile(Tool):
         )
 
 
-def _read_table(path: Path) -> tuple[list[str], list[tuple[int, list[str]]]]:
-    """The header and the (line number, cells) of every later row of a CSV/TSV file."""
+def _read_table(path: Path, delimiter: str | None = None) -> tuple[list[str], list[tuple[int, list[str]]]]:
+    """The header and the (first line number, cells) of every later row of a CSV/TSV file."""
     if not path.is_file():
         raise OSError(f"no such file: {path}" if not path.exists() else f"{path} is not a regular file")
     size = path.stat().st_size
@@ -205,16 +216,19 @@ def _read_table(path: Path) -> tuple[list[str], list[tuple[int, list[str]]]]:
     first = next((line for line in text.splitlines() if line.strip()), "")
     if not first:
         raise engine.ReconcileError(f"{path.name} is empty")
-    delimiter = "\t" if path.suffix.lower() in (".tsv", ".tab") else max(_DELIMITERS, key=first.count)
+    if delimiter is None:
+        delimiter = "\t" if path.suffix.lower() in (".tsv", ".tab") else max(_DELIMITERS, key=first.count)
     reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
     header: list[str] | None = None
     rows: list[tuple[int, list[str]]] = []
+    first_line = 1
     for cells in reader:
+        start, first_line = first_line, reader.line_num + 1  # a quoted cell can span lines: cite the first
         if header is None:
             if any(c.strip() for c in cells):
                 header = cells
             continue
-        rows.append((reader.line_num, cells))
+        rows.append((start, cells))
         if len(rows) > MAX_ROWS:
             raise engine.ReconcileError(f"{path.name} has more than {MAX_ROWS} rows")
     return header or [], rows
@@ -329,7 +343,7 @@ def saved_display(root: Path, rel: str) -> dict[str, Any] | None:
     if path.parent != base or path.suffix != ".json" or not path.is_file():
         return None
     try:
-        if path.stat().st_size > 8 * MAX_FILE_BYTES:
+        if path.stat().st_size > MAX_SHOWN_REPORT:  # parsed on the server's event loop: keep it short
             return None
         r = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
