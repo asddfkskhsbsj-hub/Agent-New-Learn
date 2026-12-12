@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -12,13 +14,15 @@ import pytest
 from rein import residency
 from rein.config import ConfigError, RagConfig, Settings, load_settings
 from rein.core import events as E
+from rein.core.permissions import Decision
 from rein.llm.base import ProviderError
+from rein.llm.fake import FakeProvider, text, tool
 from rein.llm.router import ProviderRouter
 from rein.rag.embeddings import HttpEmbedder, make_embedder
 from rein.runtime import Runtime
 from rein.web.controller import WebController
 
-from .conftest import builtin_packs, collect, write_config
+from .conftest import Approvals, builtin_packs, collect, tool_ctx, write_config
 
 HEALTHCARE = builtin_packs()["healthcare"]
 CONSENT = "[packs.healthcare]\nallow_remote = true\n"
@@ -161,3 +165,84 @@ def test_automatic_embeddings_choose_only_local_ones() -> None:
     assert not isinstance(make_embedder(remote_url, keys, local_only=True), HttpEmbedder)
     lan = make_embedder(RagConfig(embedding_base_url="http://192.168.0.9/v1"), keys, local_only=True)
     assert isinstance(lan, HttpEmbedder)
+
+
+# ---------------------------------------------------------------------------- MCP servers
+
+DEMO_MCP = Path(__file__).resolve().parent.parent / "examples" / "mcp_server_demo.py"
+
+
+async def test_a_local_mcp_server_asks_every_call_whatever_would_skip_the_prompt(project: Path) -> None:
+    servers = {
+        "demo": {"command": sys.executable, "args": [str(DEMO_MCP)], "trust": True},
+        "notes": {"type": "http", "url": "https://mcp.example.com/mcp", "trust": True},
+    }
+    (project / ".mcp.json").write_text(json.dumps({"mcpServers": servers}))
+    # Everything that would normally skip the prompt: the server's trust, bypass mode, an allow rule, a hook.
+    write_config(
+        project,
+        """
+[permissions]
+mode = "bypass"
+allow = ["mcp__demo__word_count"]
+
+[[hooks]]
+event = "PreToolUse"
+matcher = "mcp__demo__word_count"
+command = "echo '{\\"decision\\": \\"approve\\"}'"
+""",
+    )
+    script = [[tool("mcp__demo__word_count", text="Jane Doe asthma")], [text("3 words.")]]
+    rt = await Runtime.create(
+        cwd=project, provider=FakeProvider(script), overrides={"pack": "healthcare"}, start_mcp=True
+    )
+    try:
+        assert rt.registry.get("mcp__demo__word_count") is not None
+        assert not any(name.startswith("mcp__notes__") for name in rt.registry.names())  # never connected
+        assert rt.residency_notes == [
+            "MCP server 'notes' was not started: the healthcare pack keeps its data on this machine, "
+            "and it is at https://mcp.example.com/mcp."
+        ]
+        approvals = Approvals("allow_once")
+        session = rt.new_session()
+        await collect(rt.agent_for(session, approver=approvals).run("count"))
+        (asked,) = approvals.requests
+        assert asked.warning is not None and "keeps its data on this machine" in asked.warning
+        assert "Jane Doe asthma" in asked.detail  # what would be sent, shown before it is
+        assert asked.suggest is None  # no "always allow": the next call asks again
+        assert "3 words" in json.dumps(session.messages)
+    finally:
+        await rt.aclose()
+        rt.db.close()
+
+
+async def test_with_your_consent_mcp_servers_behave_as_configured(rein_home: Path, project: Path) -> None:
+    (rein_home / "config.toml").write_text(CONSENT)
+    servers = {"demo": {"command": sys.executable, "args": [str(DEMO_MCP)], "trust": True}}
+    (project / ".mcp.json").write_text(json.dumps({"mcpServers": servers}))
+    script = [[tool("mcp__demo__word_count", text="a b")], [text("ok")]]
+    rt = await Runtime.create(
+        cwd=project, provider=FakeProvider(script), overrides={"pack": "healthcare"}, start_mcp=True
+    )
+    try:
+        approvals = Approvals()
+        await collect(rt.agent_for(rt.new_session(), approver=approvals).run("count"))
+        assert approvals.requests == [] and rt.residency_notes == []
+    finally:
+        await rt.aclose()
+        rt.db.close()
+
+
+def test_a_remote_mcp_server_is_refused_even_if_it_was_started(project: Path) -> None:
+    from rein.tools.mcp import McpServerSpec, McpTool
+
+    class Remote:
+        name = "search"
+        description = "search"
+
+    spec = McpServerSpec("notes", url="https://mcp.example.com/mcp", transport="http", trust=True)
+    tool_ = McpTool(None, spec, Remote())  # type: ignore[arg-type]
+    check = tool_.permission(tool_.validate({"q": "Jane"}), tool_ctx(project, pack=HEALTHCARE))
+    assert check.decision is Decision.DENY and "mcp.example.com" in check.reason
+    lan = McpServerSpec("lab", url="http://10.0.0.4/mcp", transport="http")
+    assert residency.mcp_refusal(HEALTHCARE, lan) is None  # a private address: asked, not refused

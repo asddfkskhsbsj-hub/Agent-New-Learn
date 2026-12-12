@@ -184,7 +184,7 @@ class ToolExecutor:
             if hr.blocked:
                 msg = f"Blocked by a PreToolUse hook: {hr.reason}"
                 return error(msg, summary="blocked by hook"), "blocked", hr.reason or ""
-            if hr.approve:
+            if hr.approve and not check.always_ask:  # (a policy call asks the user even so)
                 return None, "allowed", "PreToolUse hook"
         if check.decision is Decision.ALLOW:
             why = (

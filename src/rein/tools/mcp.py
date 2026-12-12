@@ -307,14 +307,21 @@ class McpTool(Tool):
         return _AnyInput.model_validate(raw if isinstance(raw, dict) else {})
 
     def permission(self, args: Any, ctx: ToolContext) -> PermissionCheck:
+        from rein import residency
+
+        pack = ctx.services.pack
+        if (refusal := residency.mcp_refusal(pack, self.spec)) is not None:
+            return PermissionCheck(Decision.DENY, reason=refusal)
+        detail = json.dumps(args.model_dump(), ensure_ascii=False, indent=1)[:2000]
+        title = f"MCP tool {self.spec.name} › {self.tool.name}"
+        if (disclosure := residency.mcp_disclosure(pack, self.spec)) is not None:
+            # Each call, whatever the server's trust: no "always allow" is offered.
+            return PermissionCheck(
+                Decision.ASK, title=title, detail=detail, warning=disclosure, always_ask=True
+            )
         if self.spec.trust:
             return PermissionCheck(Decision.ALLOW)
-        return PermissionCheck(
-            Decision.ASK,
-            title=f"MCP tool {self.spec.name} › {self.tool.name}",
-            detail=json.dumps(args.model_dump(), ensure_ascii=False, indent=1)[:2000],
-            suggest=self.name,
-        )
+        return PermissionCheck(Decision.ASK, title=title, detail=detail, suggest=self.name)
 
     def label(self, args: Any) -> str:
         s = json.dumps(args.model_dump(), ensure_ascii=False)

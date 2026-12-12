@@ -104,8 +104,11 @@ request again, so a model switch, a sub-agent or background work can't reach a r
 server named by any other host name counts as remote. Only `[packs.<name>] allow_remote = true` in your own
 `~/.rein/config.toml` lifts this; a project's config that sets `[packs]` is refused, so a repository can't
 send its own notes to a provider. Its free-text redaction (labelled names, dates, street addresses, ZIP
-codes, ages over 89) is a second layer, not the one this rests on. MCP servers and web tools are not
-covered: don't configure remote ones for such a pack.
+codes, ages over 89) is a second layer, not the one this rests on. An MCP server reached by URL that isn't
+local is not started for such a pack. Any other MCP server is a program rein can't see into, so each of its
+calls asks you, showing the input it would send: the server's `trust`, allow rules and earlier grants,
+bypass and accept-edits modes and a hook's approval don't skip that prompt, and it offers no "always
+allow". Hooks you configure receive tool inputs, as always: they are your own code.
 
 The `finance` pack's `reconcile` reads two files under `read_file`'s rules and saves its report, redacted,
 in `.rein/reconciliations/`, which keeps a `.gitignore` of its own so the transaction rows in it are never

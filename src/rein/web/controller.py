@@ -196,6 +196,7 @@ class WebController:
         out = []
         with contextlib.suppress(Exception):  # a broken key store must not keep the page from loading
             out += self.rt.key_warnings(self.session.model)
+        out += self.rt.residency_notes
         if self.rt.ignored_config:
             out.append("Ignoring this project's own rein config until you trust it (`rein trust`).")
         return out

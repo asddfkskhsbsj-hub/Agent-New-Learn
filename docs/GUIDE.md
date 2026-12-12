@@ -306,7 +306,9 @@ runs on a local model: rein refuses to start it, or to switch to a model, embedd
 whose address isn't this machine or a private network (`localhost`, `127.0.0.1`, `10.x`, `192.168.x`,
 ...). Use `--model ollama/<model>` or a `[providers.<name>]` endpoint on such an address. If your agreement
 with a provider covers this data, allow it for the pack in your own `~/.rein/config.toml` (a project's config
-can't):
+can't). Until you do, an MCP server reached by URL that isn't local is not started (rein says so at start),
+and every call to another MCP server asks you, showing what it would send, even for a server marked
+`trust`:
 
 ```toml
 [packs.healthcare]

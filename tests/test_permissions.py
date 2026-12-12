@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from rein.config import Settings, load_settings
-from rein.core.permissions import Decision, PermissionEngine, Rule, _path_matches
+from rein.core.permissions import Decision, PermissionCheck, PermissionEngine, Rule, _path_matches
+from rein.tools.base import Tool
 from rein.tools.fs import (
     EditFile,
     Glob,
@@ -154,3 +156,26 @@ def test_glob_suggests_a_glob_rule(tmp_path: Path) -> None:
         engine.evaluate(Glob(), GlobInput(pattern="*", path=str(other)), tool_ctx(root)).decision
         is Decision.ALLOW
     )
+
+
+def test_a_call_that_must_always_ask_skips_no_prompt_but_deny_still_wins(tmp_path: Path) -> None:
+    class Policy(Tool):
+        name = "policy_tool"
+        description = "d"
+
+        def permission(self, args: Any, ctx: Any) -> PermissionCheck:
+            return PermissionCheck(Decision.ASK, warning="stays here", always_ask=True)
+
+    def decide(mode: str = "default", **perms: Any) -> Decision:
+        engine = PermissionEngine(Settings(permissions=perms), tmp_path, persist=False)
+        engine.mode = mode  # type: ignore[assignment]
+        return engine.evaluate(Policy(), None, tool_ctx(tmp_path)).decision
+
+    assert decide() is Decision.ASK
+    assert (
+        decide(allow=["policy_tool"]) is Decision.ASK
+    )  # an allow rule (or an earlier grant) doesn't skip it
+    assert decide("bypass") is Decision.ASK
+    assert decide("accept-edits") is Decision.ASK
+    assert decide(deny=["policy_tool"]) is Decision.DENY
+    assert decide("plan") is Decision.DENY  # not read-only

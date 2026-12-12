@@ -529,7 +529,11 @@ invariants (§3) intact:
   request (a `ProviderError`, which the agent shows as an error), so a session's model switch, sub-agents,
   titles and compaction can't go around it; `Runtime.model_refusal` lets `/model` and the web picker refuse
   up front. Local means a literal loopback or private address in the URL. Consent is read from rein home's
-  `config.toml` alone; `load_settings` refuses `[packs]` in a project's files.
+  `config.toml` alone; `load_settings` refuses `[packs]` in a project's files. MCP servers at a remote URL
+  are left out of `McpManager` (noted in `Runtime.residency_notes`) and refused by `McpTool.permission`;
+  calls to the others carry `PermissionCheck.always_ask`, which the engine returns as is after deny rules
+  and plan mode (so allow rules, grants, bypass and accept-edits don't apply), the executor doesn't let a
+  `PreToolUse` hook approve, and which offers no "always allow".
 
 The redactor runs in `ToolExecutor._finish`, after a tool has produced its result and before the result
 is spilled to disk or appended, and it covers every derivative: the content the model gets, the preview and

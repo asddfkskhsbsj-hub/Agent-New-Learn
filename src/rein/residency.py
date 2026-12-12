@@ -5,7 +5,10 @@ local-only pack refuses every service that would receive the text and isn't loca
 
 - the model, checked when rein starts and again on every request (``ProviderRouter.guard``), so switching
   models in a session, sub-agents, titles and compaction summaries are covered too;
-- embeddings and the reranker of the knowledge base and memory, checked when rein starts.
+- embeddings and the reranker of the knowledge base and memory, checked when rein starts;
+- MCP servers: one reached by URL that isn't local is not started (and its calls are refused). Any other is
+  a separate program rein can't see into, so each call asks you, showing what it sends, whatever the
+  server's ``trust``, your allow rules, the permission mode or a hook say (``PermissionCheck.always_ask``).
 
 Local means a loopback or private-network address (localhost, 127.0.0.1, 10.x, 192.168.x, fc00::/7, ...)
 written in the URL. A server named by any other host name counts as remote: rein can't tell where it is.
@@ -22,7 +25,7 @@ from __future__ import annotations
 
 import ipaddress
 import tomllib
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import urlsplit
 
 from rein.config import ConfigError, PackConsent, Settings
@@ -109,6 +112,38 @@ def check_model(pack: Pack, model: str, settings: Settings) -> None:
     where = model_endpoint(model, settings)
     if not is_local(where):
         raise ConfigError(_refusal(pack.spec.name, f"model {model}", where))
+
+
+class _McpServer(Protocol):  # rein.tools.mcp.McpServerSpec, without importing the MCP machinery
+    name: str
+    transport: str
+    url: str | None
+    command: str | None
+
+
+def mcp_refusal(pack: Pack | None, server: _McpServer) -> str | None:
+    """Why ``server`` must not be used by this pack (an MCP server at a remote URL), or None."""
+    if not local_only(pack) or server.transport == "stdio" or is_local(server.url):
+        return None
+    assert pack is not None
+    host = urlsplit(server.url or "").hostname or server.url or ""
+    return _refusal(pack.spec.name, f"what the model gives MCP server '{server.name}'", host)
+
+
+def mcp_disclosure(pack: Pack | None, server: _McpServer) -> str | None:
+    """The warning shown with each call to a local MCP server under a local-only pack, or None."""
+    if not local_only(pack):
+        return None
+    assert pack is not None
+    what = (
+        f"the local program {server.command}"
+        if server.transport == "stdio"
+        else f"the service at {server.url}"
+    )
+    return (
+        f"The {pack.spec.name} pack keeps its data on this machine. This sends the input above to MCP server "
+        f"'{server.name}', {what}, which rein can't see into: approve only if you know it keeps the data here."
+    )
 
 
 def check_retrieval(pack: Pack, rag: RagConfig) -> None:

@@ -77,6 +77,8 @@ class Runtime:
     registry: ToolRegistry = field(default_factory=ToolRegistry)
     background: set[asyncio.Task[Any]] = field(default_factory=set)
     ignored_config: list[Path] = field(default_factory=list)  # the project's files, until it is trusted
+    # What the pack's data residency left out (rein.residency), shown at start like ignored_config.
+    residency_notes: list[str] = field(default_factory=list)
     git: str | None = None  # the system prompt's git line, computed once (it runs git)
     pack: Pack | None = None  # the domain pack new sessions use
     redactor: Redactor = field(default_factory=Redactor)  # applied to tool results (empty: off)
@@ -189,6 +191,14 @@ class Runtime:
             )
         if settings.mcp.enabled and start_mcp:
             specs = load_mcp_specs(root, lookup=creds.get, trusted=trusted)
+            for name, spec in [
+                (n, s) for n, s in specs.items() if residency.mcp_refusal(pack, s) is not None
+            ]:
+                del specs[name]  # never connected: its tools aren't offered and nothing is sent to it
+                rt.residency_notes.append(
+                    f"MCP server '{spec.name}' was not started: the {pack.spec.name if pack else ''} pack keeps "
+                    f"its data on this machine, and it is at {spec.url}."
+                )
             if specs:
                 rt.services.mcp = McpManager(specs, settings.mcp, root)
                 await rt.services.mcp.start()

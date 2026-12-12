@@ -351,6 +351,8 @@ class ReinApp:
         )
         for warning in rt.key_warnings(self.session.model):
             self.console.print(Text(f"  ⚠ {warning}", style="warn"))
+        for note in rt.residency_notes:
+            self.console.print(Text(f"  ⚠ {note}", style="warn"))
         if rt.ignored_config:
             names = ", ".join(str(display_path(f, rt.root)) for f in rt.ignored_config)
             self.console.print(
