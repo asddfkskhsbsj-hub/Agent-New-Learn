@@ -531,6 +531,40 @@ def resolve_reconciliation(
     return {"display": shown, "decision": record}
 
 
+def revoke_reconciliation(ctl: WebController, report: str, decision_id: str) -> dict[str, Any]:
+    """You undo a match made by hand; recorded, and in the audit trail as yours."""
+    from rein.reconcile import ReconcileError
+    from rein.tools.reconcile import revoke
+
+    try:
+        shown, record = revoke(ctl.rt.root, report, decision_id)
+    except ReconcileError as e:
+        raise ValueError(str(e)) from None
+    if ctl.rt.audit is not None:
+        ctl.rt.audit.record(
+            ctl.session.id,
+            {
+                "tool": "reconcile",
+                "label": f"undo manual match {decision_id}",
+                "input": record,
+                "decision": "by_user",
+                "reason": "undone by hand in the web UI",
+                "summary": f"match {decision_id} undone",
+            },
+        )
+    return {"display": shown, "decision": record}
+
+
+def reconciliation_full(ctl: WebController, report: str) -> dict[str, Any]:
+    """A saved report's view with every list complete (up to 20,000 rows each)."""
+    from rein.tools.reconcile import full_display
+
+    shown = full_display(ctl.rt.root, report)
+    if shown is None:
+        raise ValueError(f"{report} is not a reconciliation report of this project")
+    return {"display": shown}
+
+
 def memory_delete(ctl: WebController, mid: Any) -> dict[str, Any]:
     mem = ctl.rt.services.memory
     if mem is None or isinstance(mid, bool) or not isinstance(mid, int):

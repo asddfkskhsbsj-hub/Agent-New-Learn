@@ -42,6 +42,7 @@ class ToolExecutor:
         max_result_chars: int = 40_000,
         redactor: Redactor | None = None,
         audit: Callable[[dict[str, Any]], None] | None = None,
+        record_view: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self.tools = tools
         self.permissions = permissions
@@ -50,6 +51,7 @@ class ToolExecutor:
         self.max_result_chars = max_result_chars
         self.redactor = redactor if redactor else None
         self.audit = audit
+        self.record_view = record_view  # (call id, the redacted display): kept for replay (core.views)
         self._approval_lock = asyncio.Lock()
 
     def _safe(self, call: Block) -> bool:
@@ -272,6 +274,11 @@ class ToolExecutor:
             content = self._spill(call_id, name, content)
         elif isinstance(content, list):
             content = self._bound_blocks(call_id, name, content)
+        if res.display is not None and self.record_view is not None:
+            try:
+                self.record_view(call_id, res.display)
+            except Exception:  # (the view is for replay; the call's result stands)
+                log.exception("keeping the view of %s failed", call_id)
         emit(
             ToolCallFinished(
                 call_id,

@@ -463,10 +463,24 @@
     return { node, update };
   }
 
-  function decided(decision) {
+  // A match made by hand: its reason, and Undo (recorded too; later runs then leave the rows open).
+  function decided(decision, report, replace) {
     const cell = el("span", "recon-decided");
     cell.append(document.createTextNode("manual"), el("span", "recon-note", decision.note));
     cell.title = `Decided ${decision.decided_at}`;
+    if (report) {
+      const undo = el("button", "btn outline small recon-undo", "Undo");
+      undo.type = "button";
+      undo.setAttribute("aria-label", `Undo the match: ${decision.note}`);
+      undo.addEventListener("click", async () => {
+        if (!confirm("Undo this match? Its rows go back to the unmatched, and later runs won't match them by this decision.")) return;
+        undo.disabled = true;
+        const r = await api("reconciliation/revoke", { report, id: decision.id });
+        if (r && r.display) { toast("Match undone: recorded."); replace(r.display); }
+        else undo.disabled = false;
+      });
+      cell.append(undo);
+    }
     return cell;
   }
   const money = (amount, currency) => `${amount}${currency ? ` ${currency}` : ""}`;
@@ -503,9 +517,24 @@
       for (const [rule, n] of rules) line.append(badge(`${rule} ${n}`, "muted"));
       box.append(line);
     }
-    const more = (key) => (d.truncated?.[key]
-      ? el("p", "recon-note", `Showing ${(d[key] || []).length} of ${d.truncated[key]}; the report has all of them.`)
-      : null);
+    const saved = Boolean(d.report_path && d.report_path.startsWith(".rein/"));
+    // A list cut at 200 rows (to keep the chat light): the whole report is a click away.
+    const more = (key) => {
+      if (!d.truncated?.[key]) return null;
+      const note = el("p", "recon-note", `Showing ${(d[key] || []).length} of ${d.truncated[key]}.`);
+      if (saved) {
+        const all = el("button", "btn ghost small", "Show all");
+        all.type = "button";
+        all.addEventListener("click", async () => {
+          all.disabled = true;
+          const r = await api("reconciliation/full", { report: d.report_path });
+          if (r && r.display) box.replaceWith(reconView(r.display));
+          else all.disabled = false;
+        });
+        note.append(" ", all);
+      }
+      return note;
+    };
     const rejected = d.rejected || [];
     if (rejected.length) {
       box.append(reconSection("Rows not read", c.rejected ?? rejected.length, [
@@ -543,7 +572,7 @@
     if (matches.length) {
       box.append(reconSection("Matched", c.matched_groups ?? matches.length, [
         gridTable(["Rule", `${left} rows`, `${right} rows`, "Amount", "References", "Days apart"],
-          matches.map((m) => [m.decision ? decided(m.decision) : m.rule, rowList(m.left), rowList(m.right),
+          matches.map((m) => [m.decision ? decided(m.decision, saved ? d.report_path : null, (next) => box.replaceWith(reconView(next))) : m.rule, rowList(m.left), rowList(m.right),
             money(m.amount, m.currency), (m.references || []).join(", "), m.days_apart]), [1, 2, 3, 5]),
         more("matches")], false));
     }

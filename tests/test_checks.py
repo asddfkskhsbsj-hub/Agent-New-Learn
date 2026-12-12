@@ -356,17 +356,19 @@ def _ran(output: str, code: int | None = 0, *, timed_out: bool = False) -> Any:
         ("hanging", None, True, "timed_out"),
     ],
 )
-def test_the_view_is_parsed_from_the_text_the_model_got(
+def test_the_view_holds_the_same_values_as_the_text_the_model_got(
     output: str, code: int | None, timed_out: bool, status: str
 ) -> None:
-    from rein.tools.checks import CheckCommand, check_display, render
+    from rein.tools.checks import CheckCommand, render
 
     res = render(
         CheckCommand("test", "pytest -q", "config"), "pytest -q -x", _ran(output, code, timed_out=timed_out)
     )
     assert isinstance(res.content, str)
     shown = res.display
-    assert shown is not None and shown == check_display(res.content)  # a reloaded chat shows the same
+    assert shown is not None
+    for line in shown["failures"]:  # the same values the model read
+        assert line in res.content
     assert (shown["kind"], shown["check"], shown["status"]) == ("checks", "test", status)
     assert shown["command"] == "pytest -q -x" and shown["seconds"] == 12.3
     if status == "passed":
@@ -380,10 +382,3 @@ def test_the_view_is_parsed_from_the_text_the_model_got(
         assert shown["log"] is not None and ".rein/outputs/x.log" in shown["log"]
     if output.startswith("FAILED t.py::a"):
         assert shown["failures"] == ["FAILED t.py::a - boom"] and "\n\nmore\n\n" in shown["tail"]
-
-
-def test_other_text_is_not_mistaken_for_a_check() -> None:
-    from rein.tools.checks import check_display
-
-    assert check_display("check this out: it passed in 3s") is None
-    assert check_display("Unknown check 'deploy'.") is None

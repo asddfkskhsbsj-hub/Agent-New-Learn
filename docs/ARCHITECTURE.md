@@ -560,7 +560,10 @@ healthcare pack's, with the free-text kinds, about 0.6 s per MB of notes, 0.9 s 
 identifier), so a result over 64 KB is redacted in a worker thread rather than on the event loop. The
 free-text kinds (`name`, `date`, `address`, `zip`, `age`) are several bounded patterns each, merged in text
 order; `ToolCallFinished.redacted` carries a call's counts by kind to the UI, and a replayed chat counts the
-`[redacted:<kind>]` markers in what the model got.
+`[redacted:<kind>]` markers in what the model got. A call's structured view (`ToolResult.display`, after redaction) is kept in
+`tool_views` (`core/views.py`, migration v6), so a reloaded chat shows what the live call showed, never a
+view rebuilt from the text the model got; a reconciliation's view comes from its saved report (with the
+matches made by hand since).
 
 Column rules (`redact.columns`) run before the value detectors. They scan line by line: a line whose cells,
 split at a tab, comma, semicolon or pipe (double quotes respected, at most 4,096 cells, a header of any length), include a header matching

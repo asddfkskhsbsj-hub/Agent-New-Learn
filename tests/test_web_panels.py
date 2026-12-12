@@ -584,6 +584,10 @@ async def test_a_match_by_hand_is_audited_as_yours_and_its_reason_redacted(proje
         audit = panels.audit(ctl)["items"][0]
         assert audit["tool"] == "reconcile" and audit["decision"] == "by_user"
         assert audit["label"] == "manual match [2] = [2]"
+        undone = panels.revoke_reconciliation(ctl, item["path"], out["decision"]["id"])
+        assert undone["display"]["counts"]["by_rule"] == {}
+        last = panels.audit(ctl)["items"][0]
+        assert last["decision"] == "by_user" and last["label"] == f"undo manual match {out['decision']['id']}"
     finally:
         await rt.aclose()
         rt.db.close()

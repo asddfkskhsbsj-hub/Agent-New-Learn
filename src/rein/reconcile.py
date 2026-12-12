@@ -783,8 +783,8 @@ def report(
                     0 if m.rule == "reversal" else sum(e.amount for e in m.left),
                     places((m.left or m.right)[0].currency),
                 ),
-                "left": [_row(e, places) for e in m.left],
-                "right": [_row(e, places) for e in m.right],
+                "left": [_row(e, places, keys if m.decision else None) for e in m.left],
+                "right": [_row(e, places, keys if m.decision else None) for e in m.right],
                 "references": sorted({e.reference for e in m.left + m.right if e.reference}),
                 "days_apart": _days_apart(m),
                 **({"decision": _decision(m.decision)} if m.decision else {}),
@@ -854,7 +854,7 @@ def apply_decision(report: dict[str, Any], decision: Decision) -> dict[str, Any]
     dates = [dt.date.fromisoformat(r["date"]) for s in SIDES for r in rows[s] if r.get("date")]
 
     def bare(r: dict[str, Any]) -> dict[str, Any]:
-        return {k: v for k, v in r.items() if k not in ("side", "currency", "category", "key")}
+        return {k: v for k, v in r.items() if k not in ("side", "currency", "category")}  # (key kept: undo)
 
     out["matches"] = [
         *report["matches"],
@@ -869,6 +869,18 @@ def apply_decision(report: dict[str, Any], decision: Decision) -> dict[str, Any]
             "decision": _decision(decision),
         },
     ]
+    return _recount(report, out, currency)
+
+
+def _sum_text(rows: Sequence[dict[str, Any]]) -> str:
+    amounts = [Decimal(r["amount"]) for r in rows]
+    places = max((-a.as_tuple().exponent for a in amounts), default=0)  # type: ignore[operator]
+    return f"{sum(amounts, Decimal(0)):.{places}f}"
+
+
+def _recount(report: dict[str, Any], out: dict[str, Any], currency: str) -> dict[str, Any]:
+    """``out`` (``report`` with matches and unmatched rows changed) with ``currency``'s tie-out, the counts
+    and the status recomputed from its rows."""
     totals = []
     for t in report["totals"]:
         if t["currency"] != currency:
@@ -890,15 +902,16 @@ def apply_decision(report: dict[str, Any], decision: Decision) -> dict[str, Any]
             }
         )
     out["totals"] = totals
-    by_rule = dict(report["counts"].get("by_rule") or {})
-    by_rule["manual"] = by_rule.get("manual", 0) + 1
+    by_rule: dict[str, int] = defaultdict(int)
+    for m in out["matches"]:
+        by_rule[m["rule"]] += 1
     out["counts"] = {
         **report["counts"],
         "matched_groups": len(out["matches"]),
         "by_rule": dict(sorted(by_rule.items())),
         "unmatched_left": sum(r["side"] == "left" for r in out["unmatched"]),
         "unmatched_right": sum(r["side"] == "right" for r in out["unmatched"]),
-        "review": len(review),
+        "review": len(out.get("review") or []),
     }
     out["status"] = (
         "incomplete" if report.get("rejected") else "differences" if out["unmatched"] else "reconciled"
@@ -906,7 +919,21 @@ def apply_decision(report: dict[str, Any], decision: Decision) -> dict[str, Any]
     return out
 
 
-def _sum_text(rows: Sequence[dict[str, Any]]) -> str:
-    amounts = [Decimal(r["amount"]) for r in rows]
-    places = max((-a.as_tuple().exponent for a in amounts), default=0)  # type: ignore[operator]
-    return f"{sum(amounts, Decimal(0)):.{places}f}"
+def revoke_decision(report: dict[str, Any], decision_id: str) -> dict[str, Any]:
+    """``report`` with the manual match of ``decision_id`` undone: its rows back among the unmatched, the
+    tie-out, counts and status recomputed. (Review items come back with the next run.) ReconcileError when
+    the report has no such match, or its rows can't be identified."""
+    found = [m for m in report.get("matches") or [] if (m.get("decision") or {}).get("id") == decision_id]
+    if not found:
+        raise ReconcileError(f"no match by hand {decision_id!r} in this report")
+    m = found[0]
+    rows = [{**r, "side": side, "currency": m.get("currency") or ""} for side in SIDES for r in m[side]]
+    if any(not r.get("key") for r in rows):
+        raise ReconcileError("this match's rows can't be identified; reconcile the files again first")
+    for r in rows:
+        if _CHARGE.search(f"{r.get('reference') or ''} {r.get('description') or ''}"):
+            r["category"] = "charge"
+    out = dict(report)
+    out["matches"] = [x for x in report["matches"] if x is not m]
+    out["unmatched"] = sorted([*report["unmatched"], *rows], key=lambda r: (r["side"], r["row"]))
+    return _recount(report, out, m.get("currency") or "")

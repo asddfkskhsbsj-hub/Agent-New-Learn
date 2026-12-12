@@ -18,6 +18,7 @@ file that looks secret it asks, and ``read_file(...)`` allow and deny rules appl
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import csv
 import datetime as dt
 import io
@@ -302,11 +303,19 @@ def load_decisions(root: Path, left_file: str, right_file: str) -> list[engine.D
     if path.is_symlink() or not path.is_file():
         return []
     out = []
-    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    revoked: set[str] = set()
+    lines = path.read_text(encoding="utf-8").splitlines()
+    for line in lines:  # undone decisions first: a revocation is a later line about an earlier one
+        with contextlib.suppress(ValueError, AttributeError):
+            if (rid := json.loads(line).get("revokes")) is not None:
+                revoked.add(str(rid))
+    for n, line in enumerate(lines, 1):
         if not line.strip():
             continue
         try:
             d = json.loads(line)
+            if "revokes" in d or str(d["id"]) in revoked:
+                continue
             if d["left_file"] != left_file or d["right_file"] != right_file:
                 continue
             out.append(
@@ -371,6 +380,46 @@ def resolve(
         f.write((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
     atomic_write(path, json.dumps(updated, indent=1, ensure_ascii=False).encode("utf-8"))
     return display(updated, record["report"]), record
+
+
+def revoke(root: Path, rel: str, decision_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Undo a match made by hand in the saved report ``rel``: recorded (so later runs don't apply it again)
+    and applied to the report. Returns the report's new view and the record."""
+    path = _report_file(root, rel)
+    if path is None:
+        raise engine.ReconcileError(f"{rel} is not a reconciliation report of this project")
+    report = json.loads(path.read_text(encoding="utf-8"))
+    updated = engine.revoke_decision(report, decision_id)  # raises when there's no such match
+    record = {
+        "revokes": decision_id,
+        "decided_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+        "left_file": report["sources"]["left"]["file"],
+        "right_file": report["sources"]["right"]["file"],
+        "report": path.relative_to(root.resolve()).as_posix(),
+    }
+    _reports_dir(root)
+    fd = open_for_write(_decisions_path(root), append=True)
+    with os.fdopen(fd, "ab") as f:
+        f.write((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
+    atomic_write(path, json.dumps(updated, indent=1, ensure_ascii=False).encode("utf-8"))
+    return display(updated, record["report"]), record
+
+
+MAX_FULL = 20_000  # rows of each list the "show all" view sends (the report file has every one)
+
+
+def full_display(root: Path, rel: str) -> dict[str, Any] | None:
+    """The view of a saved report with each list up to MAX_FULL rows (``saved_display`` caps at 200)."""
+    path = _report_file(root, rel)
+    if path is None:
+        return None
+    try:
+        r = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(r, dict) or r.get("schema") != engine.SCHEMA:
+        return None
+    return display(r, path.relative_to(root.resolve()).as_posix(), cap=MAX_FULL)
 
 
 def _save(root: Path, report: dict[str, Any], args: ReconcileInput) -> Path:
@@ -447,16 +496,17 @@ def _digest(r: dict[str, Any], rel: str) -> str:
 REPORTS = ".rein/reconciliations"
 
 
-def display(r: dict[str, Any], rel: str) -> dict[str, Any]:
+def display(r: dict[str, Any], rel: str, cap: int = 0) -> dict[str, Any]:
     """The UI's view (``display`` kind ``reconciliation``): the report with each list capped at
-    _DISPLAYED rows; ``truncated`` names the lists that are longer, with their length."""
+    limit rows; ``truncated`` names the lists that are longer, with their length."""
+    limit = cap or _DISPLAYED
     out: dict[str, Any] = {"kind": "reconciliation", "report_path": rel, "truncated": {}}
     for k in ("status", "sources", "counts", "totals", "notes"):
         out[k] = r.get(k)
     for k in ("matches", "unmatched", "review", "rejected"):
         items = r.get(k) or []
-        out[k] = items[:_DISPLAYED]
-        if len(items) > _DISPLAYED:
+        out[k] = items[:limit]
+        if len(items) > limit:
             out["truncated"][k] = len(items)
     return out
 

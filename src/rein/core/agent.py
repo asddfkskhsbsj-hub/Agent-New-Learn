@@ -67,6 +67,7 @@ from rein.core.messages import (
 )
 from rein.core.permissions import ApprovalRequest, ApprovalResponse, PermissionEngine
 from rein.core.session import LEASE_TTL_S, Session, SessionConflict, SessionStore
+from rein.core.views import ToolViews
 from rein.llm.base import ContextOverflowError, ModelRequest, ModelResponse, Provider, ProviderError
 from rein.models import get_model, normalize_effort
 from rein.redact import Redactor
@@ -151,6 +152,7 @@ class Agent:
         purpose: str = "main",
         redactor: Redactor | None = None,
         audit: AuditLog | None = None,
+        views: ToolViews | None = None,
     ) -> None:
         self.settings = settings
         self.provider = provider
@@ -194,6 +196,9 @@ class Agent:
             max_result_chars=settings.context.tool_result_max_chars,
             redactor=redactor,
             audit=(lambda entry: audit.record(session.id, entry)) if audit is not None else None,
+            record_view=(lambda call_id, d: views.save(session.id, call_id, d))
+            if views is not None
+            else None,
         )
 
     # ------------------------------------------------------------------ setup

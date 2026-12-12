@@ -468,6 +468,8 @@ def transcript_events(
     ``start`` should be a turn start, so that no tool call is cut off from its result."""
     out: list[dict[str, Any]] = []
     results: dict[str, dict[str, Any]] = {}
+    store = getattr(rt, "views", None)
+    views = store.for_session(session.id) if store is not None else {}
     end = len(session.messages) if upto is None else upto
     msgs, kinds = session.messages[start:end], session.kinds[start:end]
     for m in msgs:  # tool results first, so each call can be shown with its outcome
@@ -537,7 +539,7 @@ def transcript_events(
                 if r is not None:
                     text = _result_text(r.get("content"))
                     first = next((ln for ln in text.splitlines() if ln.strip()), "")
-                    shown = _replayed_display(rt, b.get("name"), text)
+                    shown = _replayed_display(rt, b.get("name"), text, views.get(tid))
                     out.append(
                         {
                             "type": "ToolCallFinished",
@@ -582,18 +584,16 @@ _MARKER = re.compile(r"\[redacted:([a-z][a-z0-9_-]{0,31})\]")
 _REPORT = re.compile(r"^Report: (\.rein/reconciliations/[^\s/]+\.json)$", re.MULTILINE)
 
 
-def _replayed_display(rt: Runtime, tool: Any, text: str) -> dict[str, Any] | None:
-    """A reloaded chat's structured view of a call: a check's result parsed from its text by the parser that
-    made the live view, a reconciliation from the report it saved (if that's still there)."""
-    if tool == "run_checks":
-        from rein.tools.checks import check_display
-
-        return check_display(text)
+def _replayed_display(
+    rt: Runtime, tool: Any, text: str, kept: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """A reloaded chat's structured view of a call: the view kept when it ran (core.views); for a
+    reconciliation, its saved report as it is now (with the matches made by hand since), if still there."""
     if tool != "reconcile" or (m := _REPORT.search(text)) is None:
-        return None
+        return kept
     from rein.tools.reconcile import saved_display
 
-    return saved_display(rt.root, m.group(1))
+    return saved_display(rt.root, m.group(1)) or kept
 
 
 def _result_text(content: Any) -> str:

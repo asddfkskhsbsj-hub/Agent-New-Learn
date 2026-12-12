@@ -482,6 +482,39 @@ def test_rows_the_rules_left_open_can_be_matched_by_hand(page: Any, serve: Any, 
     assert "Cheque 1 paid INV-6001" in updated.locator(".recon-decided").inner_text()
 
 
+def test_a_match_by_hand_can_be_undone_and_a_long_list_shown_whole(
+    page: Any, serve: Any, project: Path
+) -> None:
+    rows = "".join(f"2026-11-01,B{i},{i}.00\n" for i in range(1, 251))
+    (project / "bank.csv").write_text("date,reference,amount\n2026-11-20,CHQ 1,40.00\n" + rows)
+    # INV-6001 a week later: no rule pairs it with CHQ 1 by itself
+    (project / "ledger.csv").write_text("date,reference,amount\n2026-11-28,INV-6001,40.00\n")
+    s = serve(
+        [[tool("reconcile", left="bank.csv", right="ledger.csv")], [text("Many open rows.")]], pack="finance"
+    )
+    page.goto(s.url)
+    send(page, "reconcile")
+    page.wait_for_selector("text=Many open rows.")
+    idle(page)
+    page.on("dialog", lambda d: d.accept())
+    checkboxes = "() => document.querySelectorAll('.thread .recon .recon-table input[type=checkbox]').length"
+    page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
+    assert page.evaluate(checkboxes) == 200  # 252 open rows, the first 200 in the chat
+    page.locator(".thread .recon").get_by_role("button", name="Show all").click()
+    page.wait_for_function(f"() => ({checkboxes})() === 252")
+    page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
+    view = page.locator(".thread .recon")
+    view.get_by_label("Choose bank.csv row 2", exact=True).check()
+    view.get_by_label("Choose ledger.csv row 2", exact=True).check()
+    view.get_by_label("Reason for the match").fill("Cheque 1 paid INV-6001")
+    view.locator(".recon-resolve button").click()
+    page.wait_for_selector(".thread .recon .recon-undo", state="attached")
+    page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
+    page.locator(".thread .recon .recon-undo").click()
+    page.wait_for_function("() => !document.querySelector('.thread .recon .recon-undo')")
+    assert page.locator(".thread .recon .recon-decided").count() == 0  # undone: no match by hand left
+
+
 def test_a_call_shows_what_was_redacted_and_where_it_went(page: Any, serve: Any, project: Path) -> None:
     (project / "note.txt").write_text("Patient: Jane Doe\nAdmitted 2026-11-02 with asthma.\n")
     s = serve(

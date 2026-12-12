@@ -275,6 +275,8 @@ code, pre, kbd, .mono { font-family: var(--mono); }
 .recon-reason { flex: 1 1 16rem; height: 32px; }
 .recon-decided { display: grid; gap: 2px; }
 .recon-decided .recon-note { margin: 0; }
+.recon-undo { justify-self: start; height: 24px; margin-top: 2px; padding: 0 8px; font-size: 12px; }
+.recon-note .btn { height: 24px; padding: 0 8px; font-size: 12px; vertical-align: baseline; }
 .sub { color: var(--muted); font: 12px/1.6 var(--mono); overflow-wrap: anywhere; }
 .diff { white-space: pre; overflow-wrap: normal; padding: 6px 0; }
 .diff span { display: block; padding: 0 12px; }

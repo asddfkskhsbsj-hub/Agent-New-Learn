@@ -29,6 +29,7 @@ from rein.core.prompts import (
     git_summary,
 )
 from rein.core.session import Session, SessionConflict, SessionNotFound, SessionStore
+from rein.core.views import ToolViews
 from rein.credentials import Credentials, git_ignores
 from rein.llm import anthropic_provider
 from rein.llm.anthropic_provider import server_tool_definitions
@@ -83,6 +84,7 @@ class Runtime:
     pack: Pack | None = None  # the domain pack new sessions use
     redactor: Redactor = field(default_factory=Redactor)  # applied to tool results (empty: off)
     audit: AuditLog | None = None
+    views: ToolViews | None = None  # each tool call's structured view, for replay
     _extracting: set[str] = field(default_factory=set)  # sessions with a memory extraction in flight
 
     @classmethod
@@ -165,6 +167,7 @@ class Runtime:
         )
         rt.services.redactor = rt.redactor if rt.redactor else None
         rt.audit = AuditLog(db, str(root))
+        rt.views = ToolViews(db)
         rt.ignored_config = [] if trusted else trust.project_files(root)
         rt.git = await asyncio.to_thread(git_summary, root)  # (git can be slow: not on the event loop)
         embedder = rt.embedder = make_embedder(settings.rag, creds.get, local_only=guarded)
@@ -410,6 +413,7 @@ class Runtime:
             on_compacted=lambda summary: self._spawn(self._save_episode(session, summary)),
             redactor=self.redactor or None,
             audit=self.audit,
+            views=self.views,
         )
 
     def _hooks(self, hooks: list[Any], session_id: str) -> HookManager:
@@ -477,6 +481,7 @@ class Runtime:
             purpose="subagent",
             redactor=self.redactor or None,
             audit=self.audit,
+            views=self.views,
         )
 
     # ------------------------------------------------------------------ background work

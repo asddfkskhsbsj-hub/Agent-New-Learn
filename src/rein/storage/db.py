@@ -144,6 +144,17 @@ MIGRATIONS: list[str] = [
        AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = memories.source_session);
     UPDATE memories SET scope = 'quarantine' WHERE scope = 'user' AND source_session IS NOT NULL;
     """,
+    # v6: the structured view (``display``) of each tool call, as the UI showed it live, so a reloaded chat
+    # shows the same without rebuilding it from the text the model got.
+    """
+    CREATE TABLE tool_views (
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        call_id TEXT NOT NULL,
+        display_json TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        PRIMARY KEY (session_id, call_id)
+    );
+    """,
 ]
 
 

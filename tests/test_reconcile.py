@@ -595,3 +595,45 @@ async def test_reconciliation_never_writes_through_a_link(tmp_path: Path, link: 
     res = await Reconcile().run(args, tool_ctx(root))
     assert res.is_error and "is a link" in str(res.content)
     assert list(outside.iterdir()) == []  # no report, key or .gitignore landed outside
+
+
+async def test_a_match_by_hand_can_be_undone_and_stays_undone(tmp_path: Path) -> None:
+    from rein.tools.reconcile import load_decisions, resolve, revoke
+
+    bank = "date,reference,amount\n2026-11-20,CHQ 1,40.00\n2026-11-21,CHQ 2,40.00\n"
+    root = _project(
+        tmp_path, {"bank.csv": bank, "ledger.csv": "date,reference,amount\n2026-11-20,INV-1,40.00\n"}
+    )
+    args = ReconcileInput(left="bank.csv", right="ledger.csv")
+    await Reconcile().run(args, tool_ctx(root))
+    (path,) = (root / ".rein" / "reconciliations").glob("*.json")
+    rel = path.relative_to(root).as_posix()
+    rows = {e["reference"]: e["key"] for e in json.loads(path.read_text())["unmatched"]}
+    _, record = resolve(root, rel, [rows["CHQ 1"]], [rows["INV-1"]], "cheque 1 paid it")
+    with pytest.raises(engine.ReconcileError, match="no match by hand"):
+        revoke(root, rel, "nope")
+    shown, undone = revoke(root, rel, record["id"])
+    assert undone["revokes"] == record["id"]
+    assert shown["counts"]["by_rule"] == {} and shown["counts"]["unmatched_left"] == 2
+    assert {e["reference"] for e in shown["unmatched"]} == {"CHQ 1", "CHQ 2", "INV-1"}
+    assert all(t["balanced"] for t in shown["totals"])
+    assert load_decisions(root, "bank.csv", "ledger.csv") == []  # later runs don't apply it again
+    res = await Reconcile().run(args, tool_ctx(root))
+    assert "manual" not in str(res.content)
+
+
+async def test_every_row_of_a_long_list_is_reachable(tmp_path: Path) -> None:
+    from rein.tools.reconcile import full_display, saved_display
+
+    bank = "date,reference,amount\n" + "".join(f"2026-11-01,B{i},{i}.00\n" for i in range(1, 251))
+    root = _project(tmp_path, {"bank.csv": bank, "ledger.csv": "date,reference,amount\n2026-11-01,X,0.50\n"})
+    await Reconcile().run(ReconcileInput(left="bank.csv", right="ledger.csv"), tool_ctx(root))
+    (path,) = (root / ".rein" / "reconciliations").glob("*.json")
+    rel = path.relative_to(root).as_posix()
+    capped = saved_display(root, rel)
+    assert (
+        capped is not None and len(capped["unmatched"]) == 200 and capped["truncated"] == {"unmatched": 251}
+    )
+    whole = full_display(root, rel)
+    assert whole is not None and len(whole["unmatched"]) == 251 and whole["truncated"] == {}
+    assert full_display(root, "bank.csv") is None
