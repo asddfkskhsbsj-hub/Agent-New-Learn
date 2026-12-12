@@ -27,8 +27,10 @@ import logging
 import os
 import re
 import secrets
+import threading
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import IO, Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -42,7 +44,7 @@ log = logging.getLogger(__name__)
 
 MAX_FILE_BYTES = 20 << 20
 MAX_ROWS = 200_000
-MAX_SHOWN_REPORT = 8 << 20  # a saved report larger than this isn't rebuilt as a view (a month's is KBs)
+MAX_SHOWN_REPORT = 8 << 20  # largest report in another layout than _encode's that is parsed for a view
 _SHOWN = 40  # rows of each list in the digest for the model
 _DISPLAYED = 200  # rows of each list in the UI's view (the saved report has them all)
 _DELIMITERS = (",", ";", "\t", "|")
@@ -378,7 +380,7 @@ def resolve(
     fd = open_for_write(_decisions_path(root), append=True)
     with os.fdopen(fd, "ab") as f:
         f.write((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
-    atomic_write(path, json.dumps(updated, indent=1, ensure_ascii=False).encode("utf-8"))
+    atomic_write(path, _encode(updated))
     return display(updated, record["report"]), record
 
 
@@ -401,25 +403,158 @@ def revoke(root: Path, rel: str, decision_id: str) -> tuple[dict[str, Any], dict
     fd = open_for_write(_decisions_path(root), append=True)
     with os.fdopen(fd, "ab") as f:
         f.write((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
-    atomic_write(path, json.dumps(updated, indent=1, ensure_ascii=False).encode("utf-8"))
+    atomic_write(path, _encode(updated))
     return display(updated, record["report"]), record
 
 
-MAX_FULL = 20_000  # rows of each list the "show all" view sends (the report file has every one)
+PAGE_MAX = 500  # rows of one list in one page request
+LISTS = ("matches", "unmatched", "review", "rejected")
+_STEP = 1000  # rows between two checkpoints of a report's index
 
 
-def full_display(root: Path, rel: str) -> dict[str, Any] | None:
-    """The view of a saved report with each list up to MAX_FULL rows (``saved_display`` caps at 200)."""
-    path = _report_file(root, rel)
-    if path is None:
+def _encode(report: dict[str, Any]) -> bytes:
+    """A report as JSON with each row of a list on a line of its own: still plain JSON for any reader, and a
+    page or a view is read by seeking to its rows (``_read``), never by parsing the file (a 200,000-row
+    report is about 90 MB, 2.6 s and 250 MB parsed)."""
+    lines = ["{"]
+    items = list(report.items())
+    for i, (k, v) in enumerate(items):
+        end = "," if i < len(items) - 1 else ""
+        key = json.dumps(k, ensure_ascii=False)
+        if k in LISTS and isinstance(v, list):
+            lines.append(f" {key}: [")
+            if v:
+                lines.append(",\n".join(f"  {json.dumps(e, ensure_ascii=False)}" for e in v))
+            lines.append(f" ]{end}")
+        else:
+            lines.append(f" {key}: {json.dumps(v, ensure_ascii=False)}{end}")
+    lines.append("}")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+@dataclass(frozen=True)
+class _Index:
+    """Where a report's rows are: its fields without the lists, and per list its length and the byte
+    offset of rows 0, _STEP, 2 * _STEP, ... (a 400,000-row list: 400 numbers)."""
+
+    head: dict[str, Any]
+    lists: dict[str, tuple[int, tuple[int, ...]]]
+
+
+_indexes: dict[Path, tuple[tuple[int, int, int], _Index]] = {}  # path -> (inode, mtime_ns, size), index
+_indexes_lock = threading.Lock()
+
+
+def _scan(f: IO[bytes]) -> _Index | None:
+    """The index of a report in ``_encode``'s layout, in one pass that parses no row; None for a file in
+    any other layout (or not a report)."""
+    f.seek(0)
+    if f.readline() != b"{\n":
         return None
+    head: dict[str, Any] = {}
+    lists: dict[str, tuple[int, tuple[int, ...]]] = {}
+    pos = 2
+    while line := f.readline():
+        pos += len(line)
+        if line == b"}\n":
+            break
+        field = line.rstrip(b"\n").removesuffix(b",")
+        if not field.endswith(b": ["):  # a field: its whole value is on this line
+            try:
+                head.update(json.loads(b"{" + field + b"}"))
+            except ValueError:
+                return None
+            continue
+        name = json.loads(field[:-3])
+        if name not in LISTS or name in lists:
+            return None
+        count, marks = 0, []
+        while not (row := f.readline()).startswith(b" ]"):
+            if not row.startswith(b"  {"):
+                return None  # (also the end of the file)
+            if count % _STEP == 0:
+                marks.append(pos)
+            count += 1
+            pos += len(row)
+        pos += len(row)
+        lists[name] = (count, tuple(marks))
+    else:
+        return None  # no closing brace: cut short
+    if f.read(1) or head.get("schema") != engine.SCHEMA:
+        return None
+    return _Index(head, lists)
+
+
+def _read_rows(f: IO[bytes], idx: _Index, name: str, offset: int, limit: int) -> list[dict[str, Any]]:
+    total, marks = idx.lists.get(name, (0, ()))
+    if offset >= total:
+        return []
+    f.seek(marks[offset // _STEP])
+    for _ in range(offset % _STEP):
+        f.readline()
+    return [
+        json.loads(f.readline().rstrip(b"\n").removesuffix(b",")) for _ in range(min(limit, total - offset))
+    ]
+
+
+Lists = dict[str, tuple[int, int, list[dict[str, Any]]]]  # name -> (length, offset, those rows)
+
+
+def _read(path: Path, wanted: dict[str, tuple[int, int]]) -> tuple[dict[str, Any], Lists] | None:
+    """A saved report's fields, and per list named in ``wanted`` (offset, limit) its length and those rows
+    (the offset clamped to the last row); None when ``path`` isn't a report. Memory and time are bounded by
+    the rows asked for (after one indexing pass per version of the file); one open file throughout, so a
+    report replaced meanwhile can't mix two versions."""
+
+    def clamp(o: int, total: int) -> int:
+        return max(0, min(o, total - 1)) if total else 0
+
     try:
-        r = json.loads(path.read_text(encoding="utf-8"))
+        with path.open("rb") as f:
+            st = os.fstat(f.fileno())
+            version = (st.st_ino, st.st_mtime_ns, st.st_size)
+            with _indexes_lock:
+                hit = _indexes.get(path)
+            idx = hit[1] if hit is not None and hit[0] == version else _scan(f)
+            if idx is not None:
+                with _indexes_lock:
+                    if path not in _indexes and len(_indexes) >= 16:
+                        _indexes.pop(next(iter(_indexes)))
+                    _indexes[path] = (version, idx)
+                out: Lists = {}
+                for k, (o, n) in wanted.items():
+                    total = idx.lists.get(k, (0, ()))[0]
+                    o = clamp(o, total)
+                    out[k] = (total, o, _read_rows(f, idx, k, o, n))
+                return idx.head, out
+            if st.st_size > MAX_SHOWN_REPORT:  # another layout (written by hand?), too large to parse here
+                return None
+            f.seek(0)
+            r = json.loads(f.read())
     except (OSError, ValueError):
         return None
     if not isinstance(r, dict) or r.get("schema") != engine.SCHEMA:
         return None
-    return display(r, path.relative_to(root.resolve()).as_posix(), cap=MAX_FULL)
+    out = {}
+    for k, (o, n) in wanted.items():
+        items = r.get(k) or []
+        o = clamp(o, len(items))
+        out[k] = (len(items), o, items[o : o + n])
+    return {k: v for k, v in r.items() if k not in LISTS}, out
+
+
+def page(root: Path, rel: str, name: str, offset: int, limit: int = 200) -> dict[str, Any] | None:
+    """Rows ``offset`` to ``offset + limit`` (at most PAGE_MAX) of one list of a saved report, in the order
+    the report lists them, with the list's length: every row is reachable, a bounded page at a time. None
+    when ``rel`` isn't a report of this project."""
+    if name not in LISTS:
+        raise engine.ReconcileError(f"no list {name!r} (lists: {', '.join(LISTS)})")
+    path = _report_file(root, rel)
+    got = _read(path, {name: (offset, max(1, min(limit, PAGE_MAX)))}) if path is not None else None
+    if got is None:
+        return None
+    total, offset, rows = got[1][name]
+    return {"list": name, "offset": offset, "total": total, "rows": rows}
 
 
 def _save(root: Path, report: dict[str, Any], args: ReconcileInput) -> Path:
@@ -430,7 +565,7 @@ def _save(root: Path, report: dict[str, Any], args: ReconcileInput) -> Path:
 
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     path = d / f"{stamp}-{secrets.token_hex(2)}-{slug(args.left)}-vs-{slug(args.right)}.json"
-    atomic_write(path, json.dumps(report, indent=1, ensure_ascii=False).encode("utf-8"))
+    atomic_write(path, _encode(report))
     return path
 
 
@@ -496,18 +631,23 @@ def _digest(r: dict[str, Any], rel: str) -> str:
 REPORTS = ".rein/reconciliations"
 
 
-def display(r: dict[str, Any], rel: str, cap: int = 0) -> dict[str, Any]:
-    """The UI's view (``display`` kind ``reconciliation``): the report with each list capped at
-    limit rows; ``truncated`` names the lists that are longer, with their length."""
-    limit = cap or _DISPLAYED
+def display(r: dict[str, Any], rel: str) -> dict[str, Any]:
+    """The UI's view (``display`` kind ``reconciliation``) of a report in memory: see ``_view``."""
+    lists = {k: (len(r.get(k) or []), 0, (r.get(k) or [])[:_DISPLAYED]) for k in LISTS}
+    return _view(r, lists, rel)
+
+
+def _view(head: dict[str, Any], lists: Lists, rel: str) -> dict[str, Any]:
+    """The report's fields with each list's first _DISPLAYED rows; ``truncated`` names the lists that are
+    longer, with their length (the rest: ``page``)."""
     out: dict[str, Any] = {"kind": "reconciliation", "report_path": rel, "truncated": {}}
     for k in ("status", "sources", "counts", "totals", "notes"):
-        out[k] = r.get(k)
-    for k in ("matches", "unmatched", "review", "rejected"):
-        items = r.get(k) or []
-        out[k] = items[:limit]
-        if len(items) > limit:
-            out["truncated"][k] = len(items)
+        out[k] = head.get(k)
+    for k in LISTS:
+        total, _, rows = lists[k]
+        out[k] = rows
+        if total > len(rows):
+            out["truncated"][k] = total
     return out
 
 
@@ -529,16 +669,10 @@ def _report_file(root: Path, rel: str) -> Path | None:
 
 def saved_display(root: Path, rel: str) -> dict[str, Any] | None:
     """The view of a saved report (``.rein/reconciliations/*.json`` in ``root``), or None when ``rel`` is
-    not one: the web UI rebuilds a reloaded chat's view and the Artifacts preview from it."""
+    not one: the web UI rebuilds a reloaded chat's view and the Artifacts preview from it. It reads only
+    the rows it shows (``_read``), so a report of any size is shown without stalling the server."""
     path = _report_file(root, rel)
-    if path is None:
+    got = _read(path, {k: (0, _DISPLAYED) for k in LISTS}) if path is not None else None
+    if got is None or path is None:
         return None
-    try:
-        if path.stat().st_size > MAX_SHOWN_REPORT:  # parsed on the server's event loop: keep it short
-            return None
-        r = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(r, dict) or r.get("schema") != engine.SCHEMA:
-        return None
-    return display(r, path.relative_to(root.resolve()).as_posix())
+    return _view(got[0], got[1], path.relative_to(root.resolve()).as_posix())

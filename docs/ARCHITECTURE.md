@@ -523,7 +523,13 @@ invariants (§3) intact:
   person's match (`reconcile.Decision`) names rows by `row_keys` (an HMAC of a row's side and content, and
   its position among identical rows), is checked by `decision_problem` when it is made (the web endpoint
   `reconciliation/resolve`, `tools.reconcile.resolve`, which applies it to the saved report with
-  `apply_decision`) and again when a later run applies it before the rules;
+  `apply_decision`) and again when a later run applies it before the rules. The report is written by
+  `_encode`: plain JSON with each row of a list on a line of its own, so a view (`saved_display`: 200 rows a
+  list) and a page (`reconciliation/page`, `tools.reconcile.page`: the report's order, at most `PAGE_MAX` =
+  500 rows) read only their rows, seeking from an index (`_scan`: one pass, a byte offset every 1,000 rows,
+  kept per inode, modification time and size). The largest report (200,000 rows a side, about 90 MB) is
+  indexed in under 0.1 s and paged in a few milliseconds in under 1 MB, where parsing it takes 2.6 s and
+  250 MB. Only a match or an undo by hand parses and rewrites the whole report;
 - its permission rules are merged into the configured ones (deny still wins). Rules match command
   prefixes, so a pack's deny list (ops refuses common spellings of `mkfs`, `reboot` and `kubectl delete
   namespace`) is best-effort, not a sandbox;

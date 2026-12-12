@@ -482,12 +482,11 @@ def test_rows_the_rules_left_open_can_be_matched_by_hand(page: Any, serve: Any, 
     assert "Cheque 1 paid INV-6001" in updated.locator(".recon-decided").inner_text()
 
 
-def test_a_match_by_hand_can_be_undone_and_a_long_list_shown_whole(
-    page: Any, serve: Any, project: Path
-) -> None:
+def test_a_long_list_is_paged_and_a_match_by_hand_can_be_undone(page: Any, serve: Any, project: Path) -> None:
     rows = "".join(f"2026-11-01,B{i},{i}.00\n" for i in range(1, 251))
-    (project / "bank.csv").write_text("date,reference,amount\n2026-11-20,CHQ 1,40.00\n" + rows)
-    # INV-6001 a week later: no rule pairs it with CHQ 1 by itself
+    # CHQ 1 is dated first, so it sorts onto page 1; INV-6001, on the ledger side, is the very last row.
+    # Four weeks apart: no rule pairs them by itself.
+    (project / "bank.csv").write_text("date,reference,amount\n2026-10-31,CHQ 1,40.00\n" + rows)
     (project / "ledger.csv").write_text("date,reference,amount\n2026-11-28,INV-6001,40.00\n")
     s = serve(
         [[tool("reconcile", left="bank.csv", right="ledger.csv")], [text("Many open rows.")]], pack="finance"
@@ -499,13 +498,16 @@ def test_a_match_by_hand_can_be_undone_and_a_long_list_shown_whole(
     page.on("dialog", lambda d: d.accept())
     checkboxes = "() => document.querySelectorAll('.thread .recon .recon-table input[type=checkbox]').length"
     page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
-    assert page.evaluate(checkboxes) == 200  # 252 open rows, the first 200 in the chat
-    page.locator(".thread .recon").get_by_role("button", name="Show all").click()
-    page.wait_for_function(f"() => ({checkboxes})() === 252")
-    page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
+    assert page.evaluate(checkboxes) == 200  # 252 open rows, the first page of 200 in the chat
     view = page.locator(".thread .recon")
-    view.get_by_label("Choose bank.csv row 2", exact=True).check()
-    view.get_by_label("Choose ledger.csv row 2", exact=True).check()
+    pager = view.locator(".recon-pager")
+    assert "Rows 1–200 of 252" in pager.inner_text()
+    view.get_by_label("Choose bank.csv row 2", exact=True).check()  # chosen on the first page
+    pager.get_by_role("button", name="Last").click()
+    page.wait_for_function(f"() => ({checkboxes})() === 52")
+    assert "Rows 201–252 of 252" in pager.inner_text()
+    view.get_by_label("Choose ledger.csv row 2", exact=True).check()  # the last row, on the last page
+    assert "1 row, 40.00 · ledger.csv: 1 row, 40.00" in view.locator(".recon-resolve-state").inner_text()
     view.get_by_label("Reason for the match").fill("Cheque 1 paid INV-6001")
     view.locator(".recon-resolve button").click()
     page.wait_for_selector(".thread .recon .recon-undo", state="attached")

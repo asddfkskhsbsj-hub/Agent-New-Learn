@@ -555,14 +555,20 @@ def revoke_reconciliation(ctl: WebController, report: str, decision_id: str) -> 
     return {"display": shown, "decision": record}
 
 
-def reconciliation_full(ctl: WebController, report: str) -> dict[str, Any]:
-    """A saved report's view with every list complete (up to 20,000 rows each)."""
-    from rein.tools.reconcile import full_display
+def reconciliation_page(
+    ctl: WebController, report: str, name: str, offset: int, limit: int
+) -> dict[str, Any]:
+    """One page of one list of a saved report (rein.tools.reconcile.page)."""
+    from rein.reconcile import ReconcileError
+    from rein.tools.reconcile import page
 
-    shown = full_display(ctl.rt.root, report)
-    if shown is None:
+    try:
+        got = page(ctl.rt.root, report, name, offset, limit)
+    except ReconcileError as e:
+        raise ValueError(str(e)) from None
+    if got is None:
         raise ValueError(f"{report} is not a reconciliation report of this project")
-    return {"display": shown}
+    return got
 
 
 def memory_delete(ctl: WebController, mid: Any) -> dict[str, Any]:

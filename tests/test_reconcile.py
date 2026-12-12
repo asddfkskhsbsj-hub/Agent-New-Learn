@@ -622,18 +622,133 @@ async def test_a_match_by_hand_can_be_undone_and_stays_undone(tmp_path: Path) ->
     assert "manual" not in str(res.content)
 
 
-async def test_every_row_of_a_long_list_is_reachable(tmp_path: Path) -> None:
-    from rein.tools.reconcile import full_display, saved_display
+async def test_every_row_of_a_long_list_is_reachable_a_page_at_a_time(tmp_path: Path) -> None:
+    from rein.tools.reconcile import PAGE_MAX, page, saved_display
 
-    bank = "date,reference,amount\n" + "".join(f"2026-11-01,B{i},{i}.00\n" for i in range(1, 251))
+    n = 25_000  # beyond any one response, well within the 200,000-row input limit
+    bank = "date,reference,amount\n" + "".join(f"2026-11-01,B{i},{i}.00\n" for i in range(1, n + 1))
     root = _project(tmp_path, {"bank.csv": bank, "ledger.csv": "date,reference,amount\n2026-11-01,X,0.50\n"})
     await Reconcile().run(ReconcileInput(left="bank.csv", right="ledger.csv"), tool_ctx(root))
     (path,) = (root / ".rein" / "reconciliations").glob("*.json")
     rel = path.relative_to(root).as_posix()
     capped = saved_display(root, rel)
     assert (
-        capped is not None and len(capped["unmatched"]) == 200 and capped["truncated"] == {"unmatched": 251}
+        capped is not None and len(capped["unmatched"]) == 200 and capped["truncated"] == {"unmatched": n + 1}
     )
-    whole = full_display(root, rel)
-    assert whole is not None and len(whole["unmatched"]) == 251 and whole["truncated"] == {}
-    assert full_display(root, "bank.csv") is None
+    last = page(root, rel, "unmatched", n + 1 - 200, 200)
+    assert last is not None and last["total"] == n + 1 and len(last["rows"]) == 200
+    assert last["rows"][-1]["reference"] == "X"  # the very last row (the ledger's, after the bank's)
+    big = page(root, rel, "unmatched", 0, 10**6)
+    assert big is not None and len(big["rows"]) == PAGE_MAX  # a bounded page, whatever is asked
+    beyond = page(root, rel, "unmatched", 10**9)
+    assert beyond is not None and beyond["rows"] and beyond["offset"] == n  # clamped to the last row
+    with pytest.raises(engine.ReconcileError, match="no list"):
+        page(root, rel, "secrets_of_the_universe", 0)
+    assert page(root, "bank.csv", "unmatched", 0) is None
+
+
+def test_a_saved_report_is_plain_json_with_a_row_a_line() -> None:
+    from rein.tools import reconcile as tool
+
+    rows = [
+        {
+            "side": "left",
+            "row": 2,
+            "description": "line one\nline two \u2028 caf\u00e9 \u4f1a\u8ba1",
+            "key": "a",
+        },
+        {"side": "left", "row": 3, "description": '", "x": [', "key": "b"},  # (text that looks like layout)
+    ]
+    report = {"schema": engine.SCHEMA, "status": "open", "notes": ["a: ["], "unmatched": rows, "matches": []}
+    raw = tool._encode(report)
+    assert json.loads(raw) == report  # any JSON reader reads it as it was
+    lines = raw.decode().split("\n")  # (not splitlines(): it also splits at U+2028, as readline doesn't)
+    assert lines[4:8] == [
+        ' "unmatched": [',
+        f"  {json.dumps(rows[0], ensure_ascii=False)},",
+        f"  {json.dumps(rows[1], ensure_ascii=False)}",
+        " ],",
+    ]
+    import io
+
+    idx = tool._scan(io.BytesIO(raw))
+    assert idx is not None and idx.lists == {
+        "unmatched": (2, (idx.lists["unmatched"][1][0],)),
+        "matches": (0, ()),
+    }
+    assert idx.head == {"schema": engine.SCHEMA, "status": "open", "notes": ["a: ["]}
+    assert tool._read_rows(io.BytesIO(raw), idx, "unmatched", 1, 5) == rows[1:]
+    for cut in (raw[:-2], raw[: raw.index(b"  {") + 5], raw + b"{}"):  # cut short, or more after the end
+        assert tool._scan(io.BytesIO(cut)) is None
+
+
+async def test_a_page_or_a_view_never_parses_the_whole_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rein.tools import reconcile as tool
+
+    n = 25_000
+    bank = "date,reference,amount\n" + "".join(f"2026-11-01,B{i},{i}.00\n" for i in range(1, n + 1))
+    root = _project(tmp_path, {"bank.csv": bank, "ledger.csv": "date,reference,amount\n2026-11-01,X,0.50\n"})
+    await Reconcile().run(ReconcileInput(left="bank.csv", right="ledger.csv"), tool_ctx(root))
+    (path,) = (root / ".rein" / "reconciliations").glob("*.json")
+    rel = path.relative_to(root).as_posix()
+    assert path.stat().st_size > 2_000_000
+    parsed: list[int] = []
+    real = json.loads
+    monkeypatch.setattr(tool.json, "loads", lambda b, *a, **k: parsed.append(len(b)) or real(b, *a, **k))
+    monkeypatch.setattr(tool, "MAX_SHOWN_REPORT", 1)  # (applies only to another layout)
+    tool._indexes.clear()
+    shown = tool.saved_display(root, rel)
+    assert shown is not None and len(shown["unmatched"]) == 200 and shown["truncated"] == {"unmatched": n + 1}
+    last = tool.page(root, rel, "unmatched", n, 1)
+    assert last is not None and last["rows"][0]["reference"] == "X"
+    assert parsed and max(parsed) < 2_000  # a row or a field at a time, never the file
+
+
+async def test_a_page_follows_the_report_after_a_match_by_hand(tmp_path: Path) -> None:
+    from rein.tools.reconcile import _indexes, page, resolve, revoke
+
+    root = _project(
+        tmp_path,
+        {
+            "bank.csv": "date,reference,amount\n2026-10-31,CHQ 1,40.00\n2026-11-01,B1,1.00\n",
+            "ledger.csv": "date,reference,amount\n2026-11-28,INV-6001,40.00\n",
+        },
+    )
+    await Reconcile().run(ReconcileInput(left="bank.csv", right="ledger.csv"), tool_ctx(root))
+    (path,) = (root / ".rein" / "reconciliations").glob("*.json")
+    rel = path.relative_to(root).as_posix()
+    before = page(root, rel, "unmatched", 0)
+    assert before is not None and before["total"] == 3 and path in _indexes  # indexed once, kept
+    chq, inv = (r["key"] for r in before["rows"] if r["reference"] in ("CHQ 1", "INV-6001"))
+    _, record = resolve(root, rel, [chq], [inv], "cheque 1 paid INV-6001")
+    after = page(root, rel, "unmatched", 0)
+    assert after is not None and [r["reference"] for r in after["rows"]] == ["B1"]  # not the old index
+    matches = page(root, rel, "matches", 0)
+    assert matches is not None and matches["total"] == 1
+    revoke(root, rel, record["id"])
+    again = page(root, rel, "unmatched", 0)
+    assert again is not None and again["total"] == 3
+
+
+async def test_a_report_in_another_layout_is_still_read_when_small(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rein.tools import reconcile as tool
+
+    root = _project(
+        tmp_path,
+        {"bank.csv": "date,reference,amount\n2026-11-01,B1,1.00\n", "ledger.csv": "date,reference,amount\n"},
+    )
+    await Reconcile().run(ReconcileInput(left="bank.csv", right="ledger.csv"), tool_ctx(root))
+    (path,) = (root / ".rein" / "reconciliations").glob("*.json")
+    rel = path.relative_to(root).as_posix()
+    path.write_text(
+        json.dumps(json.loads(path.read_text()), indent=1)
+    )  # pretty-printed, by hand or an editor
+    got = tool.page(root, rel, "unmatched", 0)
+    assert got is not None and got["total"] == 1 and got["rows"][0]["reference"] == "B1"
+    assert tool.saved_display(root, rel) is not None
+    monkeypatch.setattr(tool, "MAX_SHOWN_REPORT", 10)
+    assert tool.page(root, rel, "unmatched", 0) is None  # too large to parse whole: not read

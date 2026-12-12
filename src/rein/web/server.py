@@ -295,8 +295,10 @@ class WebServer:
                 )
             elif name == "reconciliation/revoke":
                 return panels.revoke_reconciliation(c, text("report", 1000), text("id", 64))
-            elif name == "reconciliation/full":
-                return panels.reconciliation_full(c, text("report", 1000))
+            elif name == "reconciliation/page":
+                return panels.reconciliation_page(
+                    c, text("report", 1000), text("list", 16), number("offset", 0), number("limit", 200)
+                )
             elif name == "memory/delete":
                 return panels.memory_delete(c, data.get("id"))
             elif name == "instructions/save":

@@ -311,7 +311,8 @@ amount, your reason, when) and in the audit trail as yours, the report's tie-out
 and every later run of the same two files applies it again (before the rules), as long as its rows are still
 there as they were; one that no longer fits is reported, not forced. The model can't make such a decision.
 Undo, next to a match made by hand, puts its rows back and is recorded too, so later runs leave them open. A
-list longer than 200 rows shows its first 200 in the chat, and all of them (up to 20,000) with Show all.
+list longer than 200 rows shows 200 at a time, with First, Previous, Next and Last under it, so every row of a
+saved report can be reached; rows you tick stay ticked when you change pages.
 
 **The healthcare pack.** No pattern can tell that "Jane" in "Jane was admitted" is a patient, so this pack
 runs on this machine: rein refuses to start it, or to switch to a model, embedding service or reranker,

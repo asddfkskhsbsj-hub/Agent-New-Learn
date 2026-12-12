@@ -394,6 +394,7 @@
   }
 
   const rowList = (entries) => (entries || []).map((e) => e.row).join(", ");
+  const PAGE = 200; // rows per page of a long reconciliation list (the chat gets the first page)
 
   // An amount string ("-1,234.5" is never one: the report writes "-1234.50") in minor units, exactly.
   function minor(amount, places) {
@@ -520,34 +521,68 @@
       box.append(line);
     }
     const saved = Boolean(d.report_path && d.report_path.startsWith(".rein/"));
-    // A list cut at 200 rows (to keep the chat light): the whole report is a click away.
-    const more = (key) => {
-      if (!d.truncated?.[key]) return null;
-      const note = el("p", "recon-note", `Showing ${(d[key] || []).length} of ${d.truncated[key]}.`);
-      if (saved) {
-        const all = el("button", "btn ghost small", "Show all");
-        all.type = "button";
-        all.addEventListener("click", async () => {
-          all.disabled = true;
-          const r = await api("reconciliation/full", { report: d.report_path });
-          if (r && r.display) box.replaceWith(reconView(r.display));
-          else all.disabled = false;
-        });
-        note.append(" ", all);
+    // A list longer than a page (the chat gets the first 200 rows): every row stays reachable, a page at a
+    // time, from the saved report. makeTable builds the table for a page's rows.
+    const paged = (key, makeTable) => {
+      const total = d.truncated?.[key];
+      const first = makeTable(d[key] || []);
+      if (!total) return [first];
+      if (!saved) {
+        const n = (d[key] || []).length;
+        return [first, el("p", "recon-note", `Showing the first ${n} of ${total}: the report wasn't saved, so the rest can't be shown.`)];
       }
-      return note;
+      const holder = el("div", "recon-paged");
+      holder.append(first);
+      const nav = el("div", "recon-pager");
+      nav.setAttribute("role", "group");
+      nav.setAttribute("aria-label", "Pages");
+      const where = el("span", "recon-note");
+      where.setAttribute("aria-live", "polite");
+      let offset = 0;
+      let length = total; // (the latest a page reported: the report can change meanwhile)
+      let asked = 0; // the newest request: an older answer that arrives later is dropped
+      const size = PAGE;
+      const go = async (to) => {
+        const mine = ++asked;
+        for (const b of nav.querySelectorAll("button")) b.disabled = true;
+        const r = await api("reconciliation/page", { report: d.report_path, list: key, offset: to, limit: size });
+        if (mine !== asked) return;
+        if (r && r.rows) {
+          offset = r.offset;
+          holder.firstChild.replaceWith(makeTable(r.rows));
+          update(r.total, r.rows.length);
+        } else update(length, holder.querySelectorAll("tbody tr").length);
+      };
+      const step = (label, target) => {
+        const b = el("button", "btn ghost small", label);
+        b.type = "button";
+        b.addEventListener("click", () => go(target()));
+        return b;
+      };
+      const firstB = step("First", () => 0);
+      const prevB = step("Previous", () => Math.max(0, offset - size));
+      const nextB = step("Next", () => offset + size);
+      const lastB = step("Last", () => Math.floor((length - 1) / size) * size);
+      const update = (n, shown) => {
+        length = n;
+        where.textContent = `Rows ${(offset + 1).toLocaleString()}–${(offset + shown).toLocaleString()} of ${n.toLocaleString()}`;
+        firstB.disabled = prevB.disabled = offset === 0;
+        nextB.disabled = lastB.disabled = offset + shown >= n;
+      };
+      nav.append(where, firstB, prevB, nextB, lastB);
+      update(total, (d[key] || []).length);
+      return [holder, nav];
     };
     const rejected = d.rejected || [];
     if (rejected.length) {
-      box.append(reconSection("Rows not read", c.rejected ?? rejected.length, [
-        gridTable(["File", "Row", "Why"], rejected.map((r) => [sideName(r.side), r.row, r.reason]), [1]), more("rejected")], true));
+      box.append(reconSection("Rows not read", c.rejected ?? rejected.length, paged("rejected", (rows) =>
+        gridTable(["File", "Row", "Why"], rows.map((r) => [sideName(r.side), r.row, r.reason]), [1])), true));
     }
     const review = d.review || [];
     if (review.length) {
-      box.append(reconSection("Needs review", c.review ?? review.length, [
+      box.append(reconSection("Needs review", c.review ?? review.length, paged("review", (rows) =>
         gridTable(["Kind", `${left} rows`, `${right} rows`, "Why"],
-          review.map((r) => [badge(REVIEW_KIND[r.kind] || r.kind, "warn"), rowList(r.left), rowList(r.right), r.detail]), [1, 2]),
-        more("review")], true));
+          rows.map((r) => [badge(REVIEW_KIND[r.kind] || r.kind, "warn"), rowList(r.left), rowList(r.right), r.detail]), [1, 2])), true));
     }
     const unmatched = d.unmatched || [];
     if (unmatched.length) {
@@ -559,24 +594,25 @@
         if (!e.key) return "";
         const box_ = el("input");
         box_.type = "checkbox";
+        box_.checked = picked.has(e.key);  // (a choice made on another page is kept)
         box_.setAttribute("aria-label", `Choose ${sideName(e.side)} row ${e.row}`);
         box_.addEventListener("change", () => { box_.checked ? picked.set(e.key, e) : picked.delete(e.key); bar.update(); });
         return box_;
       };
       box.append(reconSection("Unmatched", (c.unmatched_left ?? 0) + (c.unmatched_right ?? 0), [
-        gridTable([...(resolvable ? [""] : []), "File", "Row", "Date", "Reference", "Amount", ""],
-          unmatched.map((e) => [...(resolvable ? [pick(e)] : []), sideName(e.side), e.row, e.date, e.reference || null,
-            money(e.amount, e.currency), e.category === "charge" ? badge("fee or interest", "muted") : ""]),
-          resolvable ? [2, 5] : [1, 4]),
-        more("unmatched"), bar?.node], true));
+        ...paged("unmatched", (rows) =>
+          gridTable([...(resolvable ? [""] : []), "File", "Row", "Date", "Reference", "Amount", ""],
+            rows.map((e) => [...(resolvable ? [pick(e)] : []), sideName(e.side), e.row, e.date, e.reference || null,
+              money(e.amount, e.currency), e.category === "charge" ? badge("fee or interest", "muted") : ""]),
+            resolvable ? [2, 5] : [1, 4])),
+        bar?.node], true));
     }
     const matches = d.matches || [];
     if (matches.length) {
-      box.append(reconSection("Matched", c.matched_groups ?? matches.length, [
+      box.append(reconSection("Matched", c.matched_groups ?? matches.length, paged("matches", (rows) =>
         gridTable(["Rule", `${left} rows`, `${right} rows`, "Amount", "References", "Days apart"],
-          matches.map((m) => [m.decision ? decided(m.decision, saved ? d.report_path : null, (next) => box.replaceWith(reconView(next))) : m.rule, rowList(m.left), rowList(m.right),
-            money(m.amount, m.currency), (m.references || []).join(", "), m.days_apart]), [1, 2, 3, 5]),
-        more("matches")], false));
+          rows.map((m) => [m.decision ? decided(m.decision, saved ? d.report_path : null, (next) => box.replaceWith(reconView(next))) : m.rule, rowList(m.left), rowList(m.right),
+            money(m.amount, m.currency), (m.references || []).join(", "), m.days_apart]), [1, 2, 3, 5])), false));
     }
     for (const n of d.notes || []) box.append(el("p", "recon-note", n));
     if (d.report_path) box.append(el("p", "recon-path", d.report_path));
