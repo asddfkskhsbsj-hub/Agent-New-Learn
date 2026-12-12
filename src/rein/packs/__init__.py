@@ -91,6 +91,9 @@ class PackSpec(_Strict):
     # Images and PDFs can't be checked by text patterns: "withhold" keeps them from the model (tool results
     # and attachments), for packs whose data must not leave the machine unredacted.
     images: Literal["send", "withhold"] = "send"
+    # "local": the model, embeddings and reranker must be on this machine or a private network, unless your
+    # own ~/.rein/config.toml has [packs.<name>] allow_remote = true (rein.residency).
+    models: Literal["any", "local"] = "any"
     log_dirs: list[str] = Field(default_factory=list)  # searched by log_search without asking
     prompts: list[PackPrompt] = Field(default_factory=list)
     starters: list[str] = Field(default_factory=list)  # suggestions shown on a new chat

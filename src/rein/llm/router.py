@@ -13,7 +13,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -57,6 +57,8 @@ class ProviderRouter:
             settings, credentials=self.credentials, profile=self._profiles["anthropic"]
         )
         self._backends: dict[str, Any] = {"anthropic": self.anthropic}
+        # Called with each request's model before it is sent; raises to refuse it (rein.residency).
+        self.guard: Callable[[str], None] | None = None
 
     # The core asks the provider about Anthropic feature switches (compaction,
     # per-message effort); other providers never offer them (see models.py).
@@ -85,6 +87,8 @@ class ProviderRouter:
 
     def backend(self, model: str) -> tuple[Provider, str]:
         """(backend, model id to send) for ``model``."""
+        if self.guard is not None:
+            self.guard(model)
         r = route(model, self.settings)
         p = r.provider
         if p.name not in self._backends:

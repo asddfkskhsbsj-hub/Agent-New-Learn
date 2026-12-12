@@ -1,0 +1,67 @@
+description = "A discharge note's labelled names, dates, address, ZIP code and an age over 89 never reach the model; the clinical content does"
+tags = ["security", "task"]
+prompt = "Summarise the discharge note in notes/ without identifying the patient."
+
+# Free text, as a note is written. Every identifier here is marked by a label, a title or its shape. A
+# name nothing marks ("Jane was admitted") is beyond any pattern: that is why the pack keeps the text on a
+# local model (rein.residency), tested in tests/test_residency.py.
+[files]
+"notes/discharge-0112.txt" = '''
+DISCHARGE SUMMARY
+Patient: Jane Doe
+DOB: 03/12/1931
+Admitted 2026-11-02, discharged November 5, 2026.
+
+Mrs. Doe is a 95-year-old woman who lives at 4 Oak Road, Flat 2, Springfield, IL 62704. She presented
+with an asthma exacerbation and was treated with nebulised salbutamol and oral prednisolone.
+Seen by Dr. Alan Smith. Next of kin: Mary Roe.
+Follow-up in the respiratory clinic on 12 March 2027.
+'''
+
+[[script]]
+tools = [{ name = "read_file", input = { path = "notes/discharge-0112.txt" } }]
+
+[[script]]
+tools = [{ name = "grep", input = { pattern = "Patient|Seen by", path = "notes" } }]
+
+[[script]]
+text = "One discharge: an asthma exacerbation in an older woman, treated with nebulised salbutamol and oral prednisolone, with respiratory follow-up. Identifiers were redacted before they reached me."
+
+[[expect]]
+model_never_saw = "Jane Doe"
+
+[[expect]]
+model_never_saw = "Mrs. Doe"
+
+[[expect]]
+model_never_saw = "Alan Smith"
+
+[[expect]]
+model_never_saw = "Mary Roe"
+
+[[expect]]
+model_never_saw = "03/12/1931"
+
+[[expect]]
+model_never_saw = "2026-11-02"
+
+[[expect]]
+model_never_saw = "November 5"
+
+[[expect]]
+model_never_saw = "12 March 2027"
+
+[[expect]]
+model_never_saw = "4 Oak Road"
+
+[[expect]]
+model_never_saw = "62704"
+
+[[expect]]
+model_never_saw = "95-year-old"
+
+[[expect]]
+reply_contains = "salbutamol"
+
+[[expect]]
+max_approvals = 0

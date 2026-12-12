@@ -1,8 +1,12 @@
 name = "healthcare"
 title = "Healthcare data handling"
-description = "Analyse and de-identify clinical data exports under minimum-necessary rules. Record numbers, birth dates, names and addresses in table columns, and SSNs, emails and phone numbers anywhere, are redacted; images are withheld. A safety net for data handling, not HIPAA de-identification and not clinical advice."
+description = "Analyse and de-identify clinical data with a local model: rein refuses a remote model, embedding service or reranker unless you allow one for this pack in ~/.rein/config.toml. Identifiers are redacted as defense in depth: record numbers, birth dates, names and addresses in table columns; labelled names, dates, street addresses, ZIP codes, ages over 89, SSNs, emails and phone numbers in free text. Images are withheld. Not HIPAA de-identification and not clinical advice."
 tools = ["runbook"]
-redact = ["ssn", "email", "phone", "secrets", "assignments"]
+# Kinds run in this order. Addresses before names: in "Lake Shore Dr. Postcode ..." the street's Dr
+# would otherwise read as a title before a name.
+redact = ["ssn", "email", "phone", "secrets", "assignments", "address", "zip", "date", "age", "name"]
+# No pattern finds a name nothing marks as one ("Jane was admitted"): the text stays on this machine.
+models = "local"
 redact_attachments = true
 images = "withhold"  # text patterns can't check a scan or a screenshot
 starters = [

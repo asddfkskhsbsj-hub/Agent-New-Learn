@@ -265,6 +265,21 @@ def test_column_redaction_is_linear_on_hostile_tables() -> None:
         "token=" * 30_000,
         ("a" * 63 + "\n") * 3000,
         "-----BEGIN PRIVATE KEY-----" * 5000,
+        # the free-text kinds: names after labels and titles, dates, addresses, postcodes, ages
+        "Mr " * 60_000,
+        "Patient: Ab " * 15_000,
+        "Dr. Ab Cd Ef Gh " * 12_000,
+        "Ab, " * 50_000,
+        "1 Ab " * 40_000,
+        "12 Ab Cd Ef Gh Ij " * 10_000,
+        "12/12/" * 30_000,
+        "1.1." * 50_000,
+        "Jan 1 " * 30_000,
+        "1 Jan 1 " * 25_000,
+        "IL 1" * 50_000,
+        "AB1 1" * 40_000,
+        "age 9" * 40_000,
+        "99 y" * 50_000,
     ],
     ids=lambda a: repr(a[:12]),
 )
@@ -323,3 +338,81 @@ async def test_an_image_kept_while_redacting_is_reported_as_not_redacted(
         redactor=rt.attachment_redactor,
     )
     assert notes[0].level == "warn" and "not redacted" in notes[0].text
+
+
+# ---------------------------------------------------------------------------- free text (healthcare)
+
+NOTE = """DISCHARGE SUMMARY
+Patient: Jane Doe    MRN: A1234567
+DOB: 03/12/1931. Admitted 2026-11-02, discharged November 5, 2026; seen again on 7.11.2026.
+Mrs. Doe is a 95-year-old woman who lives at 4 Oak Road, Flat 2, Springfield, IL 62704 (PO Box 118).
+Patient: Presents with shortness of breath. Seen by Dr. Alan Smith. Next of kin: Mary O'Neil.
+Age: 92. Follow-up on 12 March 2027 in the clinic at 1200 N. Lake Shore Dr. Postcode SW1A 1AA.
+Jane was admitted for asthma; BP 140/90, SpO2 94%, salbutamol 2.5 mg, 3 doses. Python 3.11.12 is unrelated.
+A 45-year-old visitor, age 89, was not examined."""
+
+FOUND = [
+    "Jane Doe",
+    "Mrs. Doe",
+    "Alan Smith",
+    "O'Neil",
+    "03/12/1931",
+    "2026-11-02",
+    "November 5, 2026",
+    "7.11.2026",
+    "12 March 2027",
+    "4 Oak Road, Flat 2",
+    "1200 N. Lake Shore Dr",
+    "PO Box 118",
+    "62704",
+    "SW1A 1AA",
+    "95-year-old",
+    "Age: 92",
+]
+KEPT = [
+    "Patient: Presents with shortness of breath",  # a sentence, not a name
+    "140/90",
+    "SpO2 94%",
+    "salbutamol 2.5 mg, 3 doses",
+    "3.11.12",
+    "45-year-old",  # Safe Harbor groups only ages over 89
+    "age 89",
+    "Springfield",  # a city alone: kept (the street, ZIP and the rest are not)
+]
+
+
+def test_free_text_identifiers_in_a_note_are_redacted() -> None:
+    pack = builtin_packs()["healthcare"]
+    out, counts = Redactor(pack.spec.redact).text(NOTE)  # in the pack's order: addresses before names
+    for value in FOUND:
+        assert value not in out, value
+    for value in KEPT:
+        assert value in out, value
+    assert counts == {"name": 4, "date": 5, "address": 3, "zip": 2, "age": 2}
+
+
+def test_a_name_nothing_marks_is_not_found() -> None:
+    # The residual risk the healthcare pack's local-model rule exists for (rein.residency).
+    out, _ = Redactor(["name"]).text("Jane was admitted on Monday; Jane's daughter visited.")
+    assert out.count("Jane") == 2
+
+
+@pytest.mark.parametrize(
+    ("text", "kind", "expected"),
+    [
+        ("Name: Zoë Ångström-Lee", "name", "Name: [redacted:name]"),
+        ("Doe, Jane", "name", "Doe, Jane"),  # no label: not a name to a pattern
+        ("Signed by Dr Ana P. Ruiz", "name", "Signed by Dr [redacted:name]"),
+        ("Mother: unknown", "name", "Mother: unknown"),
+        ("12/2026", "date", "12/2026"),  # a month and year without a day: kept, as is 3/4 (a ratio)
+        ("3/4", "date", "3/4"),
+        ("Jun 2026", "date", "[redacted:date]"),
+        ("May be discharged", "date", "May be discharged"),
+        ("ZIP code: 02139-4307", "zip", "ZIP code: [redacted:zip]"),
+        ("room 12345", "zip", "room 12345"),
+        ("aged 101,", "age", "aged [redacted:age],"),
+        ("a 90 y/o man", "age", "a [redacted:age] y/o man"),
+    ],
+)
+def test_free_text_edge_cases(text: str, kind: str, expected: str) -> None:
+    assert Redactor([kind]).text(text)[0] == expected

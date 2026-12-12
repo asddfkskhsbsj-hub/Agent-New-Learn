@@ -9,11 +9,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from rein import models, projects, trust
+from rein import models, projects, residency, trust
 from rein.config import ConfigError, Settings, load_settings
 from rein.core.agent import Agent, Approver
 from rein.core.audit import AuditLog
@@ -31,7 +32,7 @@ from rein.core.session import Session, SessionConflict, SessionNotFound, Session
 from rein.credentials import Credentials, git_ignores
 from rein.llm import anthropic_provider
 from rein.llm.anthropic_provider import server_tool_definitions
-from rein.llm.base import ModelRequest, Provider, complete
+from rein.llm.base import ModelRequest, Provider, ProviderError, complete
 from rein.llm.router import KeyStatus, ProviderRouter
 from rein.memory.guard import SecretGuard
 from rein.memory.store import ExtractionError, MemoryStore
@@ -129,8 +130,17 @@ class Runtime:
                 }
             )
         configure_models(settings)
+        guarded = residency.local_only(pack)
+        if guarded and pack is not None:  # before anything opens: a refused run leaves nothing behind
+            residency.check_retrieval(pack, settings.rag)
+            if provider is None:
+                residency.check_model(pack, settings.model.name, settings)
         db = Database(state_db_path() if persist else ":memory:")
-        provider = provider or ProviderRouter(settings, creds)
+        if provider is None:
+            router = ProviderRouter(settings, creds)
+            if guarded and pack is not None:
+                router.guard = _residency_guard(pack, settings)
+            provider = router
         rt = cls(
             settings=settings,
             root=root,
@@ -154,7 +164,7 @@ class Runtime:
         rt.audit = AuditLog(db, str(root))
         rt.ignored_config = [] if trusted else trust.project_files(root)
         rt.git = await asyncio.to_thread(git_summary, root)  # (git can be slow: not on the event loop)
-        embedder = rt.embedder = make_embedder(settings.rag, creds.get)
+        embedder = rt.embedder = make_embedder(settings.rag, creds.get, local_only=guarded)
         if settings.sql.connections:
             from rein.tools.sql import SqlManager  # SQLAlchemy + sqlglot: only loaded when configured
 
@@ -272,6 +282,18 @@ class Runtime:
         return self.redactor
 
     # ------------------------------------------------------------------ models & keys
+
+    def model_refusal(self, model: str) -> str | None:
+        """Why ``model`` can't be used here (the pack keeps its data on this machine), or None. The router
+        refuses each request anyway; this lets a model switch be refused before the next turn."""
+        guard = getattr(self.provider, "guard", None)
+        if guard is None:
+            return None
+        try:
+            guard(model)
+        except ProviderError as e:
+            return str(e)
+        return None
 
     def small_model(self, main: str | None = None) -> str:
         """The model for background work: configured, else the main model's provider default.
@@ -588,6 +610,18 @@ def configure_models(settings: Settings) -> None:
             for name, pc in settings.providers.items()
         },
     )
+
+
+def _residency_guard(pack: Pack, settings: Settings) -> Callable[[str], None]:
+    """The router's check of each request's model, for a pack whose data stays on this machine."""
+
+    def guard(model: str) -> None:
+        try:
+            residency.check_model(pack, model, settings)
+        except ConfigError as e:
+            raise ProviderError(str(e)) from None
+
+    return guard
 
 
 def _choose_pack(

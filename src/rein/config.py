@@ -55,6 +55,14 @@ class ModelConfig(_Model):
     fallbacks: Literal["default", "off"] = "default"
 
 
+class PackConsent(_Model):
+    """``[packs.<name>]``, read from your own ~/.rein/config.toml only (rein.residency)."""
+
+    # A pack with models = "local" may use a remote model, embedding service and reranker: free text
+    # (notes, letters) then reaches that provider unredacted.
+    allow_remote: bool = False
+
+
 class ApiConfig(_Model):
     base_url: str | None = None  # Anthropic API base URL (gateways); see also [providers.*]
     timeout_s: float = 600.0
@@ -255,6 +263,8 @@ class Settings(_Model):
     models: dict[str, ModelOverride] = Field(default_factory=dict)
     # The domain pack (rein.packs) new sessions use: "ops", "finance", "healthcare" or one of your own.
     pack: str | None = None
+    # Per-pack consent (``[packs.healthcare] allow_remote = true``). Only ~/.rein/config.toml may set it.
+    packs: dict[str, PackConsent] = Field(default_factory=dict)
     # Redaction kinds applied to tool results and attachments, on top of the pack's (rein.redact.KINDS).
     redact: list[str] = Field(default_factory=list)
     # ``[checks]``: the project's verification commands by name (test = "pytest -q"), for the run_checks
@@ -359,8 +369,11 @@ def load_settings(
         trusted = trust.is_trusted(project_root)
     data: dict[str, Any] = {}
     if not isolated:
-        for f in config_files(project_root) if trusted else config_files(project_root)[:1]:
-            data = _merge(data, _read_toml(f))
+        for i, f in enumerate(config_files(project_root) if trusted else config_files(project_root)[:1]):
+            layer = _read_toml(f)
+            if i and "packs" in layer:  # consent is yours to give, not a repository's
+                raise ConfigError(f"{f}: [packs] can only be set in {config_files(project_root)[0]}")
+            data = _merge(data, layer)
         data = _merge(data, _env_layer(env or os.environ.get))
         if trusted:
             data = _merge(data, _granted_permissions(project_root))

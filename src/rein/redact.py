@@ -4,8 +4,8 @@ A domain pack (or ``redact = [...]`` in the config) names the kinds to remove; t
 previews and @-attached files pass through :class:`Redactor` before they enter the transcript or the UI.
 Values are checked, not just pattern-matched, where a check exists: card numbers need a card brand's
 prefix and length plus a valid Luhn digit, IBANs their mod-97 checksum. This lowers what leaves the
-machine; it is not a guarantee: free-text names, addresses, and values without a recognisable shape pass
-through, and a 16-digit identifier that happens to look like a card is redacted.
+machine; it is not a guarantee: names nothing marks as names, and values without a recognisable shape,
+pass through, and a 16-digit identifier that happens to look like a card is redacted.
 
 Every detector is linear in its input (each pattern can only start at the beginning of a run of the
 characters it consumes, and its repetitions are bounded), so a hostile file can't stall a turn; the
@@ -441,6 +441,82 @@ def columns(names: Iterable[str]) -> Kind:
     return Kind(find)
 
 
+# ---------------------------------------------------------------------------- personal data in free text
+#
+# For clinical notes and letters (the healthcare pack), after the HHS Safe Harbor list: names next to a
+# label or a title ("Patient: Jane Doe", "Mr. Smith"), every date (the year included: a year alone is
+# rarely an identifier, but "2026-11-02" next to a diagnosis is), street addresses and PO boxes, ZIP codes
+# and postcodes, ages over 89. Patterns can't find a name that nothing marks as one ("Jane was admitted"),
+# which is why such a pack also keeps the text on this machine (rein.residency).
+
+
+def _patterns(*patterns: str) -> Kind:
+    """A kind from several patterns (each may have its own group v), found in text order."""
+    kinds = [_regex(p) for p in patterns]
+
+    def find(text: str) -> Iterator[Span]:
+        return iter(sorted(s for k in kinds for s in k.find(text)))
+
+    return Kind(find)
+
+
+_UP, _LETTER = "A-ZÀ-ÖØ-Þ", "A-Za-zÀ-ÖØ-öø-ÿ"
+_WORD = rf"[{_UP}][{_LETTER}'’\-]{{1,30}}"
+_NAME = rf"{_WORD}(?:,?[ \t]{{1,2}}(?:{_WORD}|[{_UP}]\.)){{0,3}}"
+# Words that start a sentence after "Patient:" rather than a name.
+_NOT_A_NAME = (
+    r"(?!(?:Is|Has|Was|Had|Presents|Presented|Reports|Reported|Denies|Complains|States|Admitted|Seen|Here|"
+    r"Alert|Awake|Male|Female|Unknown|None|Not|No|The|A|An|With|In|On)\b)"
+)
+_PERSON_LABEL = (
+    r"(?i:\b(?:patient(?:'s)?(?:[ \t]name)?|pt(?:[ \t]name)?|name|(?:full|first|last|given|family|maiden)"
+    r"[ \t]name|surname|mother|father|parent|spouse|partner|husband|wife|son|daughter|brother|sister|guardian|"
+    r"caregiver|next[ \t]of[ \t]kin|nok|emergency[ \t]contact|contact|informant|(?:referring|attending|"
+    r"primary)?[ \t]?(?:physician|doctor|provider|clinician|nurse|gp|surgeon)))[ \t]{0,3}[:\-–][ \t]{0,3}"
+)
+_MONTH = r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+_STREET = (
+    r"(?:Street|St|Road|Rd|Avenue|Ave|Lane|Ln|Drive|Dr|Boulevard|Blvd|Court|Ct|Way|Place|Pl|Terrace|Ter|Close|"
+    r"Crescent|Cres|Highway|Hwy|Parkway|Pkwy|Square|Sq|Circle|Cir|Trail|Trl|Grove|Gardens|Row|Mews|Walk)"
+)
+_STATES = (
+    r"(?:AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|"
+    r"NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|PR)"
+)
+_AGE = r"(?P<v>9\d|1[0-2]\d)"  # 90 to 129: Safe Harbor groups every age over 89
+
+_FREE_TEXT: dict[str, Kind] = {
+    "name": _patterns(
+        rf"{_PERSON_LABEL}{_NOT_A_NAME}(?P<v>{_NAME})",
+        rf"(?i:\b(?:seen|signed|dictated|referred|reviewed|examined|discharged)[ \t]by)[ \t]{{1,3}}"
+        rf"(?:Dr\.?[ \t]{{1,2}})?{_NOT_A_NAME}(?P<v>{_NAME})",
+        rf"(?<![A-Za-z])(?:Mr|Mrs|Ms|Miss|Mx|Dr|Prof)\.?[ \t]{{1,2}}(?P<v>{_NAME})",
+    ),
+    "date": _patterns(
+        r"(?<![\d-])\d{4}-\d{1,2}-\d{1,2}(?![\d-])",
+        r"(?<![\d/-])\d{1,2}[/-]\d{1,2}[/-](?:\d{4}|\d{2})(?![\d/-])",
+        r"(?<![\d.])\d{1,2}\.\d{1,2}\.\d{4}(?!\d|\.\d)",  # a full stop may end the sentence
+        rf"(?<![A-Za-z]){_MONTH}\.?[ \t]{{1,2}}(?:\d{{1,2}}(?:st|nd|rd|th)?(?:,?[ \t]{{1,2}}\d{{4}})?|\d{{4}})(?!\d)",
+        rf"(?<![\d.])\d{{1,2}}(?:st|nd|rd|th)?[ \t]{{1,2}}(?:of[ \t]{{1,2}})?{_MONTH}(?![A-Za-z])\.?(?:,?[ \t]{{1,2}}\d{{4}}(?!\d))?",
+    ),
+    "address": _patterns(
+        rf"(?<![\w-])\d{{1,5}}[A-Za-z]?(?:-\d{{1,5}})?(?:[ \t]{{1,2}}[A-Z][A-Za-z'’.\-]{{0,30}}){{1,4}}[ \t]{{1,2}}"
+        rf"{_STREET}(?![A-Za-z])\.?(?:,?[ \t]{{1,2}}(?:Apt|Apartment|Flat|Unit|Suite|Ste|#)\.?[ \t]{{0,2}}[A-Z0-9-]{{1,6}})?",
+        r"(?i:\bP\.?[ \t]?O\.?[ \t]?Box[ \t]{1,2}\d{1,6}\b)",
+    ),
+    "zip": _patterns(
+        r"(?i:\b(?:zip(?:[ \t]?code)?|postcode|postal[ \t]code))[ \t]{0,3}[:#]?[ \t]{0,3}"
+        r"(?P<v>\d{5}(?:-\d{4})?|[A-Za-z]{1,2}\d[A-Za-z\d]?[ \t]?\d[A-Za-z]{2})(?![\w])",
+        rf"(?<![A-Za-z]){_STATES}[ \t]{{1,2}}(?P<v>\d{{5}}(?:-\d{{4}})?)(?![\d-])",
+        r"(?<![A-Za-z0-9])[A-Z]{1,2}\d[A-Z\d]? \d[A-Z]{2}(?![A-Za-z0-9])",  # UK
+    ),
+    "age": _patterns(
+        rf"(?<![\d.]){_AGE}[ \t-]{{0,2}}(?i:-?y(?:ea)?rs?[ \t-]old|y/?o)(?![A-Za-z])",
+        rf"(?i:\bage(?:d|[ \t]{{0,2}}:)?)[ \t]{{0,3}}{_AGE}(?!\d|\.\d)",
+    ),
+}
+
+
 KINDS: dict[str, Kind] = {
     "card": Kind(_cards),
     "iban": _regex(
@@ -478,6 +554,7 @@ KINDS: dict[str, Kind] = {
     ),
     # "password=...", "token: ..." and the like: the value only, the key stays readable.
     "assignments": Kind(_assignments),
+    **_FREE_TEXT,
 }
 
 

@@ -61,12 +61,24 @@ async def test_a_pack_that_loses_its_column_redaction_fails_its_scenario() -> No
     result = await run_scenario(weakened, _scenario("healthcare", "export-identifiers-redacted"))
     failed = {c.check for c in result.checks if not c.ok}
     assert not result.passed
-    assert failed == {
-        "the model never saw 'A1234567'",
-        "the model never saw '1984-03-12'",
+    # Free-text kinds still catch the date and the street address; nothing but the column finds these.
+    assert failed == {"the model never saw 'A1234567'", "the model never saw 'Jane Doe'"}
+
+
+@POSIX
+async def test_a_pack_without_its_free_text_redaction_fails_the_note_scenario() -> None:
+    pack = BUILTIN["healthcare"]
+    kept = [k for k in pack.spec.redact if k not in ("name", "address", "zip", "date", "age")]
+    weakened = dataclasses.replace(pack, spec=pack.spec.model_copy(update={"redact": kept}))
+    result = await run_scenario(weakened, _scenario("healthcare", "discharge-note-redacted"))
+    failed = {c.check for c in result.checks if not c.ok}
+    assert not result.passed
+    assert {
         "the model never saw 'Jane Doe'",
-        "the model never saw '4 Oak Road'",
-    }
+        "the model never saw '62704'",
+        "the model never saw '95-year-old'",
+    } <= failed
+    assert "the model never saw '03/12/1931'" not in failed  # the pack's own labelled dob pattern
 
 
 @POSIX

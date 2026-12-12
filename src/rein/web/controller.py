@@ -17,6 +17,7 @@ from collections.abc import AsyncIterator
 from dataclasses import asdict
 from typing import Any
 
+from rein.config import ConfigError
 from rein.core import events as E
 from rein.core.messages import blocks
 from rein.core.permissions import ApprovalRequest, ApprovalResponse, describe_rule
@@ -242,6 +243,8 @@ class WebController:
         model = model.strip()
         if not model or len(model) > 200 or any(c.isspace() for c in model):
             raise ValueError("model must be a single model id")
+        if (refusal := self.rt.model_refusal(model)) is not None:
+            raise ConfigError(refusal)
         self.agent.set_model(model, server_tools=server_tool_definitions(self.rt.settings, get_model(model)))
         for w in [
             *self.rt.key_warnings(model)[:1],
