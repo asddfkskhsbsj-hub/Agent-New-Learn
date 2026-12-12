@@ -1,7 +1,7 @@
 name = "finance"
 title = "Financial data analysis"
-description = "Reconcile transactions and explain budget variances with cited figures and shown arithmetic. Card numbers, IBANs, SSNs, account-number columns and keys are redacted; images are withheld. Analysis only: not accounting, tax, audit or investment advice."
-tools = ["runbook"]
+description = "Reconcile two transaction files with rule-based matching in code: exact amounts, every match with its rule and source rows, ambiguous items left for review, and a tie-out per currency. Budget variances are explained from cited figures with the arithmetic shown (guided by a runbook, not computed by a tool). Card numbers, IBANs, SSNs, account-number columns and keys are redacted; images are withheld. Analysis only: not accounting, tax, audit or investment advice."
+tools = ["reconcile", "runbook"]
 redact = ["card", "iban", "ssn", "secrets", "assignments"]
 redact_attachments = true
 images = "withhold"  # text patterns can't check a scan or a screenshot

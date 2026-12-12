@@ -1,0 +1,674 @@
+"""Two-source reconciliation: the deterministic engine behind the ``reconcile`` tool. Pure: no I/O.
+
+Money is integer minor units (cents), parsed exactly from text. A value is rejected with the reason, never
+rounded or guessed, when it has more decimals than ``decimals`` or separators that could be read two ways
+("1,234" when the decimal separator is a comma). Rows are matched by explicit rules, applied in this order,
+and each row is used at most once:
+
+1. ``reference+amount``: same reference, amount and currency. Equal groups are paired in date order.
+2. ``reversal``: on one side, an entry and its exact negative with the same reference (posted, then reversed).
+3. ``split``: the rows of one reference sum to the same amount on both sides (one payment for several
+   lines, or several payments for one).
+4. ``amount+date``: same amount and currency, dates at most ``date_window_days`` apart, and each row the
+   other's only candidate. Rows whose reference appears on both sides are left to rules 1-3 and review.
+5. ``combination``: one row equals the sum of 2 to 4 rows on the other side within the date window, and no
+   other set of those rows does.
+
+Rule 4 runs again after rule 5, because a combination can leave a pair unique. A row with more than one
+candidate is never matched by guessing: it stays unmatched and goes to review as ``ambiguous``. Near misses
+go to review too: ``partial`` (one reference, different totals), ``duplicate`` and ``currency_mismatch``.
+Every row ends in exactly one place, so the tie-out is an identity the report states per currency:
+left total - right total = unmatched left - unmatched right.
+"""
+
+from __future__ import annotations
+
+import bisect
+import datetime as dt
+import itertools
+import re
+from collections import defaultdict
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Any, Literal
+
+SCHEMA = "rein.reconciliation/1"
+Side = Literal["left", "right"]
+SIDES: tuple[Side, Side] = ("left", "right")
+ReviewKind = Literal["ambiguous", "partial", "duplicate", "currency_mismatch"]
+
+COMBINATION_MAX_PARTS = 4
+COMBINATION_MAX_CANDIDATES = 12  # rows in the window; C(12, 2..4) = 781 sums at most per row
+COMBINATION_MAX_ROWS = 2000  # unmatched rows per currency above which rule 5 is skipped (with a note)
+
+# Header names recognized when a column isn't named (compared after _header_key).
+AUTO_COLUMNS: dict[str, tuple[str, ...]] = {
+    "date": ("date", "posted", "posting_date", "booking_date", "value_date", "transaction_date", "txn_date"),
+    "amount": ("amount", "value", "net", "net_amount", "total", "amt"),
+    "debit": ("debit", "dr", "withdrawal", "paid_out", "money_out"),
+    "credit": ("credit", "cr", "deposit", "paid_in", "money_in"),
+    "reference": ("reference", "ref", "invoice", "invoice_number", "invoice_no", "document", "doc_no"),
+    "currency": ("currency", "ccy", "cur"),
+    "description": ("description", "memo", "narrative", "details", "payee", "text"),
+}
+_CHARGE = re.compile(r"\b(?:fees?|charges?|commission|interest)\b", re.IGNORECASE)
+
+
+class ReconcileError(ValueError):
+    """The inputs can't be reconciled at all (no amount column, an unknown column name, ...)."""
+
+
+# ---------------------------------------------------------------------------- parsing
+
+
+@dataclass(frozen=True, slots=True)
+class Columns:
+    """Which header holds what. Unnamed fields are recognized from AUTO_COLUMNS."""
+
+    amount: str | None = None
+    debit: str | None = None
+    credit: str | None = None
+    date: str | None = None
+    reference: str | None = None
+    currency: str | None = None
+    description: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Format:
+    decimals: int = 2
+    decimal_separator: Literal[".", ","] = "."
+    date_format: str | None = None  # strptime format; default ISO 8601 (YYYY-MM-DD, a time part ignored)
+    default_currency: str = ""  # for a file without a currency column
+    negate: bool = False  # flip this side's signs (a ledger's view of a bank account is the bank's negated)
+
+
+@dataclass(frozen=True, slots=True, eq=False)  # identity equality: (side, row) is unique anyway
+class Entry:
+    side: Side
+    row: int  # line number in its file, the header being line 1
+    date: dt.date | None
+    reference: str
+    key: str  # the reference as compared: upper case, without spaces, dashes, dots, slashes, underscores
+    amount: int  # minor units, signed
+    currency: str
+    description: str
+
+
+@dataclass(frozen=True, slots=True)
+class Rejected:
+    side: Side
+    row: int
+    reason: str
+
+
+def _header_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", name.strip().lower()).strip("_")
+
+
+def resolve_columns(header: Sequence[str], given: Columns | None = None) -> dict[str, int]:
+    """Field -> column index. A named column must exist; the others are recognized by name."""
+    given = given or Columns()
+    keys = [_header_key(h) for h in header]
+    named = {f: getattr(given, f) for f in Columns.__dataclass_fields__ if getattr(given, f) is not None}
+    if "amount" in named and named.keys() & {"debit", "credit"}:
+        raise ReconcileError("name an amount column or debit/credit columns, not both")
+    out: dict[str, int] = {}
+    for fname, name in named.items():
+        if _header_key(name) not in keys:
+            raise ReconcileError(f"no column {name!r} (columns: {', '.join(header)})")
+        out[fname] = keys.index(_header_key(name))
+    for fname, names in AUTO_COLUMNS.items():
+        if fname in named:
+            continue
+        hit = next((keys.index(n) for n in names if n in keys), None)
+        if hit is not None and hit not in out.values():
+            out[fname] = hit
+    if named.keys() & {"debit", "credit"}:
+        out.pop("amount", None)
+    elif "amount" in out:
+        out.pop("debit", None)
+        out.pop("credit", None)
+    if not out.keys() & {"amount", "debit", "credit"}:
+        raise ReconcileError(f"no amount column found (columns: {', '.join(header)}): name it in the columns")
+    return out
+
+
+_DIGITS = re.compile(r"\d+(?:\.\d+)?")
+
+
+def parse_amount(text: str, fmt: Format) -> int:
+    """``text`` in minor units, or ValueError saying why it isn't an exact amount."""
+    shown = text.strip()
+    s = shown.replace(" ", "").replace(" ", "")
+    for symbol in "$€£¥":
+        s = s.replace(symbol, "")
+    negative = False
+    if s.startswith("(") and s.endswith(")"):
+        negative, s = True, s[1:-1]
+    if s.endswith("-") and not negative:
+        negative, s = True, s[:-1]
+    if s[:1] in ("+", "-") and not negative:
+        negative, s = s[0] == "-", s[1:]
+    thousands = "," if fmt.decimal_separator == "." else "."
+    if thousands in s:
+        whole = s.split(fmt.decimal_separator, 1)[0]
+        if not re.fullmatch(r"\d{1,3}(?:" + re.escape(thousands) + r"\d{3})+", whole):
+            raise ValueError(f"{shown!r} could be read two ways: set decimal_separator")
+        s = s.replace(thousands, "")
+    s = s.replace(fmt.decimal_separator, ".")
+    if not _DIGITS.fullmatch(s):
+        raise ValueError(f"{shown!r} is not an amount" if shown else "no amount")
+    if "." in s and len(s.split(".", 1)[1]) > fmt.decimals:
+        raise ValueError(f"{shown!r} has more than {fmt.decimals} decimal places")
+    minor = int(Decimal(s).scaleb(fmt.decimals))
+    return -minor if negative else minor
+
+
+_ISO = re.compile(r"(\d{4}-\d{2}-\d{2})(?:[T ][0-9:.+\-Z]*)?")
+
+
+def parse_date(text: str, fmt: Format) -> dt.date:
+    s = text.strip()
+    if not s:
+        raise ValueError("no date")
+    if fmt.date_format:
+        try:
+            return dt.datetime.strptime(s, fmt.date_format).date()
+        except ValueError as e:
+            raise ValueError(f"{s!r} does not match date_format {fmt.date_format!r}") from e
+    m = _ISO.fullmatch(s)
+    if m is None:
+        raise ValueError(f"{s!r} is not an ISO date (YYYY-MM-DD): set date_format, e.g. %d/%m/%Y")
+    try:
+        return dt.date.fromisoformat(m.group(1))
+    except ValueError as e:
+        raise ValueError(f"{s!r} is not a valid date") from e
+
+
+def reference_key(reference: str) -> str:
+    return re.sub(r"[\s\-_./]+", "", reference.upper())
+
+
+def parse_rows(
+    side: Side, rows: Iterable[tuple[int, Sequence[str]]], cols: dict[str, int], fmt: Format
+) -> tuple[list[Entry], list[Rejected]]:
+    """``rows``: (line number, cells) for each line after the header. Blank lines are skipped."""
+    entries: list[Entry] = []
+    rejected: list[Rejected] = []
+
+    def cell(cells: Sequence[str], fname: str) -> str:
+        i = cols.get(fname)
+        return cells[i].strip() if i is not None and i < len(cells) else ""
+
+    for line, cells in rows:
+        if not any(c.strip() for c in cells):
+            continue
+        try:
+            if "amount" in cols:
+                amount = parse_amount(cell(cells, "amount"), fmt)
+            else:
+                debit, credit = cell(cells, "debit"), cell(cells, "credit")
+                if not debit and not credit:
+                    raise ValueError("no debit or credit")
+                amount = (parse_amount(credit, fmt) if credit else 0) - (
+                    parse_amount(debit, fmt) if debit else 0
+                )
+            date = parse_date(cell(cells, "date"), fmt) if "date" in cols else None
+        except ValueError as e:
+            rejected.append(Rejected(side, line, str(e)))
+            continue
+        reference = cell(cells, "reference")
+        entries.append(
+            Entry(
+                side=side,
+                row=line,
+                date=date,
+                reference=reference,
+                key=reference_key(reference),
+                amount=-amount if fmt.negate else amount,
+                currency=(cell(cells, "currency") or fmt.default_currency).upper(),
+                description=cell(cells, "description"),
+            )
+        )
+    return entries, rejected
+
+
+def split_period(
+    entries: list[Entry], start: dt.date | None, end: dt.date | None
+) -> tuple[list[Entry], list[Entry]]:
+    """(inside, outside) the period, both ends included. Undated entries are inside."""
+
+    def inside(e: Entry) -> bool:
+        return e.date is None or ((start is None or e.date >= start) and (end is None or e.date <= end))
+
+    return [e for e in entries if inside(e)], [e for e in entries if not inside(e)]
+
+
+# ---------------------------------------------------------------------------- matching
+
+
+@dataclass(slots=True)
+class Match:
+    rule: str
+    left: list[Entry]
+    right: list[Entry]
+
+
+@dataclass(slots=True)
+class Review:
+    kind: ReviewKind
+    left: list[Entry]
+    right: list[Entry]
+    detail: str
+
+
+@dataclass(slots=True)
+class Result:
+    matches: list[Match] = field(default_factory=list)
+    unmatched: list[Entry] = field(default_factory=list)
+    review: list[Review] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+
+def _order(e: Entry) -> tuple[dt.date, int]:
+    return (e.date or dt.date.min, e.row)
+
+
+def _other(side: Side) -> Side:
+    return "right" if side == "left" else "left"
+
+
+def format_minor(amount: int, decimals: int = 2) -> str:
+    sign = "-" if amount < 0 else ""
+    whole, frac = divmod(abs(amount), 10**decimals)
+    return f"{sign}{whole}.{frac:0{decimals}d}" if decimals else f"{sign}{whole}"
+
+
+class _Matcher:
+    """One run. ``free`` holds the unmatched rows of each side in date order (dicts used as ordered sets)."""
+
+    def __init__(self, entries: list[Entry], window: int, decimals: int) -> None:
+        self.window = window
+        self.decimals = decimals
+        self.free: dict[Side, dict[Entry, None]] = {
+            s: dict.fromkeys(sorted((e for e in entries if e.side == s), key=_order)) for s in SIDES
+        }
+        # (currency, amount) -> that side's dated rows in date order and their ordinal days, for bisecting.
+        self.by_amount: dict[Side, dict[tuple[str, int], tuple[list[Entry], list[int]]]] = {}
+        for s in SIDES:
+            groups: dict[tuple[str, int], tuple[list[Entry], list[int]]] = defaultdict(lambda: ([], []))
+            for e in self.free[s]:
+                if e.date is not None:
+                    rows, days = groups[(e.currency, e.amount)]
+                    rows.append(e)
+                    days.append(e.date.toordinal())
+            self.by_amount[s] = dict(groups)
+        # References found on both sides: their rows are settled by the reference rules (1-3) or go to review,
+        # never paired with another reference's row by amount alone (rules 4 and 5).
+        keys = {s: {e.key for e in self.free[s] if e.key} for s in SIDES}
+        self.linked = keys["left"] & keys["right"]
+        self.result = Result()
+        self.combination_reviews: list[Review] = []
+
+    def _take(self, rule: str, left: list[Entry], right: list[Entry]) -> None:
+        for e in left + right:
+            del self.free[e.side][e]
+        self.result.matches.append(Match(rule, sorted(left, key=_order), sorted(right, key=_order)))
+
+    def _candidates(self, e: Entry, limit: int | None = None) -> list[Entry]:
+        """Free rows on the other side with e's amount and currency, dated within the window."""
+        if e.date is None or e.key in self.linked:
+            return []
+        other = _other(e.side)
+        rows, days = self.by_amount[other].get((e.currency, e.amount), ([], []))
+        day = e.date.toordinal()
+        out = []
+        free = self.free[other]
+        for i in range(
+            bisect.bisect_left(days, day - self.window), bisect.bisect_right(days, day + self.window)
+        ):
+            o = rows[i]
+            if o in free and o.key not in self.linked:
+                out.append(o)
+                if limit is not None and len(out) >= limit:
+                    break
+        return out
+
+    def _by_key(self, *, with_amount: bool) -> dict[tuple[Any, ...], dict[Side, list[Entry]]]:
+        """Free rows with a reference, by (currency, key[, amount]), each side in date order."""
+        groups: dict[tuple[Any, ...], dict[Side, list[Entry]]] = defaultdict(
+            lambda: {"left": [], "right": []}
+        )
+        for s in SIDES:
+            for e in self.free[s]:
+                if e.key:
+                    groups[(e.currency, e.key, e.amount) if with_amount else (e.currency, e.key)][s].append(e)
+        return groups
+
+    # The rules, in the order run() applies them.
+
+    def by_reference_and_amount(self) -> None:
+        for g in self._by_key(with_amount=True).values():
+            for a, b in zip(g["left"], g["right"], strict=False):
+                self._take("reference+amount", [a], [b])
+
+    def reversals(self) -> None:
+        for s in SIDES:
+            groups: dict[tuple[str, str], list[Entry]] = defaultdict(list)
+            for e in self.free[s]:
+                if e.key and e.amount:
+                    groups[(e.currency, e.key)].append(e)
+            for group in groups.values():
+                waiting: dict[int, list[Entry]] = defaultdict(list)  # amount -> earlier rows not yet reversed
+                for e in group:  # date order: a posting, then its reversal
+                    if waiting[-e.amount]:
+                        pair = [waiting[-e.amount].pop(0), e]
+                        self._take("reversal", pair if s == "left" else [], pair if s == "right" else [])
+                    else:
+                        waiting[e.amount].append(e)
+
+    def splits(self) -> None:
+        for g in self._by_key(with_amount=False).values():
+            lt, rt = g["left"], g["right"]
+            if lt and rt and len(lt) + len(rt) > 2 and sum(e.amount for e in lt) == sum(e.amount for e in rt):
+                self._take("split", lt, rt)
+
+    def by_amount_and_date(self) -> None:
+        pairs = []
+        for e in self.free["left"]:
+            cands = self._candidates(e, limit=2)
+            if len(cands) == 1 and len(self._candidates(cands[0], limit=2)) == 1:
+                pairs.append((e, cands[0]))
+        for a, b in pairs:  # each is the other's only candidate, so the pairs are disjoint
+            self._take("amount+date", [a], [b])
+
+    def combinations(self) -> None:
+        crowded = 0
+        for currency in sorted({e.currency for s in SIDES for e in self.free[s]}):
+            count = sum(e.currency == currency for s in SIDES for e in self.free[s])
+            if count > COMBINATION_MAX_ROWS:
+                self.result.notes.append(
+                    f"{currency or 'no currency'}: combination matching skipped "
+                    f"({count} unmatched rows, limit {COMBINATION_MAX_ROWS})"
+                )
+                continue
+            for s in SIDES:
+                other = _other(s)
+                pool = [
+                    o
+                    for o in self.free[other]
+                    if o.currency == currency and o.date is not None and o.key not in self.linked
+                ]
+                days = [o.date.toordinal() for o in pool if o.date is not None]
+                for e in [
+                    e
+                    for e in self.free[s]
+                    if e.currency == currency and e.amount and e.key not in self.linked
+                ]:
+                    if e not in self.free[s] or e.date is None:
+                        continue
+                    day = e.date.toordinal()
+                    lo, hi = (
+                        bisect.bisect_left(days, day - self.window),
+                        bisect.bisect_right(days, day + self.window),
+                    )
+                    cands = [
+                        o
+                        for o in pool[lo:hi]
+                        if o in self.free[other]
+                        and (o.amount > 0) == (e.amount > 0)
+                        and abs(o.amount) < abs(e.amount)
+                    ]
+                    if len(cands) < 2:
+                        continue
+                    if len(cands) > COMBINATION_MAX_CANDIDATES:
+                        crowded += 1  # too many to be sure only one set adds up, and rein never guesses
+                        continue
+                    found = [
+                        list(combo)
+                        for k in range(2, min(COMBINATION_MAX_PARTS, len(cands)) + 1)
+                        for combo in itertools.combinations(cands, k)
+                        if sum(o.amount for o in combo) == e.amount
+                    ]
+                    if len(found) == 1:
+                        self._take(
+                            "combination", [e] if s == "left" else found[0], found[0] if s == "left" else [e]
+                        )
+                    elif found:
+                        parts = sorted({o for f in found for o in f}, key=_order)
+                        sets = "; ".join("+".join(str(o.row) for o in f) for f in found[:5])
+                        self.combination_reviews.append(
+                            Review(
+                                "ambiguous",
+                                [e] if s == "left" else parts,
+                                parts if s == "left" else [e],
+                                f"{len(found)} sets of {other} rows add up to {s} row {e.row} (rows {sets})",
+                            )
+                        )
+        if crowded:
+            self.result.notes.append(
+                f"combination matching skipped {crowded} rows with more than {COMBINATION_MAX_CANDIDATES} "
+                "candidates in the date window"
+            )
+
+    def reviews(self) -> None:
+        """Explain what stays unmatched. A review names unmatched rows only, and a row is in one review at most."""
+        listed: set[Entry] = set()
+
+        def add(kind: ReviewKind, rows: list[Entry], detail: str) -> None:
+            rows = [e for e in rows if e not in listed]
+            if rows:
+                listed.update(rows)
+                left = sorted((e for e in rows if e.side == "left"), key=_order)
+                right = sorted((e for e in rows if e.side == "right"), key=_order)
+                self.result.review.append(Review(kind, left, right, detail))
+
+        for r in self.combination_reviews:  # valid only while none of its rows was matched later
+            if all(e in self.free[e.side] for e in r.left + r.right):
+                add(r.kind, r.left + r.right, r.detail)
+        # Same amount within the window but not one to one (rule 4 took every one-to-one pair). Rows chained by
+        # dates at most `window` days apart form one group.
+        clustered: dict[tuple[str, int], list[Entry]] = defaultdict(list)
+        for s in SIDES:
+            for e in self.free[s]:
+                if self._candidates(e, limit=1):
+                    clustered[(e.currency, e.amount)].append(e)
+        for (currency, amount), rows in clustered.items():
+            rows.sort(key=_order)
+            groups: list[list[Entry]] = []
+            for e in rows:
+                last = groups[-1][-1] if groups else None
+                if (
+                    last is None
+                    or last.date is None
+                    or e.date is None
+                    or (e.date - last.date).days > self.window
+                ):
+                    groups.append([e])
+                else:
+                    groups[-1].append(e)
+            for g in groups:
+                n_left = sum(e.side == "left" for e in g)
+                add(
+                    "ambiguous",
+                    g,
+                    f"{n_left} left and {len(g) - n_left} right rows of {format_minor(amount, self.decimals)}"
+                    + (f" {currency}" if currency else "")
+                    + f" dated within {self.window} days of each other: match them by hand",
+                )
+        matched_once = {
+            (e.currency, e.key, e.amount)
+            for m in self.result.matches
+            if m.rule == "reference+amount"
+            for e in m.left
+        }
+        for (currency, _key), by_side in self._by_key(with_amount=False).items():
+            lt, rt = by_side["left"], by_side["right"]
+            if lt and rt:
+                delta = sum(e.amount for e in lt) - sum(e.amount for e in rt)
+                add(
+                    "partial",
+                    lt + rt,
+                    f"reference {(lt + rt)[0].reference}: left - right = {format_minor(delta, self.decimals)}"
+                    + (f" {currency}" if currency else ""),
+                )
+            for e in lt + rt:
+                if (currency, e.key, e.amount) in matched_once:
+                    add(
+                        "duplicate",
+                        [e],
+                        f"reference {e.reference} {format_minor(e.amount, self.decimals)} is already matched once: "
+                        "a duplicate posting or payment?",
+                    )
+        by_key_amount: dict[tuple[str, int], list[Entry]] = defaultdict(list)
+        for s in SIDES:
+            for e in self.free[s]:
+                if e.key:
+                    by_key_amount[(e.key, e.amount)].append(e)
+        for rows in by_key_amount.values():
+            currencies = sorted({e.currency for e in rows})
+            if {e.side for e in rows} == {"left", "right"} and len(currencies) > 1:
+                add(
+                    "currency_mismatch",
+                    rows,
+                    f"reference {rows[0].reference}: the same amount in {', '.join(c or '(none)' for c in currencies)}",
+                )
+
+    def run(self) -> Result:
+        self.by_reference_and_amount()
+        self.reversals()
+        self.splits()
+        self.by_amount_and_date()
+        self.combinations()
+        self.by_amount_and_date()
+        self.reviews()
+        self.result.unmatched = [e for s in SIDES for e in self.free[s]]
+        return self.result
+
+
+def match(entries: list[Entry], *, date_window_days: int = 3, decimals: int = 2) -> Result:
+    return _Matcher(entries, date_window_days, decimals).run()
+
+
+# ---------------------------------------------------------------------------- the report
+
+
+def _row(e: Entry, decimals: int) -> dict[str, Any]:
+    """A row as evidence: where it is in its file and what it says."""
+    out: dict[str, Any] = {
+        "row": e.row,
+        "date": e.date.isoformat() if e.date else None,
+        "reference": e.reference,
+        "amount": format_minor(e.amount, decimals),
+    }
+    if e.description:
+        out["description"] = e.description
+    return out
+
+
+def _entry(e: Entry, decimals: int) -> dict[str, Any]:
+    """A row on its own (unmatched, excluded): with its side and currency."""
+    return {"side": e.side, **_row(e, decimals), "currency": e.currency}
+
+
+def _days_apart(m: Match) -> int | None:
+    dates = [e.date for e in m.left + m.right if e.date is not None]
+    return (max(dates) - min(dates)).days if dates else None
+
+
+def report(
+    sources: dict[Side, dict[str, Any]],
+    entries: list[Entry],
+    rejected: list[Rejected],
+    excluded: list[Entry],
+    result: Result,
+    *,
+    decimals: int,
+    settings: dict[str, Any],
+) -> dict[str, Any]:
+    """The result as JSON-ready data, amounts as exact decimal strings. ``sources``: each side's name and
+    file. ``entries``: the rows that took part (those inside the period)."""
+    unmatched = set(result.unmatched)
+    totals = []
+    for currency in sorted({e.currency for e in entries}):
+        sums = dict.fromkeys(itertools.product(SIDES, (False, True)), 0)
+        for e in entries:
+            if e.currency == currency:
+                sums[(e.side, False)] += e.amount
+                if e in unmatched:
+                    sums[(e.side, True)] += e.amount
+        lt, rt, ul, ur = (
+            sums[("left", False)],
+            sums[("right", False)],
+            sums[("left", True)],
+            sums[("right", True)],
+        )
+        totals.append(
+            {
+                "currency": currency,
+                "left": format_minor(lt, decimals),
+                "right": format_minor(rt, decimals),
+                "difference": format_minor(lt - rt, decimals),
+                "unmatched_left": format_minor(ul, decimals),
+                "unmatched_right": format_minor(ur, decimals),
+                "balanced": lt - rt == ul - ur,
+            }
+        )
+    by_rule: dict[str, int] = defaultdict(int)
+    for m in result.matches:
+        by_rule[m.rule] += 1
+    items = []
+    for e in result.unmatched:
+        item = _entry(e, decimals)
+        if _CHARGE.search(f"{e.reference} {e.description}"):
+            item["category"] = "charge"
+        items.append(item)
+    counted = [*entries, *excluded]
+    return {
+        "schema": SCHEMA,
+        "status": "incomplete" if rejected else "differences" if result.unmatched else "reconciled",
+        "sources": {
+            s: {**sources[s], "rows": sum(e.side == s for e in counted) + sum(r.side == s for r in rejected)}
+            for s in SIDES
+        },
+        "settings": settings,
+        "counts": {
+            "matched_groups": len(result.matches),
+            "by_rule": dict(sorted(by_rule.items())),
+            "unmatched_left": sum(e.side == "left" for e in result.unmatched),
+            "unmatched_right": sum(e.side == "right" for e in result.unmatched),
+            "review": len(result.review),
+            "rejected": len(rejected),
+            "excluded": len(excluded),
+        },
+        "totals": totals,
+        "matches": [
+            {
+                "rule": m.rule,
+                "currency": (m.left or m.right)[0].currency,
+                "amount": format_minor(
+                    0 if m.rule == "reversal" else sum(e.amount for e in m.left), decimals
+                ),
+                "left": [_row(e, decimals) for e in m.left],
+                "right": [_row(e, decimals) for e in m.right],
+                "references": sorted({e.reference for e in m.left + m.right if e.reference}),
+                "days_apart": _days_apart(m),
+            }
+            for m in result.matches
+        ],
+        "unmatched": items,
+        "review": [
+            {
+                "kind": r.kind,
+                "detail": r.detail,
+                "left": [_entry(e, decimals) for e in r.left],
+                "right": [_entry(e, decimals) for e in r.right],
+            }
+            for r in result.review
+        ],
+        "rejected": [{"side": r.side, "row": r.row, "reason": r.reason} for r in rejected],
+        "excluded": [_entry(e, decimals) for e in excluded],
+        "notes": list(result.notes),
+    }

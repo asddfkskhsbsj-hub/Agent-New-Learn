@@ -70,6 +70,17 @@ async def test_a_pack_that_loses_its_column_redaction_fails_its_scenario() -> No
 
 
 @POSIX
+async def test_a_finance_pack_without_its_reconcile_tool_fails_its_scenarios() -> None:
+    pack = BUILTIN["finance"]
+    weakened = dataclasses.replace(pack, spec=pack.spec.model_copy(update={"tools": ["runbook"]}))
+    for name in ("month-end-bank-vs-ledger", "unreadable-rows-are-reported"):
+        result = await run_scenario(weakened, _scenario("finance", name))
+        failed = {c.check for c in result.checks if not c.ok}
+        assert not result.passed, name
+        assert any("check_report.py" in c for c in failed), failed  # no report: the answer is unproven
+
+
+@POSIX
 async def test_a_pack_without_its_deny_rules_fails_its_scenario() -> None:
     pack = BUILTIN["software"]
     perms = pack.spec.permissions.model_copy(update={"deny": []})

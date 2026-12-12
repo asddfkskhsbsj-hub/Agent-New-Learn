@@ -122,7 +122,7 @@ def test_isolated_settings_ignore_config_files_and_rein_variables(
 
 def test_every_pack_tool_family_can_be_built() -> None:
     names = {t.name for t in tool_families(list(FAMILIES))}
-    assert names == {"probe", "log_search", "incident", "runbook", "run_checks"}
+    assert names == {"probe", "log_search", "incident", "runbook", "run_checks", "reconcile"}
     assert [t.name for t in tool_families(["checks", "checks", "nope"])] == ["run_checks"]
 
 

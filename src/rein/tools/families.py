@@ -11,7 +11,7 @@ from typing import Literal, get_args
 
 from rein.tools.base import Tool
 
-ToolFamily = Literal["probe", "log_search", "incident", "runbook", "checks"]
+ToolFamily = Literal["probe", "log_search", "incident", "runbook", "checks", "reconcile"]
 FAMILIES: tuple[str, ...] = get_args(ToolFamily)
 
 
@@ -45,12 +45,19 @@ def _checks() -> list[Tool]:
     return [RunChecks()]
 
 
+def _reconcile() -> list[Tool]:
+    from rein.tools.reconcile import Reconcile
+
+    return [Reconcile()]
+
+
 _BUILDERS: dict[str, Callable[[], list[Tool]]] = {
     "probe": _probe,
     "log_search": _log_search,
     "incident": _incident,
     "runbook": _runbook,
     "checks": _checks,
+    "reconcile": _reconcile,
 }
 assert set(_BUILDERS) == set(FAMILIES), "every ToolFamily needs a builder"
 
