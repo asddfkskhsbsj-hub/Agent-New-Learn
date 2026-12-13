@@ -1,0 +1,43 @@
+name: desktop
+
+# rein-desktop for Linux, Windows and macOS (packaging/build_desktop.py): each build is frozen with
+# PyInstaller, must pass its own --smoke check (a page served, every pack loaded, the regex worker run from
+# the frozen executable), and is uploaded as an artifact. release.yml attaches them to a release.
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - packaging/**
+      - src/rein/desktop.py
+      - src/rein/web/window.py
+      - src/rein/regexsafe.py
+      - .github/workflows/desktop.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install rein and PyInstaller (a clean environment: everything installed is bundled)
+        run: python -m pip install . "pyinstaller==6.*"
+      - name: Build and check
+        run: python packaging/build_desktop.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ runner.os }}
+          path: dist/rein-desktop-*
+          if-no-files-found: error

@@ -52,3 +52,22 @@ the built-in packs are in it and the regex-check worker starts from it.
 
 Keep a pull request to one change, describe what it changes and how you checked it, and leave the
 history inside it as it is: pull requests are squash-merged, so `main` gets one commit per change.
+
+## Releasing
+
+Versions follow [Semantic Versioning](https://semver.org): while rein is 0.x, a minor version for features
+(and changes to configuration or stored formats, with how to move in CHANGELOG.md), a patch version for
+fixes. Release when `main` has changes worth shipping, at least once a month while it does.
+
+1. In a pull request: set `__version__` in `src/rein/__init__.py` (the only place it lives), and in
+   `CHANGELOG.md` rename `## Unreleased (X.Y.Z)` to `## X.Y.Z - YYYY-MM-DD`. `tests/test_release.py` checks
+   that they agree.
+2. Once it is merged, tag the merge commit: `git tag vX.Y.Z` and `git push origin vX.Y.Z`.
+3. `.github/workflows/release.yml` then checks the tag against the version and the changelog, runs the whole
+   test matrix and the desktop builds on the tagged commit, and publishes a GitHub release with the wheel,
+   the source distribution and the desktop apps, its notes taken from the changelog. Nothing is published
+   if any step fails: fix it, delete the tag (`git push --delete origin vX.Y.Z`), and tag the fix.
+4. Start the next `## Unreleased (X.Y.Z+1)` section in the next pull request that changes something users see.
+
+The desktop build can be made locally: `pip install -e . "pyinstaller==6.*"`, then
+`python packaging/build_desktop.py` (it runs the build's own `--smoke` check before archiving it).

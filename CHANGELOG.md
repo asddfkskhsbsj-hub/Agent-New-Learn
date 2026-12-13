@@ -21,6 +21,8 @@ How a release is made: [CONTRIBUTING.md](CONTRIBUTING.md#releasing).
   (Linux) or `sandbox-exec` (macOS). Read-only commands write nothing, reach no network and see no credential
   files; approved commands write only in the workspace and package caches; on Linux none can read other
   processes' environments. `strict` refuses to run without a sandbox. A project's config can only make it stricter.
+- **rein-desktop** and `rein web --app`: the workbench in a window of its own, closing with it. Release
+  builds for Windows, macOS and Linux (PyInstaller), each checked by running it before it ships.
 - **Releases**: a tagged version is checked against the package and this changelog, tested, built and
   published as a GitHub release by `.github/workflows/release.yml`.
 
@@ -28,6 +30,7 @@ How a release is made: [CONTRIBUTING.md](CONTRIBUTING.md#releasing).
 
 - Commands now run sandboxed where bubblewrap or `sandbox-exec` is available: a tool that writes outside the
   project and the usual caches needs that folder in `shell.sandbox_writable` (or `shell.sandbox = "off"`).
+- A browser rein opens gets a one-time launch code instead of the token on its command line.
 - The web page is native ES modules (`web/static/js/`), replacing `app.js`, `views.js` and `md.js`.
 - The version lives only in `src/rein/__init__.py`.
 

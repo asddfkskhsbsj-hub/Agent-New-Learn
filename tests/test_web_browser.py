@@ -768,3 +768,12 @@ def test_workspace_and_chat_switch_and_the_dock_folds(page: Any, serve: Any, pro
     page.click(".recon-open")  # a report in the chat opens in the workspace
     page.wait_for_selector(".ws-strip")
     assert page.get_attribute("#app", "data-mode") == "workspace"
+
+
+def test_a_launch_code_opens_the_page(page: Any, serve: Any) -> None:
+    s = serve([])
+    url = s.call(s.server.launch_url)
+    page.goto(url)
+    page.wait_for_selector("#model-btn span")  # traded for the token: connected
+    assert page.url.endswith("/") and page.evaluate("localStorage.getItem('rein-token')") == s.server.token
+    assert not s.server.launch_codes  # used up (a second use: tests/test_desktop.py)

@@ -180,7 +180,14 @@ def validate(
 
 # A fresh interpreter with -P (the working directory, possibly an untrusted project, is not importable),
 # not multiprocessing: spawn re-runs the parent's __main__, which breaks rein embedded in other programs.
-_WORKER = [sys.executable, "-P", "-m", "rein._regexworker"]
+# A frozen build (rein-desktop, PyInstaller) has no interpreter to run -m with: its own executable is the
+# worker when given WORKER_FLAG (rein.desktop).
+WORKER_FLAG = "--rein-regex-worker"
+_WORKER = (
+    [sys.executable, WORKER_FLAG]
+    if getattr(sys, "frozen", False)
+    else [sys.executable, "-P", "-m", "rein._regexworker"]
+)
 
 
 def _payload(fn: Callable[..., Any], args: tuple[Any, ...]) -> bytes:

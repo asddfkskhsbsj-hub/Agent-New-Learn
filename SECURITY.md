@@ -96,7 +96,9 @@ over the network); the page keeps the token for that port and sends it with ever
 request must also name this server as its Host (against DNS rebinding) and its Origin (against other
 sites). Writes are JSON-only POSTs; trusting a project needs an explicit confirmation. The page builds its
 DOM from text (no `innerHTML`) under a Content-Security-Policy that allows only its own scripts and styles.
-Treat the link like a password; restarting rein revokes it.
+Treat the link like a password; restarting rein revokes it. A browser rein starts itself (`rein web`,
+`--app`, rein-desktop) gets a one-time launch code instead, which the page trades for the token within a
+minute: every user of a machine can read a program's command line, so the token never appears on one.
 
 The reconciliation workspace's writes (a match by hand, a disposition, a sign-off, reopening) are a person's:
 the model has no tool that makes them. Each one is checked against the saved report (only unmatched rows of

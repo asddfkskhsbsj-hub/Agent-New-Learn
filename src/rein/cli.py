@@ -476,6 +476,11 @@ def _web_parser() -> argparse.ArgumentParser:
     p.description = "Serve the agent as a local web page (loopback only, opened with a private link)."
     p.add_argument("--port", type=int, default=0, help="Port to listen on (default: any free port).")
     p.add_argument("--no-open", action="store_true", help="Print the link instead of opening a browser.")
+    p.add_argument(
+        "--app",
+        action="store_true",
+        help="Open in a window of its own and stop when it closes (rein-desktop).",
+    )
     return p
 
 
@@ -512,6 +517,7 @@ async def _web(a: argparse.Namespace) -> int:
             session,
             port=a.port,
             open_browser=not a.no_open,
+            app=a.app,
             on_agent=(lambda agent: _apply_flags_on_resume(rt, agent, a)) if resumed else None,
             factory=open_project,
         )

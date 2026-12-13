@@ -659,6 +659,15 @@ binaries and files that look like they hold secrets. The page builds its DOM fro
 `innerHTML`) under a CSP that allows only its own scripts and styles, so even inline styles are set
 through the CSSOM.
 
+**Opening the page.** The link rein prints carries the token in its fragment. A browser rein starts itself
+gets `WebServer.launch_url()` instead: a one-time code (60 s) that the page trades for the token at
+`POST /api/launch` (Host and Origin checked like every request), because any user can read a process's
+command line. `rein web --app` (`web/window.py`) starts Edge, Chrome or Chromium in app mode with a profile of
+its own, so the browser process lives exactly as long as the window, and `serve` stops when it exits; with
+no such browser, it stops a minute after the last tab disconnected. rein-desktop (`rein/desktop.py`, frozen
+by `packaging/build_desktop.py`) runs that for the last project; being frozen, it is also the regex
+worker (`--rein-regex-worker`), and `--smoke` checks a build before it ships.
+
 **The page's modules.** `web/static/js/` holds native ES modules (no build step; the server serves exactly
 the files the package ships, `server._static_routes`). Dependencies point one way, and modules never import
 each other to notify: they `emit` and `on` through the bus in `api.js`.

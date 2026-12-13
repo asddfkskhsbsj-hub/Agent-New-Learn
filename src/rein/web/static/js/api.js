@@ -2,16 +2,24 @@
 // event bus. Modules never import each other to notify: they `emit` and `on` here.
 import { $, el } from "./dom.js";
 
-// The link rein prints carries the token in its fragment (never sent to a server). It is kept in
-// localStorage, which is per origin, port included; a cookie would go to every localhost port.
-export const TOKEN = (() => {
-  const m = location.hash.match(/(?:^#|&)token=([A-Za-z0-9_-]+)/);
-  if (m) {
-    localStorage.setItem("rein-token", m[1]);
-    history.replaceState(null, "", location.pathname + location.search);
+// The link rein prints carries the token in its fragment (never sent to a server). A browser rein starts
+// itself gets a one-time launch code instead (a program's command line is readable by every user of the
+// machine), traded here for the token once. The token is kept in localStorage, which is per origin, port
+// included; a cookie would go to every localhost port.
+export let TOKEN = "";
+export async function authenticate() {
+  const m = location.hash.match(/(?:^#|&)(token|launch)=([A-Za-z0-9_-]+)/);
+  if (m) history.replaceState(null, "", location.pathname + location.search);
+  if (m?.[1] === "token") localStorage.setItem("rein-token", m[2]);
+  else if (m) {
+    try {
+      const r = await fetch("/api/launch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code: m[2] }) });
+      if (r.ok) localStorage.setItem("rein-token", (await r.json()).token);
+    } catch { /* (rein is gone: the page says how to open it) */ }
   }
-  return localStorage.getItem("rein-token") || "";
-})();
+  TOKEN = localStorage.getItem("rein-token") || "";
+  return TOKEN;
+}
 
 // What every module reads: the active project's State (see rein.web.controller.WebController.state).
 export const app = { state: null };

@@ -43,6 +43,7 @@ browser = ["playwright==1.65.3"]  # tests/test_web_browser.py (REIN_BROWSER_TEST
 
 [project.scripts]
 rein = "rein.cli:main"
+rein-desktop = "rein.desktop:main"
 
 [tool.hatch.version]
 path = "src/rein/__init__.py"

@@ -8,7 +8,7 @@ module per subject), design notes in `docs/ARCHITECTURE.md`, the security model 
 - Install for development: `pip install -e ".[dev]"`
 - Tests: `pytest -q` (offline, about a minute). TUI test only: `pytest -m tui`. Browser tests: see
   CONTRIBUTING.md.
-- Lint and format: `ruff check src tests examples` and `ruff format src tests examples`
+- Lint and format: `ruff check src tests examples packaging .github/scripts` and `ruff format` on the same
 - Type check: `mypy` (configured in pyproject.toml; keep it clean). Everything at once: `make check`.
 - Run against a scripted model (no API key): `REIN_FAKE_SCRIPT=path/to/script.json rein`
 

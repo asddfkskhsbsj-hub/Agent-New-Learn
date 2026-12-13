@@ -20,6 +20,7 @@ import hmac
 import json
 import logging
 import secrets
+import time
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
@@ -38,6 +39,7 @@ log = logging.getLogger(__name__)
 MAX_HEAD = 32_768
 MAX_BODY = 1_000_000
 HEAD_TIMEOUT_S = 15.0
+LAUNCH_S = 60.0  # how long a launch code (WebServer.launch_url) can be traded for the token
 KEEPALIVE_S = 15.0
 LOOPBACK = ("127.0.0.1", "::1")
 TYPES = {
@@ -158,6 +160,7 @@ class WebServer:
         self.host = host
         self.port = port
         self.token = secrets.token_urlsafe(32)
+        self.launch_codes: dict[str, float] = {}  # one-time code -> when it expires (launch_url)
         self.server: asyncio.Server | None = None
         self.streams: set[asyncio.Task[Any]] = set()
 
@@ -165,6 +168,24 @@ class WebServer:
     def controller(self) -> WebController:
         """The active project's controller."""
         return self.bench.active
+
+    def launch_url(self) -> str:
+        """A link for a browser rein starts itself: a one-time code instead of the token, which the page
+        trades for it (POST /api/launch) within LAUNCH_S. A program's command line can be read by every user
+        of the machine (``ps``), so the token itself never goes on one."""
+        now = time.monotonic()
+        self.launch_codes = {c: t for c, t in self.launch_codes.items() if t > now}
+        code = secrets.token_urlsafe(24)
+        self.launch_codes[code] = now + LAUNCH_S
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return f"http://{host}:{self.port}/#launch={code}"
+
+    def _launch(self, data: dict[str, Any]) -> dict[str, Any]:
+        code = data.get("code")
+        expires = self.launch_codes.pop(code, None) if isinstance(code, str) else None
+        if expires is None or expires < time.monotonic():
+            raise HttpError(401, "This link was already used or has expired: open the one rein printed.")
+        return {"token": self.token}
 
     @property
     def url(self) -> str:
@@ -270,6 +291,9 @@ class WebServer:
             return
         if not req.path.startswith("/api/"):
             raise HttpError(404)
+        if req.method == "POST" and req.path == "/api/launch":  # (the one request a launch code makes)
+            await self._send_json(w, 200, self._launch(req.json()))
+            return
         if not self._authorized(req):
             raise HttpError(401, "Open the URL rein printed in the terminal.")
         if req.method == "GET" and req.path == "/api/events":

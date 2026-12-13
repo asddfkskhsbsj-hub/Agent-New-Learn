@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sys
 import threading
 import webbrowser
@@ -14,6 +15,7 @@ from rein.core.session import Session
 from rein.runtime import Runtime
 from rein.web.controller import WebController
 from rein.web.server import WebServer
+from rein.web.window import open_window
 from rein.web.workbench import RuntimeFactory, Workbench
 
 
@@ -26,8 +28,10 @@ async def serve(
     on_agent: Callable[[Agent], None] | None = None,
     factory: RuntimeFactory | None = None,
     out: TextIO = sys.stdout,
+    app: bool = False,
 ) -> int:
-    """Serve until cancelled (Ctrl+C), then save the session like the terminal UI does on exit.
+    """Serve until cancelled (Ctrl+C), then save the session like the terminal UI does on exit. ``app``: in
+    a window of its own (rein.web.window), and only while it is open.
 
     ``on_agent`` adjusts the first session's agent before any page sees it (resume flags);
     ``factory`` builds the runtime of another project folder (without it, only ``rt``'s is served)."""
@@ -39,11 +43,17 @@ async def serve(
     await server.start()
     print(f"rein is running at {server.url}", file=out)
     print("Keep this link private: it controls the agent. Ctrl+C stops the server.", file=out, flush=True)
-    if open_browser:  # (a blocking call on some systems: never on the event loop)
-        threading.Thread(target=webbrowser.open, args=(server.url,), daemon=True).start()
+    window = None
+    if app:
+        window = await open_window(server.launch_url())
+    elif open_browser:  # (a blocking call on some systems: never on the event loop)
+        threading.Thread(target=webbrowser.open, args=(server.launch_url(),), daemon=True).start()
     rt.prewarm(controller.session.model)
     try:
-        await asyncio.Event().wait()
+        if app:
+            await _until_closed(window, bench)
+        else:
+            await asyncio.Event().wait()
     finally:
         await server.aclose()
         last = bench.active
@@ -54,3 +64,25 @@ async def serve(
         await bench.aclose()
         print(f"Session {last.session.id} saved.", file=out)
     return 0
+
+
+IDLE_S = 60.0  # an app opened in the default browser: how long without any tab before rein stops
+
+
+async def _until_closed(window: asyncio.subprocess.Process | None, bench: Workbench) -> None:
+    """Serve while the app window is open: until its browser process exits, or, when the page went to the
+    default browser (whose closing rein can't see), until no tab has been connected for IDLE_S."""
+    if window is not None:
+        try:
+            await window.wait()
+        finally:  # (rein stopped first: Ctrl+C in its terminal closes the window too)
+            if window.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    window.terminate()
+        return
+    seen, idle = False, 0.0
+    while idle < (IDLE_S if seen else 3 * IDLE_S):  # (a page that never opened: give up later, not never)
+        await asyncio.sleep(1.0)
+        connected = any(c.tabs for c in bench.controllers.values())
+        seen = seen or connected
+        idle = 0.0 if connected else idle + 1.0

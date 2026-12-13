@@ -176,6 +176,16 @@ hang. Exit code 0 means the turn ended normally.
 rein web                   # opens the same agent in your browser; --port N, --no-open, -c / -r ID, -m ...
 ```
 
+```bash
+rein web --app             # in a window of its own (Edge, Chrome or Chromium in app mode); closing it stops rein
+```
+
+**rein-desktop** is the same, for people who don't use a terminal: each release has a download for Windows,
+macOS and Linux (or `rein-desktop` after `pip install`). It opens the project you used last (or the folder
+you give it, else `~/rein`), and closes with its window. The builds aren't code-signed yet: Windows warns on
+first start ("More info", "Run anyway"); on macOS, right-click the app and choose Open. Without a terminal,
+its messages go to `~/.rein/logs/desktop.log`.
+
 ![rein web with the ops pack: a finished investigation, folded tool calls, and the incident board in the activity panel](images/web-ops.png)
 
 The page streams the reply as it is written, folds tool calls into one line per group ("Read 1 file, searched
