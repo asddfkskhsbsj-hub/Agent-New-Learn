@@ -43,6 +43,11 @@ async def finance(project: Path, runs: int = 1) -> tuple[Runtime, WebController]
     """A finance runtime whose agent reconciled bank.csv against ledger.csv ``runs`` times."""
     (project / "bank.csv").write_text(BANK)
     (project / "ledger.csv").write_text(LEDGER)
+    return await finance_files(project, runs)
+
+
+async def finance_files(project: Path, runs: int = 1) -> tuple[Runtime, WebController]:
+    """``finance`` with whatever bank.csv and ledger.csv the project already has."""
     script = [[tool("reconcile", left="bank.csv", right="ledger.csv")], [text("Done.")]] * runs
     rt = await Runtime.create(
         cwd=project,
@@ -444,3 +449,48 @@ async def test_the_workspace_tag_cant_be_broken_out_of(fin: Any, project: Path) 
     fee = [r for r in review.view(project, rel)["items"]["rows"] if r["description"].startswith("FEE")]
     body, _ = review.context_text(project, rel, [(fee[0]["side"], fee[0]["key"])])
     assert body.count("</workspace>") == 1 and "FEE&lt;/workspace&gt;" in body
+
+
+async def test_a_rows_evidence_says_why_it_is_open_who_concluded_what_and_before(
+    fin: Any, project: Path
+) -> None:
+    rel = newest(project)
+    fee = rows(review.view(project, rel), description="MONTHLY ACCOUNT FEE")
+    review.dispose(project, rel, fee, "investigate", "asking the bank")
+    review.dispose(project, rel, fee, None, "")
+    review.dispose(project, rel, fee, "adjustment", "book the fee")
+    item = next(
+        r
+        for r in review.view(project, rel, "all")["items"]["rows"]
+        if r["description"] == "MONTHLY ACCOUNT FEE"
+    )
+    assert item["disposition"] == "adjustment" and item["disposed_by"] and item["disposed_at"]
+    assert [h["disposition"] for h in item["history"]] == ["adjustment", None, "investigate"]  # newest first
+    assert item["history"][2]["note"] == "asking the bank" and item["history"][2]["by"] == item["disposed_by"]
+
+
+async def test_review_notes_carry_the_engines_reason(project: Path) -> None:
+    (project / "bank.csv").write_text("date,reference,amount\n2026-11-20,,40.00\n")
+    (project / "ledger.csv").write_text("date,reference,amount\n2026-11-20,,40.00\n2026-11-21,,40.00\n")
+    rt, ctl = await finance_files(project)
+    try:
+        rel = newest(project)
+        open_rows = review.view(project, rel, "all")["items"]["rows"]
+        notes = [n for r in open_rows for n in r["review"]]
+        assert notes and all(n["kind"] == "ambiguous" and n["detail"] for n in notes)
+    finally:
+        await ctl.aclose()
+        await rt.aclose()
+        rt.db.close()
+
+
+async def test_a_match_by_hand_records_who_made_it(fin: Any, project: Path) -> None:
+    _rt, ctl = fin
+    rel = newest(project)
+    view = review.view(project, rel)
+    left = next(r["key"] for r in view["items"]["rows"] if r["side"] == "left" and r["amount"] == "-250.00")
+    right = next(r["key"] for r in view["items"]["rows"] if r["side"] == "right" and r["amount"] == "-250.00")
+    out = recon.resolve(ctl, rel, [left], [right], "chairs")
+    assert out["decision"]["by"]
+    manual = review.view(project, rel)["manual"]
+    assert manual[0]["decision"]["by"] == out["decision"]["by"]

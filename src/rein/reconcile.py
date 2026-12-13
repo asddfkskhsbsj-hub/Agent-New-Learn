@@ -292,6 +292,7 @@ class Decision:
     right: tuple[str, ...]
     note: str
     decided_at: str  # ISO 8601
+    by: str = ""  # who decided (a login name; empty in decisions recorded before rein said)
 
 
 @dataclass(slots=True)
@@ -808,7 +809,7 @@ def report(
 
 
 def _decision(d: Decision) -> dict[str, Any]:
-    return {"id": d.id, "note": d.note, "decided_at": d.decided_at}
+    return {"id": d.id, "note": d.note, "decided_at": d.decided_at, "by": d.by}
 
 
 def decision_rows(

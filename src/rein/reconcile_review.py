@@ -21,7 +21,6 @@ has no tool that writes here. Every record also goes to the audit trail (``rein.
 from __future__ import annotations
 
 import datetime as dt
-import getpass
 import hashlib
 import html
 import json
@@ -54,8 +53,19 @@ class ReviewError(ValueError):
 
 @dataclass
 class Journal:
-    dispositions: dict[tuple[str, str, str, str], dict[str, Any]] = field(default_factory=dict)
+    dispositions: dict[tuple[str, str, str, str], dict[str, Any]] = field(default_factory=dict)  # the latest
+    history: dict[tuple[str, str, str, str], list[dict[str, Any]]] = field(
+        default_factory=dict
+    )  # all, in order
     signoffs: dict[str, dict[str, Any]] = field(default_factory=dict)  # report -> its latest signoff/reopen
+
+    def history_for(self, left_file: str, right_file: str) -> dict[tuple[str, str], list[dict[str, Any]]]:
+        """(side, key) -> every disposition recorded for the row (cleared ones included), oldest first."""
+        return {
+            (side, key): h
+            for (lf, rf, side, key), h in self.history.items()
+            if lf == left_file and rf == right_file
+        }
 
     def for_files(self, left_file: str, right_file: str) -> dict[tuple[str, str], dict[str, Any]]:
         """(side, key) -> the disposition record, for one pair of files (cleared ones left out)."""
@@ -102,6 +112,7 @@ def load_journal(root: Path) -> Journal:
             if kind == "disposition":
                 k = (str(r["left_file"]), str(r["right_file"]), str(r["side"]), str(r["key"]))
                 j.dispositions[k] = r
+                j.history.setdefault(k, []).append(r)
             elif kind in ("signoff", "reopen"):
                 j.signoffs[str(r["report"])] = r
             else:
@@ -132,13 +143,6 @@ def _row_id(r: dict[str, Any]) -> tuple[str, str] | None:
 
 def _now() -> str:
     return dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
-
-
-def _who() -> str:
-    try:
-        return getpass.getuser()
-    except (OSError, KeyError, ImportError):  # no login name (a container without a passwd entry)
-        return "unknown"
 
 
 def _note(note: str, required: bool) -> str:
@@ -212,21 +216,23 @@ def _files(head: dict[str, Any]) -> tuple[str, str]:
     return str((src.get("left") or {}).get("file") or ""), str((src.get("right") or {}).get("file") or "")
 
 
-def _review_kinds(path: Path) -> dict[tuple[str, str], list[str]]:
-    """(side, key) -> the review kinds (ambiguous, partial, ...) that name the row."""
-    out: dict[tuple[str, str], list[str]] = defaultdict(list)
+def _review_notes(path: Path) -> dict[tuple[str, str], list[dict[str, str]]]:
+    """(side, key) -> the review notes that name the row: their kind (ambiguous, partial, ...) and the
+    engine's detail (why: "2 candidates within 3 days", ...)."""
+    out: dict[tuple[str, str], list[dict[str, str]]] = defaultdict(list)
     for item in store.iter_rows(path, "review"):
+        note = {"kind": str(item.get("kind")), "detail": str(item.get("detail") or "")}
         for side in engine.SIDES:
             for r in item.get(side) or []:
-                if r.get("key") and item.get("kind") not in out[(side, r["key"])]:
-                    out[(side, r["key"])].append(str(item.get("kind")))
+                if r.get("key") and note not in out[(side, r["key"])]:
+                    out[(side, r["key"])].append(note)
     return out
 
 
 Version = tuple[int, int, int]  # a file's (inode, mtime_ns, size): a replaced or appended file is another
 _derived: dict[
     tuple[Path, Version], dict[str, Any]
-] = {}  # per report version: its review kinds, manual matches
+] = {}  # per report version: its review notes, manual matches
 _summaries: dict[tuple[Path, Version, Version], dict[str, Any]] = {}  # per report and journal version
 
 
@@ -248,7 +254,7 @@ def _bounded_put(cache: dict[Any, Any], key: Any, value: Any, size: int = 8) -> 
 
 def _report_parts(path: Path) -> dict[str, Any]:
     """What the workspace shows of a report besides the page of rows, read once per version of the file: the
-    review kinds per row and the matches made by hand (a report of 200,000 matches is read once, not on
+    review notes per row and the matches made by hand (a report of 200,000 matches is read once, not on
     every click)."""
     key = (path, _version(path))
     with _cache_lock:
@@ -256,7 +262,7 @@ def _report_parts(path: Path) -> dict[str, Any]:
     if hit is not None:
         return hit
     manual = [m for m in store.iter_rows(path, "matches") if m.get("decision")]
-    return _bounded_put(_derived, key, {"kinds": _review_kinds(path), "manual": manual})
+    return _bounded_put(_derived, key, {"notes": _review_notes(path), "manual": manual})
 
 
 def _summary(
@@ -274,13 +280,26 @@ def _summary(
     return _bounded_put(_summaries, key, summary)
 
 
-def _item(r: dict[str, Any], disp: dict[str, Any] | None, kinds: list[str]) -> dict[str, Any]:
+HISTORY_SHOWN = 20  # dispositions of one row shown with it, newest first
+
+
+def _item(
+    r: dict[str, Any], disp: dict[str, Any] | None, notes: list[dict[str, str]], history: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """An unmatched row with its evidence: what it says (the report's fields: file, row, date, reference,
+    description, amount), why the rules left it open (``review``), what a person concluded (``disposition``,
+    its reason, who and when) and every earlier conclusion (``history``)."""
     return {
         **r,
         "disposition": disp.get("disposition") if disp else None,
         "disposition_note": disp.get("note") if disp else None,
         "disposed_at": disp.get("at") if disp else None,
-        "review": kinds,
+        "disposed_by": disp.get("by") if disp else None,
+        "review": notes,
+        "history": [
+            {k: h.get(k) for k in ("disposition", "note", "at", "by")}
+            for h in reversed(history[-HISTORY_SHOWN:])
+        ],
     }
 
 
@@ -331,7 +350,7 @@ def runs(root: Path, limit: int = 100) -> list[dict[str, Any]]:
 def view(root: Path, rel: str, which: str = "open", offset: int = 0, limit: int = 100) -> dict[str, Any]:
     """One report as the workspace shows it: its head, sign-off state and readiness, and one page of its
     unmatched rows (``which``: open ones, i.e. without an explaining disposition; explained ones; all),
-    each with its disposition and the review kinds that name it; and the matches made by hand."""
+    each with its evidence (``_item``); and the matches made by hand."""
     if which not in FILTERS:
         raise ReviewError(f"which is one of {', '.join(FILTERS)}")
     offset, limit = max(0, offset), max(1, min(limit, store.PAGE_MAX))
@@ -339,7 +358,8 @@ def view(root: Path, rel: str, which: str = "open", offset: int = 0, limit: int 
     journal = load_journal(root)
     disp = journal.for_files(*_files(head))
     parts = _report_parts(path)
-    kinds = parts["kinds"]
+    notes = parts["notes"]
+    history = journal.history_for(*_files(head))
     summary = _summary(root, path, head, disp)
     items, total = [], 0
     for r in store.iter_rows(path, "unmatched"):
@@ -348,7 +368,7 @@ def view(root: Path, rel: str, which: str = "open", offset: int = 0, limit: int 
         if which != "all" and (_status(d) == "explained") != (which == "explained"):
             continue
         if offset <= total < offset + limit:
-            items.append(_item(r, d, kinds.get(k, []) if k else []))
+            items.append(_item(r, d, notes.get(k, []) if k else [], history.get(k, []) if k else []))
         total += 1
     manual = parts["manual"]
     return {
@@ -389,7 +409,7 @@ def _dispose(
     if len(found) != len(wanted):
         raise ReviewError("a chosen row is not an unmatched row of this report (reload: it may have changed)")
     left_file, right_file = _files(head)
-    at, by = _now(), _who()
+    at, by = _now(), store.who()
     records = []
     for side, key in rows:
         r = found[(side, key)]
@@ -437,7 +457,7 @@ def _sign_off(root: Path, rel: str, note: str) -> dict[str, Any]:
         "digest": digest(path),
         "note": note,
         "at": _now(),
-        "by": _who(),
+        "by": store.who(),
     }
     _append(root, record)
     return record
@@ -449,7 +469,7 @@ def _reopen(root: Path, rel: str, note: str) -> dict[str, Any]:
     path, rel, _head = _report(root, rel)
     if signoff_state(load_journal(root), rel, path)["state"] == "open":
         raise ReviewError("this reconciliation is not signed off")
-    record = {"kind": "reopen", "report": rel, "note": note, "at": _now(), "by": _who()}
+    record = {"kind": "reopen", "report": rel, "note": note, "at": _now(), "by": store.who()}
     _append(root, record)
     return record
 
@@ -485,7 +505,7 @@ def context_text(root: Path, rel: str, rows: list[tuple[str, str]]) -> tuple[str
     rows = rows[:MAX_CONTEXT_ROWS]
     wanted = set(rows)
     disp = load_journal(root).for_files(*_files(head))
-    kinds = _review_kinds(path) if wanted else {}
+    notes = _review_notes(path) if wanted else {}
     src = head.get("sources") or {}
     names: dict[str, str] = {s: str((src.get(s) or {}).get("name") or s) for s in engine.SIDES}
     lines = []
@@ -495,7 +515,8 @@ def context_text(root: Path, rel: str, rows: list[tuple[str, str]]) -> tuple[str
             continue
         d = disp.get(k)
         state = d["disposition"] if d else "no disposition"
-        review = f", review: {', '.join(kinds[k])}" if kinds.get(k) else ""
+        why = "; ".join(f"{n['kind']} ({n['detail']})" for n in notes.get(k, []))
+        review = f", review: {why}" if why else ""
         amount = f"{r.get('amount')} {r.get('currency') or ''}".strip()
         what = " · ".join(
             str(x)

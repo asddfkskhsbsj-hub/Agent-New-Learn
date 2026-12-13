@@ -1,7 +1,7 @@
 // Settings: appearance (this browser only), personal instructions, models and keys, permissions,
 // usage and long-term memory. Writes go through the same code as the terminal (rein.web.panels).
 import { api, toast } from "./api.js";
-import { $, badge, button, empty, fmtMoney, fmtNum, fmtTokens, h, icon } from "./dom.js";
+import { $, badge, button, empty, fmtMoney, fmtNum, fmtTokens, h, icon, openMenu } from "./dom.js";
 
 // ---------------------------------------------------------------------------- appearance
 
@@ -50,7 +50,15 @@ export function openSettings(which) {
   if (!dialog.open) dialog.showModal();
   renderSettings();
 }
-$("settings-btn").addEventListener("click", () => openSettings());
+// The sidebar's foot: the settings people go to most, one click from anywhere (Ctrl+, opens them all).
+$("settings-btn").addEventListener("click", (e) => openMenu(e.currentTarget, [
+  { label: "Settings", icon: "gear", hint: "Ctrl+,", onclick: () => openSettings("general") },
+  "sep",
+  { label: "Usage", icon: "pulse", onclick: () => openSettings("usage") },
+  { label: "Permissions", icon: "shield", onclick: () => openSettings("permissions") },
+  { label: "Memory", icon: "memory", onclick: () => openSettings("memory") },
+  { label: "Instructions", icon: "edit", onclick: () => openSettings("instructions") },
+], "above"));
 $("settings-close").addEventListener("click", () => dialog.close());
 dialog.addEventListener("click", (e) => { if (e.target === dialog) dialog.close(); });
 document.addEventListener("keydown", (e) => {

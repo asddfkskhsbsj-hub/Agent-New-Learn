@@ -339,8 +339,10 @@ workspace. Ask the agent to reconcile two files; its report opens there, and you
 
 - **The strip** at the top says, per currency, the difference between the two files, how much of it you have
   explained, and what is unexplained, then what still stands in the way of sign-off.
-- **The queue** lists the rows left open (**Open**, **Explained**, **All**), with the review notes the rules
-  attached (ambiguous, partial, duplicate, currency) and fees or interest marked. Tick rows on any page; the
+- **The queue** lists the rows left open (**Open**, **Explained**) and what matched (**Matched**, with each
+  match's rule and the basis it rests on). Each row opens onto its evidence: where it is in its file, what it
+  says, why the rules left it open, what was concluded by whom and when, and before that. On a phone each row
+  is a card with every field shown. Tick rows on any page; the
   bar that appears sums them per side. **Match** records them as one match by hand (as described above);
   **Mark as** says what they are: a **timing** difference that clears in a later period, an **adjustment** to
   book in the ledger, the other side's **error**, or **being investigated**. Each needs a reason. These go to
@@ -351,7 +353,8 @@ workspace. Ask the agent to reconcile two files; its report opens there, and you
   (timing, adjustment or error; "being investigated" isn't). It records your name, the time, a note, and the
   SHA-256 of the report: a report changed afterwards shows as changed since sign-off, not as signed off. A
   signed-off report is closed: no match, undo or disposition changes it until you **Reopen** it, with a reason.
-- **Workpaper** writes `<report>.workpaper.md` next to the report (also listed in Artifacts): the tie-out, the
+- The bar holds the report (switch reports there), its state, **Sign off** or **Reopen**, and `⋯` for the
+  rest. **Workpaper** (in `⋯`) writes `<report>.workpaper.md` next to the report (also listed in Artifacts): the tie-out, the
   matches by rule and by hand, every reconciling item grouped by what you said it is with your reasons, the
   totals of each group, and the sign-off.
 

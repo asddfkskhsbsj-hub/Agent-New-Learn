@@ -21,6 +21,7 @@ import asyncio
 import contextlib
 import csv
 import datetime as dt
+import getpass
 import io
 import json
 import logging
@@ -321,6 +322,7 @@ def load_decisions(root: Path, left_file: str, right_file: str) -> list[engine.D
                     tuple(map(str, d["right"])),
                     str(d["note"]),
                     str(d["decided_at"]),
+                    str(d.get("by") or ""),
                 )
             )
         except (ValueError, KeyError, TypeError) as e:
@@ -329,6 +331,14 @@ def load_decisions(root: Path, left_file: str, right_file: str) -> list[engine.D
 
 
 MAX_NOTE = 500
+
+
+def who() -> str:
+    """The login name a person's decision is recorded under ("unknown" where there is none)."""
+    try:
+        return getpass.getuser()
+    except (OSError, KeyError, ImportError):  # (a container without a passwd entry)
+        return "unknown"
 
 
 def resolve(
@@ -352,6 +362,7 @@ def resolve(
         tuple(right),
         note,
         dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+        who(),
     )
     rows = engine.decision_rows(report, decision.left, decision.right)
     updated = engine.apply_decision(report, decision)  # raises when the rows don't qualify
@@ -367,6 +378,7 @@ def resolve(
         "currency": rows["left"][0].get("currency") or "",
         "amount": updated["matches"][-1]["amount"],
         "note": note,
+        "by": decision.by,
         "report": path.relative_to(root.resolve()).as_posix(),
     }
     _reports_dir(root)  # (still real folders in the project)
@@ -389,6 +401,7 @@ def revoke(root: Path, rel: str, decision_id: str) -> tuple[dict[str, Any], dict
     record = {
         "revokes": decision_id,
         "decided_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+        "by": who(),
         "left_file": report["sources"]["left"]["file"],
         "right_file": report["sources"]["right"]["file"],
         "report": path.relative_to(root.resolve()).as_posix(),

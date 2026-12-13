@@ -670,6 +670,11 @@ no such browser, it stops a minute after the last tab disconnected. rein-desktop
 by `packaging/build_desktop.py`) runs that for the last project; being frozen, it is also the regex
 worker (`--rein-regex-worker`), and `--smoke` checks a build before it ships.
 
+**The design scales.** `app.css` declares its scales once (`:root`: `--s-*` spacing in multiples of 4,
+radii 4/8/12/16/20, icon 16, control 32, row 36) and every rule uses them; a nested corner is concentric
+(inner radius = outer radius - padding). A workspace's table becomes labelled cards in a narrow container
+(`@container`), so a field is never dropped for width, and nothing is shown only on hover.
+
 **The page's modules.** `web/static/js/` holds native ES modules (no build step; the server serves exactly
 the files the package ships, `server._static_routes`). Dependencies point one way, and modules never import
 each other to notify: they `emit` and `on` through the bus in `api.js`.

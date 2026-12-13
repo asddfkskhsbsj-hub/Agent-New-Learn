@@ -458,7 +458,7 @@ def test_rows_the_rules_left_open_can_be_matched_by_hand(page: Any, serve: Any, 
     send(page, "reconcile")
     page.wait_for_selector("text=One cheque to match.")
     idle(page)
-    page.click('#layout-switch button:has-text("Chat")')  # (the finance pack opens in its workspace)
+    page.click('#layout-switch button[aria-label="Chat"]')  # (the finance pack opens in its workspace)
     page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
     view = page.locator(".thread .recon")
     bar = view.locator(".recon-resolve")
@@ -499,7 +499,7 @@ def test_a_long_list_is_paged_and_a_match_by_hand_can_be_undone(page: Any, serve
     idle(page)
     page.on("dialog", lambda d: d.accept())
     # The finance pack opens in its workspace; the full report with its paging is the chat's, full width.
-    page.click('#layout-switch button:has-text("Chat")')
+    page.click('#layout-switch button[aria-label="Chat"]')
     checkboxes = "() => document.querySelectorAll('.thread .recon .recon-table input[type=checkbox]').length"
     page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
     assert page.evaluate(checkboxes) == 200  # 252 open rows, the first page of 200 in the chat
@@ -589,7 +589,8 @@ def test_settings_save_instructions_memory_and_mode(page: Any, serve: Any, rein_
     s = serve([])
     page.goto(s.url)
     page.wait_for_selector("#model-btn span")
-    page.click("#settings-btn")
+    page.click("#settings-btn")  # the sidebar's foot: a menu, Settings first
+    page.click('.menu .menu-item:has-text("Settings")')
     page.wait_for_selector("dialog#settings[open]")
     page.click('dialog#settings .seg button:has-text("Dark")')
     assert page.evaluate("document.documentElement.dataset.theme") == "dark"
@@ -689,9 +690,9 @@ def reconciled(page: Any, serve: Any, project: Path, after: list[Any] | None = N
 
 def test_the_workspace_takes_an_item_from_open_to_sign_off(page: Any, serve: Any, project: Path) -> None:
     reconciled(page, serve, project)
-    assert page.locator(".ws-queue .ws-table tbody tr").count() == 3
+    assert page.locator(".ws-queue .ws-table tbody tr:not(.ws-evidence)").count() == 3
     assert "3 open items without a disposition" in page.inner_text(".ws-blockers")
-    assert page.locator('.ws-head button:has-text("Sign off")').is_disabled()
+    assert page.locator('#bar-slot button:has-text("Sign off")').is_disabled()
     # In the dock the chat's report is a summary: its detail is the workspace's.
     assert page.locator(".chat .recon .recon-section").first.is_hidden()
     # The cheque and INV-6001 are 15 days apart (no rule pairs them): match them by hand.
@@ -700,7 +701,9 @@ def test_the_workspace_takes_an_item_from_open_to_sign_off(page: Any, serve: Any
     assert "they balance" in page.inner_text(".ws-picked")
     page.get_by_label("Reason", exact=True).fill("Cheque 1043 paid the chairs")
     page.click('.ws-actions button:has-text("Match")')
-    page.wait_for_function("() => document.querySelectorAll('.ws-queue .ws-table tbody tr').length === 1")
+    page.wait_for_function(
+        "() => document.querySelectorAll('.ws-queue .ws-table tbody tr:not(.ws-evidence)').length === 1"
+    )
     # The fee: an adjustment to book.
     page.locator("#workspace").get_by_label("Choose bank.csv row 4", exact=True).check()
     page.get_by_label("Reason", exact=True).fill("Book the November account fee")
@@ -712,20 +715,21 @@ def test_the_workspace_takes_an_item_from_open_to_sign_off(page: Any, serve: Any
     )
     page.click('.ws-filter button:has-text("Explained")')
     page.wait_for_selector('.ws-queue .ws-table .badge:text-is("Adjustment")')
-    page.click('.ws-head button:has-text("Sign off")')
+    page.click('#bar-slot button:has-text("Sign off")')
     page.fill(".ws-dialog textarea", "Agreed to the November statement")
     page.click('.ws-dialog button:has-text("Sign off")')
-    page.wait_for_selector('.ws-head .badge:text-is("Signed off")')
-    assert page.locator(
-        ".ws-queue .ws-table input[type=checkbox]"
-    ).first.is_disabled()  # closed until reopened
-    page.click('.ws-head button:has-text("Reopen")')
+    page.wait_for_selector('#bar-slot .badge:text-is("Signed off")')
+    assert (
+        page.locator(".ws-queue input[type=checkbox]").count() == 0
+    )  # closed until reopened: nothing to pick
+    page.click('#bar-slot button:has-text("Reopen")')
     reopen = page.locator('.ws-dialog button:has-text("Reopen")')
     assert reopen.is_disabled()  # a reason is required
     page.fill(".ws-dialog textarea", "The bank corrected the fee")
     reopen.click()
-    page.wait_for_selector('.ws-head .badge:text-is("Not signed off")')
-    page.click('.ws-head button:has-text("Workpaper")')
+    page.wait_for_selector('#bar-slot .badge:text-is("Differences")')
+    page.click('#bar-slot button[aria-label="More actions"]')  # the rest of the actions, folded
+    page.click('.menu-item:has-text("workpaper")')
     page.wait_for_selector('.list-title:has-text(".workpaper.md")')  # shown among the Artifacts
     paper = next((project / ".rein" / "reconciliations").glob("*.workpaper.md")).read_text()
     assert "Book the November account fee" in paper and "Cheque 1043 paid the chairs" in paper
@@ -738,8 +742,11 @@ def test_the_agent_beside_the_workspace_is_told_what_is_selected(
     assert "bank.csv ↔ ledger.csv" in page.inner_text("#context-chip")
     page.locator("#workspace").get_by_label("Choose bank.csv row 4", exact=True).check()
     assert "1 selected row" in page.inner_text("#context-chip")
-    page.click('.ws-actions button:has-text("Ask")')  # puts a question in the agent's box
-    assert page.input_value("#input").startswith("What explains the selected rows?")
+    page.locator(
+        '.ws-queue tr:has-text("bank.csv · 4") .ws-expand'
+    ).click()  # the fee's evidence, and a question
+    page.click('.ws-evidence button:has-text("Ask about this row")')
+    assert page.input_value("#input").startswith("What explains this row?")
     page.press("#input", "Enter")
     page.wait_for_selector("text=That is the monthly account fee.")
     idle(page)
@@ -759,7 +766,7 @@ def test_workspace_and_chat_switch_and_the_dock_folds(page: Any, serve: Any, pro
     assert page.locator("#chat").is_hidden() and page.locator("#workspace").is_visible()
     page.keyboard.press("Control+j")
     page.wait_for_selector("#chat", state="visible")
-    page.click('#layout-switch button:has-text("Chat")')
+    page.click('#layout-switch button[aria-label="Chat"]')
     assert page.get_attribute("#app", "data-mode") == "chat" and page.locator("#workspace").is_hidden()
     page.reload()  # the choice is remembered for this project
     page.wait_for_selector("#model-btn span")

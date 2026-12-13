@@ -25,6 +25,7 @@ const layoutKey = () => `rein-layout:${app.state?.project || ""}`;
 function setMode(next, name) {
   if (mounted && (next !== "workspace" || name !== mounted.name)) {
     workspaces[mounted.name]?.unmount?.();
+    $("bar-slot").replaceChildren();
     mounted = null;
   }
   mode = next;
@@ -32,6 +33,9 @@ function setMode(next, name) {
   appEl.dataset.mode = next;
   view.hidden = next !== "view";
   ws.hidden = next !== "workspace";
+  // Beside a workspace the bar carries the workspace's own title and actions; the chat's title is the chat's.
+  $("bar-slot").hidden = next !== "workspace";
+  $("chat-title").hidden = next === "workspace";
   chat.hidden = next === "view";
   for (const b of document.querySelectorAll(".side-nav [data-view]")) b.classList.toggle("current", next === "view" && b.dataset.view === name);
   for (const b of document.querySelectorAll(".side-nav [data-workspace]")) b.classList.toggle("current", next === "workspace" && b.dataset.workspace === name);
@@ -60,7 +64,7 @@ export function showWorkspace(name, ctx) {
   if (mounted?.name === name) { if (ctx) spec.show?.(ctx); return setMode("workspace", name); }
   setMode("workspace", name);
   mounted = { name };
-  spec.mount(ws, ctx || {});
+  spec.mount(ws, { ...ctx, bar: $("bar-slot") });
 }
 
 // Where a project starts: its workspace, unless you chose the chat there last time.
@@ -85,7 +89,8 @@ function renderSwitch() {
   box.hidden = !first;
   if (!first) return;
   const spec = workspaces[first];
-  const item = (on_, label, ic, go) => h("button", { type: "button", role: "radio", "aria-checked": String(on_), onclick: go }, icon(ic), h("span", null, label));
+  // Icons only (the sidebar's top row): each says what it shows to assistive tech and on hover.
+  const item = (on_, label, ic, go) => h("button", { type: "button", role: "radio", "aria-checked": String(on_), "aria-label": label, title: label, onclick: go }, icon(ic));
   box.replaceChildren(
     item(mode === "workspace", spec.title, spec.icon, () => showWorkspace(first)),
     item(mode === "chat", "Chat", "chat", () => showChat()));

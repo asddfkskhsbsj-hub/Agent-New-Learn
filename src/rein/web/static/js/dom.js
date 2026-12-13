@@ -59,6 +59,7 @@ const ICONS = {
   chat: "M4 5.5A1.5 1.5 0 0 1 5.5 4h9A1.5 1.5 0 0 1 16 5.5v6a1.5 1.5 0 0 1-1.5 1.5H9l-3.5 3v-3h0A1.5 1.5 0 0 1 4 11.5z",
   sign: "M4 14.5c2-1 3-4 4.5-4s.5 3 2 3 2-2.5 3.5-2.5M4 16.5h12",
   download: "M10 4.5v8m-3.5-3.5L10 12.5l3.5-3.5M4.5 15.5h11",
+  more: "M5 10h.01M10 10h.01M15 10h.01",
 };
 
 export function icon(name, cls) {
@@ -122,4 +123,41 @@ export function ago(ts) {
   if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
   if (s < 86400 * 7) return `${Math.floor(s / 86400)} d ago`;
   return new Date(ts * 1000).toLocaleDateString();
+}
+
+// ---------------------------------------------------------------------------- menus
+
+// A menu of actions at `anchor`: items are { label, icon, hint, onclick, disabled } or "sep". It closes on a
+// pick, a click outside or Esc (focus goes back to the anchor), and the anchor's aria-expanded follows it.
+// `place`: "below" (default) or "above" the anchor; it is kept inside the window either way.
+let openOne = null;
+export function openMenu(anchor, items, place = "below") {
+  openOne?.close();
+  const box = h("div", { class: "menu", role: "menu" }, items.map((it) => it === "sep"
+    ? h("div", { class: "menu-sep", role: "separator" })
+    : h("button", {
+      class: "menu-item", type: "button", role: "menuitem", disabled: it.disabled,
+      onclick: () => { close(); it.onclick(); },
+    }, it.icon ? icon(it.icon) : null, h("span", { class: "menu-label" }, it.label), it.hint ? h("kbd", { class: "menu-hint" }, it.hint) : null)));
+  document.body.append(box);
+  const r = anchor.getBoundingClientRect();
+  const left = Math.max(8, Math.min(r.left, innerWidth - box.offsetWidth - 8));
+  const top = place === "above" ? r.top - box.offsetHeight - 4 : r.bottom + 4;
+  box.style.left = `${left}px`;
+  box.style.top = `${Math.max(8, Math.min(top, innerHeight - box.offsetHeight - 8))}px`;
+  anchor.setAttribute("aria-expanded", "true");
+  const outside = (e) => { if (!box.contains(e.target) && !anchor.contains(e.target)) close(); };
+  const esc = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(); anchor.focus(); } };
+  function close() {
+    box.remove();
+    anchor.setAttribute("aria-expanded", "false");
+    document.removeEventListener("pointerdown", outside, true);
+    document.removeEventListener("keydown", esc, true);
+    if (openOne?.box === box) openOne = null;
+  }
+  document.addEventListener("pointerdown", outside, true);
+  document.addEventListener("keydown", esc, true);
+  box.querySelector(".menu-item:not(:disabled)")?.focus();
+  openOne = { box, close };
+  return close;
 }

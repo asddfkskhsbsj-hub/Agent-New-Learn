@@ -27,7 +27,19 @@ How a release is made: [CONTRIBUTING.md](CONTRIBUTING.md#releasing).
 - **Releases**: a tagged version is checked against the package and this changelog, tested, built and
   published as a GitHub release by `.github/workflows/release.yml`.
 
+- **Evidence in the reconciliation workspace**: every open row opens, by a click, onto where it is in its
+  file, what it says, why the rules left it open, what was concluded about it by whom and when, and every
+  earlier conclusion. A Matched tab shows each match with its rule and the basis it rests on, and who made a
+  match by hand. Matches by hand and dispositions record who made them.
+
 ### Changed
+
+- The web UI follows one set of scales: spacing in multiples of 4, radii 4/8/12/16/20 (nested ones
+  concentric), icons 16, controls 32, rows 36, type 12/13/14/16. The sidebar has one left line and rhythm;
+  the mode switch is two icons in its top row; its foot is a menu of the settings people open most.
+- The reconciliation workspace's title, state and actions sit in the bar (secondary actions in a `⋯` menu);
+  on a phone each row is a card with every field shown, the reference included. Nothing is shown only on
+  hover.
 
 - Commands now run sandboxed where bubblewrap or `sandbox-exec` is available: a tool that writes outside the
   project and the usual caches needs that folder in `shell.sandbox_writable` (or `shell.sandbox = "off"`).
