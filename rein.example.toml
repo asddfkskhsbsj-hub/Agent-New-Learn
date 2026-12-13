@@ -78,7 +78,9 @@ scrub_env_extra = []             # more names to remove from commands and hooks,
 
 # [sandbox]                      # an OS sandbox around the agent's commands (docs/GUIDE.md#the-sandbox).
 # mode = "off"                   # "on" (Linux: bubblewrap, macOS: sandbox-exec) or "required" (never outside it)
-# network = false                # sandboxed commands reach the network
+# network = false                # sandboxed commands reach the whole network
+# allowed_hosts = []             # with the network off: hosts still reachable over HTTP(S), through rein's
+#                                # proxy, e.g. ["pypi.org", "files.pythonhosted.org", "*.npmjs.org"]
 # auto_allow = false             # contained commands run without asking (only with network = false)
 # writable = []                  # more paths commands may write, e.g. ["~/.cache", "~/.npm"]
 # hidden = []                    # more paths commands may not read

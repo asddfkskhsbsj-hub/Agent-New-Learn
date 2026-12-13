@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field, PrivateAttr
 
 from rein.core.permissions import Decision, PermissionCheck
 from rein.tools.base import Tool, ToolContext, ToolResult, error
-from rein.tools.shell import Bash, BashInput, Execution, sandbox_note
+from rein.tools.shell import Bash, BashInput, Execution, refused_note, sandbox_note
 
 _MANIFEST_LIMIT = 1 << 20  # manifests larger than this are not read (they are not manifests)
 _MAX_FAILURES = 25
@@ -389,6 +389,8 @@ class RunChecks(Tool):
         if isinstance(ran, ToolResult):  # the shell could not start
             return ran
         res = render(check, command, ran)
+        if ran.refused_hosts and isinstance(res.content, str):
+            res.content += "\n\n" + refused_note(ran.refused_hosts)
         if ran.sandboxed and (ran.timed_out or ran.code != 0) and isinstance(res.content, str):
             again = f"run `{command}` with bash and outside_sandbox: true"
             res.content += "\n\n" + sandbox_note(ctx, again)

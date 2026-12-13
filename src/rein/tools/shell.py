@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import dataclasses
 import os
 import re
 import shlex
@@ -40,7 +41,7 @@ from typing import Any, BinaryIO
 
 from pydantic import BaseModel, Field
 
-from rein import sandbox, textio
+from rein import netproxy, sandbox, textio
 from rein.core.events import ToolProgress
 from rein.core.permissions import Decision, PermissionCheck
 from rein.paths import create_new, expand_user, is_within, open_for_write, outputs_dir
@@ -90,6 +91,7 @@ class Execution:
     seconds: float
     cwd: Path  # the working directory it started in
     sandboxed: bool = False  # it ran in the OS sandbox (rein.sandbox)
+    refused_hosts: list[str] = dataclasses.field(default_factory=list)  # the allowlist kept it from these
 
 
 class BashInput(BaseModel):
@@ -198,6 +200,8 @@ class Bash(Tool):
             parts.append(f"Exit code: {code}")
         if ctx.cwd != ran.cwd:
             parts.append(f"[Working directory is now {ctx.cwd}]")
+        if ran.refused_hosts:
+            parts.append(refused_note(ran.refused_hosts))
         if ran.sandboxed and (ran.timed_out or code not in (0, None)):
             parts.append(sandbox_note(ctx))
         last = [ln for ln in output.strip().splitlines() if ln.strip()]
@@ -261,6 +265,7 @@ class Bash(Tool):
             except Exception as e:  # never run it unsandboxed instead
                 return error(f"Could not prepare the sandbox: {e}", summary="sandbox failed")
         scratch: Path | None = None
+        proxy: netproxy.FilterProxy | None = None
         if boxed:  # the marker goes in a directory the sandbox lets the command write
             scratch = Path(tempfile.mkdtemp(prefix="rein-sbx-"))
             marker = str(scratch / "cwd")
@@ -280,7 +285,19 @@ class Bash(Tool):
                 argv = [shell, "-c", script]
             if boxed:
                 assert box is not None and box.backend is not None and scratch is not None and pol is not None
-                wrapped = sandbox.wrap(box.backend, box.detail, pol, argv, cwd=cwd, scratch=scratch)
+                where: Path | int | None = None
+                if pol.proxied:  # the allowlist: a filtering proxy for this command's lifetime
+                    proxy = netproxy.FilterProxy(netproxy.AllowList.parse(pol.allowed_hosts))
+                    if box.backend == "bwrap":
+                        where = scratch / "proxy.sock"
+                        await proxy.listen_unix(where)
+                        port = netproxy.BRIDGE_PORT
+                    else:
+                        where = port = await proxy.listen_tcp()
+                    netproxy.proxy_env(env, f"http://{proxy.credentials}@127.0.0.1:{port}")
+                wrapped = sandbox.wrap(
+                    box.backend, box.detail, pol, argv, cwd=cwd, scratch=scratch, proxy=where
+                )
                 argv = wrapped.argv
                 env.update(wrapped.env)
             proc = await asyncio.create_subprocess_exec(
@@ -295,6 +312,8 @@ class Bash(Tool):
         except (OSError, ValueError) as e:  # ValueError: a NUL byte or an unencodable character
             _read_marker(marker)  # removes it
             _remove(script_file)
+            if proxy is not None:
+                await proxy.close()
             if scratch is not None:
                 shutil.rmtree(scratch, ignore_errors=True)
             return error(f"Could not start {shell}: {e}. {NO_BASH_HELP}", summary="shell failed to start")
@@ -315,18 +334,36 @@ class Bash(Tool):
             capture.close()
             _remove(script_file)
             new_cwd = _read_marker(marker)
+            if proxy is not None:
+                await proxy.close()
             if scratch is not None:
                 shutil.rmtree(scratch, ignore_errors=True)
         if new_cwd and new_cwd.is_dir():
             ctx.cwd = new_cwd
         return Execution(
-            capture.render(), proc.returncode, timed_out, timeout, time.monotonic() - t0, cwd, sandboxed=boxed
+            capture.render(),
+            proc.returncode,
+            timed_out,
+            timeout,
+            time.monotonic() - t0,
+            cwd,
+            sandboxed=boxed,
+            refused_hosts=list(proxy.refused) if proxy is not None else [],
         )
+
+
+def refused_note(hosts: list[str]) -> str:
+    """What the model is told when the allowlist kept a command from hosts it asked for."""
+    return (
+        f"[Network: the sandbox refused {', '.join(hosts)}: not in sandbox.allowed_hosts. If the command "
+        "needs it, tell the user which host to allow.]"
+    )
 
 
 def sandbox_note(ctx: ToolContext, again: str = "run it again with outside_sandbox: true") -> str:
     """What the model is told after a sandboxed command failed (the sandbox may be why)."""
-    note = sandbox.FAILED_NOTE.format(limits=sandbox.limits(ctx.settings.sandbox.network), again=again)
+    cfg = ctx.settings.sandbox
+    note = sandbox.FAILED_NOTE.format(limits=sandbox.limits(cfg.network, cfg.allowed_hosts), again=again)
     if ctx.settings.sandbox.mode == "required":
         note = note.split(" If it failed", 1)[0] + " Commands can't run outside it here.]"
     return note

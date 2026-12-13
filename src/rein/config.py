@@ -134,8 +134,12 @@ class SandboxConfig(_Model):
     mode: Literal["off", "on", "required"] = "off"
     # Sandboxed commands reach the network. Off, they can't send what they read anywhere.
     network: bool = False
+    # With the network off: hosts commands may still reach over HTTP(S), through a filtering proxy
+    # (rein.netproxy): "pypi.org", "*.npmjs.org" (subdomains), "example.com:8443". Tools must honour
+    # HTTPS_PROXY; a host listed here can receive what a command sends it.
+    allowed_hosts: list[str] = Field(default_factory=list)
     # Commands that would ask run without asking, because the sandbox contains them. Only with the network
-    # off, and never for opaque commands or ones that get a danger warning; deny rules and plan mode still
+    # off (allowed_hosts may be set), and never for opaque commands or ones that get a danger warning; deny rules and plan mode still
     # apply. Inside the project such a command can change anything: keep your work in git.
     auto_allow: bool = False
     # More paths commands may write besides the project, permissions.additional_dirs and a private /tmp
@@ -143,6 +147,15 @@ class SandboxConfig(_Model):
     writable: list[str] = Field(default_factory=list)
     # More paths commands may not read, on top of rein's home and the usual credential stores.
     hidden: list[str] = Field(default_factory=list)
+
+    @field_validator("allowed_hosts")
+    @classmethod
+    def _hosts(cls, v: list[str]) -> list[str]:
+        from rein.netproxy import parse_pattern
+
+        for raw in v:
+            parse_pattern(raw)  # (raises ValueError with what is wrong)
+        return v
 
 
 class WebConfig(_Model):

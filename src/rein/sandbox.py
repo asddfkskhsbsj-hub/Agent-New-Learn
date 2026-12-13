@@ -35,6 +35,7 @@ from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from rein.netproxy import BRIDGE, BRIDGE_PORT
 from rein.paths import expand_user, rein_home
 from rein.procutil import which
 
@@ -93,6 +94,11 @@ class Policy:
     # first: they may not be renamed or removed, or a command could move the protected path aside and
     # put a writable one in its place.
     pinned: tuple[Path, ...] = ()
+    allowed_hosts: tuple[str, ...] = ()  # with no network: hosts reachable through rein's proxy
+
+    @property
+    def proxied(self) -> bool:
+        return not self.network and bool(self.allowed_hosts)
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +108,7 @@ class Status:
     detail: str  # the binary in use, or why there is none
     network: bool = False
     auto_allow: bool = False
+    allowed_hosts: tuple[str, ...] = ()
 
     @property
     def active(self) -> bool:
@@ -124,7 +131,14 @@ class Status:
         if self.backend is None:
             what = "every command is refused" if self.mode == "required" else "commands run unsandboxed"
             return f"unavailable ({self.detail}): {what}"
-        parts = [self.backend, "network on" if self.network else "no network"]
+        net = (
+            "network on"
+            if self.network
+            else f"network: {len(self.allowed_hosts)} host{'s' if len(self.allowed_hosts) != 1 else ''}"
+            if self.allowed_hosts
+            else "no network"
+        )
+        parts: list[str] = [self.backend, net]
         if self.auto_allows:
             parts.append("commands run without asking")
         if self.mode == "required":
@@ -137,9 +151,9 @@ def status(settings: Settings, exclude: Iterable[Path] = ()) -> Status:
     ``bwrap`` binary must not come from (the project)."""
     cfg = settings.sandbox
     if cfg.mode == "off":
-        return Status("off", None, "", cfg.network, cfg.auto_allow)
+        return Status("off", None, "", cfg.network, cfg.auto_allow, tuple(cfg.allowed_hosts))
     backend, detail = find_backend(tuple(p.resolve() for p in exclude))
-    return Status(cfg.mode, backend, detail, cfg.network, cfg.auto_allow)
+    return Status(cfg.mode, backend, detail, cfg.network, cfg.auto_allow, tuple(cfg.allowed_hosts))
 
 
 def find_backend(exclude: tuple[Path, ...] = ()) -> tuple[Backend | None, str]:
@@ -221,7 +235,13 @@ def policy(settings: Settings, root: Path, *, backend: Backend) -> Policy:
     sockets = _sockets(resolved) if backend == "bwrap" else ()
     pinned = _pinned(protected, writable, exists_only)
     return Policy(
-        tuple(writable), tuple(protected), tuple(resolved), cfg.network, tuple(sockets), tuple(pinned)
+        tuple(writable),
+        tuple(protected),
+        tuple(resolved),
+        cfg.network,
+        tuple(sockets),
+        tuple(pinned),
+        tuple(cfg.allowed_hosts),
     )
 
 
@@ -335,26 +355,49 @@ class Wrapped:
 
 
 def wrap(
-    backend: Backend, binary: str, pol: Policy, inner: list[str], *, cwd: Path, scratch: Path
+    backend: Backend,
+    binary: str,
+    pol: Policy,
+    inner: list[str],
+    *,
+    cwd: Path,
+    scratch: Path,
+    proxy: Path | int | None = None,
 ) -> Wrapped:
     """``inner`` (the shell and its script) run in the sandbox. ``scratch``: a directory rein made for
-    this call that the command must be able to write (where it records its final working directory)."""
+    this call that the command must be able to write (where it records its final working directory).
+    ``proxy``: where rein's filtering proxy listens (rein.netproxy): a Unix socket in ``scratch`` (bwrap,
+    reached through a bridge inside the sandbox) or a loopback port (Seatbelt allows only that one)."""
     if backend == "bwrap":
-        return Wrapped(bwrap_argv(binary, pol, inner, cwd=cwd, scratch=scratch), {"TMPDIR": "/tmp"})
-    profile, params = seatbelt_profile(pol, temp_dirs=_mac_temp_dirs(scratch))
+        extra: list[Path] = []
+        if isinstance(proxy, Path):
+            # The bridge needs only the standard library (-I): run the real interpreter, not a venv's link to
+            # it; one installed under /tmp (which the sandbox replaces) is bound in read-only.
+            interp = Path(os.path.realpath(sys.executable))
+            if _inside(interp, Path("/tmp")):
+                extra.append(Path(os.path.realpath(sys.base_prefix)))
+            inner = [str(interp), "-I", "-c", BRIDGE, str(proxy), str(BRIDGE_PORT), "--", *inner]
+        argv = bwrap_argv(binary, pol, inner, cwd=cwd, scratch=scratch, read_only=extra)
+        return Wrapped(argv, {"TMPDIR": "/tmp"})
+    port = proxy if isinstance(proxy, int) else None
+    profile, params = seatbelt_profile(pol, temp_dirs=_mac_temp_dirs(scratch), proxy_port=port)
     argv = [binary, "-p", profile]
     for k, v in params.items():
         argv += ["-D", f"{k}={v}"]
     return Wrapped([*argv, "--", *inner])
 
 
-def bwrap_argv(binary: str, pol: Policy, inner: list[str], *, cwd: Path, scratch: Path) -> list[str]:
+def bwrap_argv(
+    binary: str, pol: Policy, inner: list[str], *, cwd: Path, scratch: Path, read_only: Iterable[Path] = ()
+) -> list[str]:
     a = [binary, "--die-with-parent", "--unshare-all"]
     if pol.network:
         a.append("--share-net")
     # Later mounts cover earlier ones: the whole system read-only, then the writable roots, then what
     # stays read-only inside them, then what is hidden.
     a += ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+    for r in read_only:  # (what rein itself needs from under /tmp)
+        a += ["--ro-bind", str(r), str(r)]
     for w in pol.writable:
         a += ["--bind", str(w), str(w)]
     s = str(scratch.resolve())
@@ -371,7 +414,9 @@ def bwrap_argv(binary: str, pol: Policy, inner: list[str], *, cwd: Path, scratch
     return a
 
 
-def seatbelt_profile(pol: Policy, *, temp_dirs: Iterable[Path] = ()) -> tuple[str, dict[str, str]]:
+def seatbelt_profile(
+    pol: Policy, *, temp_dirs: Iterable[Path] = (), proxy_port: int | None = None
+) -> tuple[str, dict[str, str]]:
     """A Seatbelt (SBPL) profile and its parameters. Paths are passed as parameters, never spliced into
     the profile's text, so no path can change its syntax. Later rules take precedence."""
     params: dict[str, str] = {}
@@ -398,6 +443,8 @@ def seatbelt_profile(pol: Policy, *, temp_dirs: Iterable[Path] = ()) -> tuple[st
         lines.append('(deny network-outbound (literal "/private/var/run/docker.sock"))')
     else:
         lines.append("(deny network*)")
+        if proxy_port is not None:  # rein's filtering proxy, and nothing else (an int: no syntax to inject)
+            lines.append(f'(allow network-outbound (remote ip "localhost:{int(proxy_port)}"))')
     return "\n".join(lines) + "\n", params
 
 
@@ -427,6 +474,13 @@ FAILED_NOTE = (
 )
 
 
-def limits(pol_network: bool) -> str:
-    net = "network allowed" if pol_network else "no network"
+def limits(pol_network: bool, allowed_hosts: Iterable[str] = ()) -> str:
+    hosts = list(allowed_hosts)
+    net = (
+        "network allowed"
+        if pol_network
+        else f"network only to {', '.join(hosts)} (through HTTPS_PROXY)"
+        if hosts
+        else "no network"
+    )
     return f"{net}, writes only inside the project and temporary files, no access to credentials"

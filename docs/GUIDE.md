@@ -451,7 +451,8 @@ Approval decides whether a command runs; the sandbox decides what it can reach o
 [sandbox]
 mode = "on"            # "required": never run a command outside it, and none at all if it's unavailable
 auto_allow = true      # optional: contained commands run without asking (only with the network off)
-# network = true       # let sandboxed commands reach the network (auto_allow then no longer applies)
+# allowed_hosts = ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org"]   # and nowhere else
+# network = true       # let sandboxed commands reach the whole network (auto_allow then no longer applies)
 # writable = ["~/.cache", "~/.npm"]   # more places commands may write
 # hidden = ["~/work/other-client"]    # more places commands may not read
 ```
@@ -468,7 +469,12 @@ download, a write outside the project), it can ask to run the command with `outs
 always asks you (and is refused with `mode = "required"`). Your own `!` commands never run in the sandbox.
 
 Typical adjustments: package managers keep caches in your home (`writable = ["~/.cache", "~/.npm"]`, or
-let them fail to cache); tools that download need `network = true` or the outside-the-sandbox prompt; a
+let them fail to cache); tools that download need their hosts in `allowed_hosts` (`pypi.org` and
+`files.pythonhosted.org` for pip, `registry.npmjs.org` for npm, `github.com` and `codeload.github.com` for
+git over HTTPS; `*.example.com` covers subdomains, `host:8443` another port). Allowed hosts are reached
+through a proxy rein runs for each command, so a tool has to honour `HTTPS_PROXY` (pip, npm, yarn, cargo,
+go, curl and git do); a refused host is named in the command's result, so the model can tell you what to
+add. A tool that ignores the proxy has no network, and git over SSH can't work in the sandbox. A
 git worktree whose git directory is outside the project can't commit from inside it (add that directory to
 `writable`). On Linux a background process (`npm run dev &`) ends with the command that started it,
 because each command gets its own process namespace: run long-lived servers yourself, or outside the
@@ -534,6 +540,7 @@ every option.** The most common ones:
 | `spend.session_usd` / `daily_usd` / `monthly_usd` | none | Stop before model calls cost more ([Spend ceilings](#spend-ceilings)); a project may only lower them |
 | `sandbox.mode` | `off` | `on` or `required`: run the agent's commands in an OS sandbox ([The sandbox](#the-sandbox)); `~/.rein/config.toml` or `--sandbox` only |
 | `sandbox.auto_allow` | `false` | Contained commands run without asking; only with `sandbox.network = false` |
+| `sandbox.allowed_hosts` | `[]` | Hosts sandboxed commands may still reach over HTTP(S) through rein's proxy |
 | `pack` | none | Domain pack for new sessions (`ops`, `finance`, `healthcare` or your own); `--pack` and the web project list override it |
 | `redact` | `[]` | Redaction kinds applied to every tool result, on top of the pack's; accumulate across config files |
 | `packs.<name>.allow_remote` | `false` | Let a pack with `models = "local"` use a remote model; read from `~/.rein/config.toml` only |

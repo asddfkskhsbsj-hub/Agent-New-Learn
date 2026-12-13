@@ -33,11 +33,15 @@ limits what it reaches once it does. Inside it a command:
 - can't read rein's home (API keys, sessions), the usual credential stores (`~/.ssh`, `~/.aws`,
   `~/.config/gcloud`, `~/.kube`, `~/.docker`, `~/.netrc`, `~/.npmrc`, ...) or what you list in
   `sandbox.hidden`;
-- has no network unless `sandbox.network = true`, and on Linux can't connect to the Unix sockets under
-  `/run` (docker, D-Bus, your runtime directory) or see other processes.
+- has no network unless `sandbox.network = true`, except to the hosts in `sandbox.allowed_hosts`,
+  reached through a filtering proxy in rein (HTTP and HTTPS on ports 80 and 443 unless a port is named; a
+  refused host is reported to the model); on Linux it can't connect to the Unix sockets under `/run`
+  (docker, D-Bus, your runtime directory) or see other processes.
 
 `sandbox.auto_allow = true` lets commands that would ask run without asking, because the sandbox contains
-them. It applies only with the network off (so what a command reads can't leave the machine), never to a
+them. It applies only with the network off (so what a command reads can't leave the machine, except to
+the hosts you allowed: list registries, not hosts where anyone can store what is sent to them, such as
+object storage or paste sites), never to a
 command the classifier can't read or warns about, and never ahead of deny rules or plan mode; such a
 command gets no credential-like variables, like a read-only one. Within the project it can change
 anything, so keep your work in git. When a sandboxed command fails, the model is told it ran in the

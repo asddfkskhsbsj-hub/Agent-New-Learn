@@ -374,6 +374,18 @@ mode first. The engine now keeps an allow's reason, so the audit row says `sandb
 `outside_sandbox` only when `[sandbox]` is configured, so a session without it has the same tool list as
 before. `[sandbox]` is refused in a project's files, like `[packs]`.
 
+The allowlist (`sandbox.allowed_hosts`, `rein/netproxy.py`) keeps the sandbox's network off and puts a
+filtering proxy in rein's process for one command's lifetime. On Linux it listens on a Unix socket in the
+call's scratch directory, and a bridge (rein's real interpreter, `-I`, the standard library only) listens
+on 127.0.0.1:3128 inside the sandbox's own network namespace and forwards each connection to it; on macOS
+the Seatbelt profile allows one outbound connection target, the proxy's loopback port. The command's proxy
+variables (every `*_proxy`, `npm_config_https_proxy` included) point at it with a per-call secret, and the
+bypass lists are dropped. The proxy answers `CONNECT host:port` and absolute-form `http://` requests only
+for an allowed host and port, and sends every byte through a tunnel to that host (a plain HTTP request is
+rewritten to origin form first), so a kept-alive connection can't reach a second host. Upstream it honours
+rein's own `HTTPS_PROXY` and `NO_PROXY`. Refused hosts come back in `Execution.refused_hosts` and are named
+in the result.
+
 ## 8. Long-term memory
 
 Rows carry scope (`user` or `project` + path), kind (preference, fact, procedure, episode), importance,

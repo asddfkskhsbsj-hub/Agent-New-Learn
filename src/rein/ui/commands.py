@@ -274,11 +274,19 @@ async def cmd_sandbox(app: ReinApp, arg: str) -> None:
         _kv(t, "hidden", ", ".join(display_path(p, rt.root) for p in pol.hidden) or "(none)")
         if pol.sockets:
             _kv(t, "sockets", f"{len(pol.sockets)} under /run masked")
-        _kv(t, "network", "allowed" if pol.network else "none")
+        net = (
+            "allowed"
+            if pol.network
+            else "only " + ", ".join(pol.allowed_hosts) + " (through rein's proxy)"
+            if pol.allowed_hosts
+            else "none"
+        )
+        _kv(t, "network", net)
         app.console.print(t)
     app.console.print(
         Text(
-            "Set it in ~/.rein/config.toml ([sandbox] mode, network, auto_allow, writable, hidden) or with "
+            "Set it in ~/.rein/config.toml ([sandbox] mode, network, allowed_hosts, auto_allow, writable, "
+            "hidden) or with "
             "rein --sandbox; a project's own config can't. Your own ! commands never run in it.",
             style="dim",
         )
