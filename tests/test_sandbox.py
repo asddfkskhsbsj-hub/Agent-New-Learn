@@ -36,6 +36,7 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (h / ".ssh" / "id_ed25519").write_text("PRIVATE KEY\n")
     (h / ".netrc").write_text("machine example.com password hunter2\n")
     monkeypatch.setenv("HOME", str(h))
+    monkeypatch.setenv("USERPROFILE", str(h))  # (Path.home() on Windows)
     return h
 
 

@@ -62,7 +62,8 @@ jobs:
       - name: Lint and type check
         if: matrix.lint
         run: |
-          python -m pip install ruff==0.17.6 mypy==2.4.1
+          python -m pip install ruff==0.17.6 mypy==2.4.1 actionlint-py==1.7.*
+          actionlint  # (a workflow GitHub can't parse never runs: it only shows as a failed push)
           ruff check src tests examples packaging .github/scripts
           ruff format --check src tests examples packaging .github/scripts
           mypy

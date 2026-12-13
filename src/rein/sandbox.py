@@ -199,7 +199,8 @@ def _bwrap_args(p: Policy) -> list[str]:
 
 
 def _q(path: Path) -> str:
-    return '"' + str(path).replace("\\", "\\\\").replace('"', '\\"') + '"'
+    # (a macOS profile: POSIX paths, also when it is built elsewhere, as in the tests on Windows)
+    return '"' + path.as_posix().replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def sbpl(p: Policy) -> str:

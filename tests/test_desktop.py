@@ -144,6 +144,7 @@ def test_the_desktop_opens_the_project_used_last(
     tmp_path: Path, rein_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # (Path.home() on Windows)
     a, b = tmp_path / "a", tmp_path / "b"
     a.mkdir()
     b.mkdir()
