@@ -614,6 +614,14 @@ model and an async `run`) and registering them on `runtime.registry` before crea
   slower). On a timeout or interrupt, `taskkill /T` ends the shell's process tree; a background process whose
   shell has already exited is out of its reach (POSIX kills the whole process group). In Git Bash's mintty
   terminal, stdin looks like a pipe, so `rein -p` waits up to 3 s for piped input: add `< /dev/null`.
+- **The command sandbox** (`shell.sandbox`, see [SECURITY.md](../SECURITY.md#the-boundary)) needs bubblewrap
+  on Linux (`apt install bubblewrap`, or dnf/pacman); macOS has `sandbox-exec` built in; Windows has none.
+  Ubuntu 24.04 and later block the user namespaces bubblewrap needs unless AppArmor allows it; `rein doctor`
+  says so (its `sandbox` line), and the `bubblewrap` package's AppArmor profile, or
+  `sysctl kernel.apparmor_restrict_unprivileged_userns=0`, fixes it. Without a sandbox, `auto` runs commands
+  as before and `strict` refuses them. A tool that writes outside the project and its caches (a global
+  `npm install -g`, `pip install --user`) fails in it: add the folder to `shell.sandbox_writable` in your
+  own `~/.rein/config.toml`.
 - The `bash` tool always runs bash, also on macOS where the login shell is zsh. `shell.shell` can name
   another shell, but the read-only classifier models bash, so with any other shell every command asks.
 - Read-only git commands run without approval only where the repository's own configuration is provably

@@ -578,6 +578,17 @@ async def doctor_report(rt: Any, console: Any, model: str) -> None:
         _kv(t, "bash", f"{bad} {bash} isn't bash: every shell command asks for approval", "warn")
     else:
         _kv(t, "bash", f"{ok} {bash}")
+    from rein import sandbox
+
+    mode = rt.settings.shell.sandbox
+    backend, _why = sandbox.detect()
+    covered = backend is not None and mode != "off"
+    _kv(
+        t,
+        "sandbox",
+        f"{ok if covered else bad} {sandbox.describe(mode)}",
+        "" if covered else ("err" if mode == "strict" else "warn"),
+    )
     ignored = trust.untrusted_files(rt.root)
     _kv(
         t,

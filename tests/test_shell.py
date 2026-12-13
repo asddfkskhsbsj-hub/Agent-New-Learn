@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from rein import textio
+from rein import sandbox, textio
 from rein.config import Settings
 from rein.core.permissions import Decision, PermissionEngine
 from rein.tools.shell import (
@@ -53,34 +54,51 @@ async def test_output_exit_code_and_cwd_persistence(tmp_path):
     assert str(tmp_path / "sub") in r.content
 
 
+def _running(args: str) -> bool:
+    """Whether a live process has exactly this command line. By command line, not by the pid the command
+    printed: inside the OS sandbox a command has a PID namespace of its own (rein.sandbox)."""
+    out = subprocess.run(["ps", "-A", "-o", "args="], capture_output=True, text=True, check=True).stdout
+    return any(line.strip() == args for line in out.splitlines())
+
+
+def _kill_running(args: str) -> None:
+    """Kill the processes with exactly this command line, by their host pids (never a pid a command
+    printed: inside the sandbox that names another process out here)."""
+    out = subprocess.run(["ps", "-A", "-o", "pid=,args="], capture_output=True, text=True, check=True).stdout
+    for line in out.splitlines():
+        pid, _, rest = line.strip().partition(" ")
+        if rest.strip() == args:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(int(pid), 9)
+
+
 @POSIX
 async def test_timeout_kills_the_process_tree(tmp_path):
     ctx, bash = tool_ctx(tmp_path), Bash()
-    pidfile = tmp_path / "pid"
+    started = tmp_path / "started"
     t0 = time.monotonic()
-    r = await bash.run(BashInput(command=f"(sleep 30 & echo $! > {pidfile}; wait)", timeout=0.6), ctx)
+    r = await bash.run(BashInput(command=f"(sleep 30.731 & touch {started}; wait)", timeout=0.6), ctx)
     assert time.monotonic() - t0 < 5
     assert r.is_error and "timed out" in r.content
-    pid = int(pidfile.read_text())
+    assert started.exists()
     await asyncio.sleep(0.2)
-    assert _dead(pid)
+    assert not _running("sleep 30.731")
 
 
 @POSIX
 async def test_cancellation_kills_the_process(tmp_path):
     ctx, bash = tool_ctx(tmp_path), Bash()
-    pidfile = tmp_path / "pid"
-    task = asyncio.create_task(bash.run(BashInput(command=f"echo $$ > {pidfile}; sleep 30"), ctx))
-    for _ in range(50):
-        if pidfile.exists() and pidfile.read_text().strip():
+    task = asyncio.create_task(bash.run(BashInput(command="sleep 30.732"), ctx))
+    for _ in range(100):
+        if _running("sleep 30.732"):
             break
         await asyncio.sleep(0.05)
+    assert _running("sleep 30.732")
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    pid = int(pidfile.read_text())
     await asyncio.sleep(0.2)
-    assert _dead(pid)
+    assert not _running("sleep 30.732")
 
 
 @POSIX
@@ -162,22 +180,13 @@ async def test_missing_bash_is_a_clear_error(tmp_path: Path, monkeypatch: pytest
 async def test_background_children_die_with_the_command(tmp_path: Path) -> None:
     import time as _time
 
-    pidfile = tmp_path / "bg.pid"
     t0 = _time.monotonic()
-    r = await Bash().run(
-        BashInput(command=f"sleep 300 & echo $! > {pidfile}; echo started", timeout=1), tool_ctx(tmp_path)
-    )
-    assert "timed out" in r.content and _time.monotonic() - t0 < 10
-    pid = int(pidfile.read_text())
+    r = await Bash().run(BashInput(command="sleep 300.741 & echo started", timeout=1), tool_ctx(tmp_path))
+    # Without a sandbox the child holds the output open until the deadline kills the group; in one, the
+    # command's end takes its PID namespace, and every child, with it at once.
+    assert _time.monotonic() - t0 < 10 and ("timed out" in r.content or sandbox.detect()[0] is not None)
     await asyncio.sleep(0.3)
-    try:
-        os.kill(pid, 0)
-        state = (
-            Path(f"/proc/{pid}/stat").read_text().split()[2] if Path(f"/proc/{pid}/stat").exists() else "Z"
-        )
-        assert state == "Z", "background child survived"
-    except ProcessLookupError:
-        pass
+    assert not _running("sleep 300.741"), "background child survived"
     t0 = _time.monotonic()
     r = await Bash().run(BashInput(command="exec >/dev/null 2>&1; sleep 8", timeout=1), tool_ctx(tmp_path))
     assert "timed out" in r.content and _time.monotonic() - t0 < 6  # closed output doesn't lift the deadline
@@ -259,11 +268,10 @@ def _alive(pid: int) -> bool:
 
 @POSIX
 async def test_a_second_interrupt_still_kills_the_whole_group(tmp_path: Path) -> None:
-    pidfile = tmp_path / "pid"
-    cmd = f"sh -c 'trap \"\" TERM; sleep 300' & echo $! > {pidfile}; trap '' TERM; wait"
+    cmd = "sh -c 'trap \"\" TERM; sleep 300.742' & trap '' TERM; wait"
     task = asyncio.create_task(Bash().run(BashInput(command=cmd, timeout=60), tool_ctx(tmp_path)))
     for _ in range(100):
-        if pidfile.exists() and pidfile.read_text().strip():
+        if _running("sleep 300.742"):
             break
         await asyncio.sleep(0.05)
     task.cancel()
@@ -271,16 +279,14 @@ async def test_a_second_interrupt_still_kills_the_whole_group(tmp_path: Path) ->
     task.cancel()  # a second Ctrl+C while the first one waits for the group to exit
     with pytest.raises(asyncio.CancelledError):
         await task
-    pid = int(pidfile.read_text().split()[0])
     try:
         for _ in range(40):
-            if not _alive(pid):
+            if not _running("sleep 300.742"):
                 break
             await asyncio.sleep(0.05)
-        assert not _alive(pid)
-    finally:  # a regression must not leave the child (or its sleep) behind
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(os.getpgid(pid), 9)
+        assert not _running("sleep 300.742")
+    finally:  # a regression must not leave the sleep behind
+        _kill_running("sleep 300.742")
 
 
 @POSIX

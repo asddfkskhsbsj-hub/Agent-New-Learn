@@ -2,8 +2,10 @@ name: tests
 
 on:
   push:
+    branches: ["**"]  # (a tag runs these through release.yml instead)
   pull_request:
   workflow_dispatch:
+  workflow_call:  # release.yml: a tag is published only when these pass on it
 
 permissions:
   contents: read
@@ -46,6 +48,15 @@ jobs:
             Windows) choco install ripgrep -y --no-progress ;;
           esac
           rg --version
+      - name: Install bubblewrap (the command sandbox on Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y bubblewrap
+          # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor; the suite runs every
+          # command in the sandbox, so it needs one that works.
+          bwrap --ro-bind / / --unshare-pid --dev /dev --proc /proc true \
+            || sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --ro-bind / / --unshare-pid --dev /dev --proc /proc true
       - name: Install
         run: python -m pip install -e ".[dev,pdf]"
       - name: Lint and type check

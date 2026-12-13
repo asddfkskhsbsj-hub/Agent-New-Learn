@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 from rein.core.events import IncidentUpdated
 from rein.core.permissions import Decision, PermissionCheck
 from rein.packs import Runbook, project_runbooks
-from rein.paths import atomic_write, project_state_dir, state_dir
+from rein.paths import atomic_write, project_state_dir, relative_or_full, state_dir
 from rein.tools.base import Tool, ToolContext, ToolResult, error
 
 Severity = Literal["sev1", "sev2", "sev3", "sev4"]
@@ -131,7 +131,7 @@ class Incident(Tool):
                 return error("open needs a title.")
             kept = ""
             if inc is not None and not inc.get("exported"):  # a resolved board is never dropped unsaved
-                kept = f" (the postmortem of {inc['id']} was saved to {_rel(export_postmortem(ctx.root, inc), ctx.root)})"
+                kept = f" (the postmortem of {inc['id']} was saved to {relative_or_full(export_postmortem(ctx.root, inc), ctx.root)})"
             ts = _now()
             inc = {
                 # the random part keeps two chats' incidents opened in the same second apart
@@ -239,7 +239,7 @@ class Incident(Tool):
             )
             return self._done(ctx, inc, f"Resolved {inc['id']}")
         if args.action == "export":
-            rel = _rel(export_postmortem(ctx.root, inc), ctx.root)
+            rel = relative_or_full(export_postmortem(ctx.root, inc), ctx.root)
             return ToolResult(
                 f"Postmortem written to {rel}.", summary=rel, preview=render_postmortem(inc)[:3000]
             )
@@ -311,13 +311,6 @@ def export_postmortem(root: Path, inc: dict[str, Any]) -> Path:
     atomic_write(path, render_postmortem(inc).encode("utf-8"))
     inc["exported"] = path.name
     return path
-
-
-def _rel(path: Path, root: Path) -> str:
-    try:
-        return path.relative_to(root).as_posix()
-    except ValueError:
-        return str(path)
 
 
 # ---------------------------------------------------------------------------- runbooks

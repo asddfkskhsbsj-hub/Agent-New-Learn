@@ -38,7 +38,7 @@ from pydantic import BaseModel, Field
 from rein import reconcile as engine
 from rein import textio
 from rein.core.permissions import Decision, PermissionCheck
-from rein.paths import atomic_write, open_for_write, project_state_dir, state_dir
+from rein.paths import atomic_write, open_for_write, project_state_dir, relative_or_full, state_dir
 from rein.tools.base import Tool, ToolContext, ToolResult, error
 
 log = logging.getLogger(__name__)
@@ -204,7 +204,7 @@ class Reconcile(Tool):
             rejected += bad
             sources[side] = {
                 "name": path.name,
-                "file": _shown_path(path, ctx.root),
+                "file": relative_or_full(path, ctx.root),
                 "columns": {f: header[i] for f, i in sorted(colmap.items())},
             }
         if (args.period_start or args.period_end) and any(e.date is None for e in entries):
@@ -263,13 +263,6 @@ def _read_table(path: Path, delimiter: str | None = None) -> tuple[list[str], li
         if len(rows) > MAX_ROWS:
             raise engine.ReconcileError(f"{path.name} has more than {MAX_ROWS} rows")
     return header or [], rows
-
-
-def _shown_path(path: Path, root: Path) -> str:
-    try:
-        return path.relative_to(root).as_posix()
-    except ValueError:
-        return str(path)
 
 
 def _reports_dir(root: Path) -> Path:

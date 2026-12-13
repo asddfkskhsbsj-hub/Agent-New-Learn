@@ -146,6 +146,15 @@ def is_within(path: Path, root: Path) -> bool:
         return False
 
 
+def relative_or_full(path: Path, root: Path) -> str:
+    """``path`` relative to ``root`` with forward slashes, else ``path`` as it is. Unresolved, so a name a
+    tool recorded (a reconciliation's source file, which keys its decisions) stays the same across runs."""
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return str(path)
+
+
 def display_path(path: Path, root: Path) -> str:
     """Short, human-friendly path: relative to the project, else ~-abbreviated. Always with forward
     slashes: Python, Git Bash and the Windows API all accept them, so the model sees one spelling."""

@@ -24,7 +24,14 @@ assert exe, "the rein command is not installed"
 subprocess.run([exe, "--help"], check=True, capture_output=True)
 
 static = resources.files("rein.web") / "static"
-for name in ("index.html", "app.css", "js/main.js", "js/chat.js", "js/md.js", "js/workspaces/reconciliation.js"):
+for name in (
+    "index.html",
+    "app.css",
+    "js/main.js",
+    "js/chat.js",
+    "js/md.js",
+    "js/workspaces/reconciliation.js",
+):
     assert static.joinpath(*name.split("/")).is_file(), f"rein/web/static/{name} is missing"
 
 packs = sorted(p.name for p in BUILTIN_DIR.iterdir() if (p / "pack.toml").is_file())

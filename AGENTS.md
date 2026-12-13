@@ -30,6 +30,10 @@ module per subject), design notes in `docs/ARCHITECTURE.md`, the security model 
   `tools/gitcheck.repository_ok` (a repository's own config can run programs). Tests:
   `tests/test_shell_policy.py` (the tables of commands that must ask and must keep running) and
   `tests/test_gitcheck.py`.
+- A command line the model chooses runs through `rein.sandbox.for_command`, with the read-only verdict that
+  decided its approval (`tools/shell.py`); a project's config may make `shell.sandbox` stricter, never weaker
+  (`config._sandbox_only_stricter`). Tests that need a process's pid find it on the host, never by a pid the
+  command printed: inside the sandbox that names another process out here.
 - A project's own config files (`.rein/config.toml`, `.mcp.json`, `.env`, `.rein/packs/`, ...) take effect
   only when the project is trusted (`rein/trust.py`); keep anything that can run code or redirect requests
   behind it.

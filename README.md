@@ -34,7 +34,8 @@ secrets redacted before the model sees them and every tool call in an audit trai
   compaction, context editing, citations, web search), and OpenAI-style Chat Completions for OpenAI, Gemini,
   DeepSeek, OpenRouter, Ollama, vLLM and LM Studio. The model name picks the provider.
 - **Asks before it acts.** Edits, writes and commands need approval unless a rule you wrote allows them;
-  only commands a strict allowlist proves read-only skip the prompt. A repository you clone can't change
+  only commands a strict allowlist proves read-only skip the prompt, and commands run in an OS sandbox
+  (Linux, macOS) that keeps their writes in the project. A repository you clone can't change
   rein's behavior until you trust it, and API keys never reach the commands it runs.
   See [SECURITY.md](SECURITY.md).
 - **Domain packs, evaluated.** `ops` (probes, `log_search`, incident board, postmortems), `software` and
@@ -134,8 +135,10 @@ stay valid, and every tool call gets a result, also on errors and interrupts.
 
 ## Limitations
 
-rein is a single-user tool with **no OS-level sandbox**: an approved command runs with your privileges, so use
-a container or VM for untrusted code or unattended runs. Provider request shapes are pinned by
+rein is a single-user tool. Its commands run in an OS sandbox on Linux (bubblewrap) and macOS, which keeps
+writes inside the project and read-only commands offline and away from your credentials; Windows has none,
+and hooks and MCP servers run unsandboxed. It limits mistakes, not hostile code: use a container or VM for
+untrusted code or unattended runs. Provider request shapes are pinned by
 mocked-transport tests, not exercised against the live APIs where rein was built: run `rein doctor` and a
 short session before relying on a provider. The domain packs are working examples, not compliance tooling;
 redaction is pattern matching and can miss what it doesn't recognize. The full list is in

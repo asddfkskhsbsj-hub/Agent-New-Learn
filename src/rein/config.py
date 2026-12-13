@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from rein import trust
 from rein.paths import atomic_write, project_state_dir, rein_home
+from rein.sandbox import DEFAULT_WRITABLE
 
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
 PermissionMode = Literal["default", "accept-edits", "plan", "bypass"]
@@ -113,6 +114,13 @@ class ShellConfig(_Model):
     # More variables to remove from every command and hook (fnmatch patterns on the name, e.g.
     # "AWS_*", "GH_TOKEN"). Commands auto-approved as read-only never see credential-like variables.
     scrub_env_extra: list[str] = Field(default_factory=list)
+    # The OS sandbox for commands (rein.sandbox): "auto" uses bubblewrap (Linux) or sandbox-exec (macOS) when
+    # there is one, "strict" refuses to run a command without one (and hides your credential files from
+    # approved commands too), "off" never uses one. A project's config can make it stricter, never weaker.
+    sandbox: Literal["off", "auto", "strict"] = "auto"
+    # Folders approved commands may write besides the project, its additional_dirs and the temporary folder.
+    sandbox_writable: list[str] = Field(default_factory=lambda: list(DEFAULT_WRITABLE))
+    sandbox_network: bool = True  # under "strict": approved commands reach the network
 
 
 class WebConfig(_Model):
@@ -379,6 +387,8 @@ def load_settings(
             layer = _read_toml(f)
             if i and "packs" in layer:  # consent is yours to give, not a repository's
                 raise ConfigError(f"{f}: [packs] can only be set in {config_files(project_root)[0]}")
+            if i:
+                _sandbox_only_stricter(f, data, layer)
             data = _merge(data, layer)
         data = _merge(data, _env_layer(env or os.environ.get))
         if trusted:
@@ -389,6 +399,24 @@ def load_settings(
         return Settings.model_validate(data)
     except ValidationError as e:
         raise ConfigError(f"invalid configuration:\n{e}") from e
+
+
+def _sandbox_only_stricter(f: Path, before: dict[str, Any], layer: dict[str, Any]) -> None:
+    """A project's config may tighten the command sandbox (rein.sandbox), never loosen it: no weaker mode,
+    no more writable folders, no network you turned off. A repository you trusted for its hooks and MCP
+    servers still doesn't decide how far its commands reach."""
+    shell = layer.get("shell") or {}
+    mine = before.get("shell") or {}
+    if "sandbox" in shell:
+        order = {"off": 0, "auto": 1, "strict": 2}
+        theirs, current = shell["sandbox"], mine.get("sandbox", "auto")
+        if order.get(theirs, -1) < order.get(current, 1):
+            raise ConfigError(f"{f}: shell.sandbox can only be made stricter by a project ({current!r} here)")
+    widened = set(shell.get("sandbox_writable") or []) - set(mine.get("sandbox_writable", DEFAULT_WRITABLE))
+    if widened:
+        raise ConfigError(f"{f}: shell.sandbox_writable can only be widened in your own config")
+    if shell.get("sandbox_network") is True and mine.get("sandbox_network") is False:
+        raise ConfigError(f"{f}: shell.sandbox_network can only be turned on in your own config")
 
 
 # ---------------------------------------------------------------------------

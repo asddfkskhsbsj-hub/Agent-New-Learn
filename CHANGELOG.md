@@ -1,0 +1,46 @@
+# Changelog
+
+What changed in each release of rein, newest first. Versions follow [Semantic Versioning](https://semver.org);
+while rein is 0.x, a minor version can change configuration or stored formats (the entry says how to move).
+How a release is made: [CONTRIBUTING.md](CONTRIBUTING.md#releasing).
+
+## Unreleased (0.2.0)
+
+### Added
+
+- **The reconciliation workspace** (finance pack, `rein web`): one saved report worked to sign-off. The
+  tie-out per currency with what is explained, a queue of the open rows where you match rows by hand or say
+  what each is (a timing difference, an adjustment, the other side's error, under investigation) with a
+  reason, a sign-off pinned to the report's SHA-256 (the report is closed until reopened with a reason), and a
+  Markdown workpaper. Recorded in `.rein/reconciliations/review.jsonl` and the audit trail; the model can't
+  make any of it.
+- **Workspaces** in `rein web`: a pack can name one (`workspace = "reconciliation"` in `pack.toml`); its
+  projects open there, with the agent docked beside it and told what you select. A switch gives the chat the
+  full width, remembered per project.
+- **A sandbox for commands** (`shell.sandbox`, default `auto`): bash and `run_checks` run in bubblewrap
+  (Linux) or `sandbox-exec` (macOS). Read-only commands write nothing, reach no network and see no credential
+  files; approved commands write only in the workspace and package caches; on Linux none can read other
+  processes' environments. `strict` refuses to run without a sandbox. A project's config can only make it stricter.
+- **Releases**: a tagged version is checked against the package and this changelog, tested, built and
+  published as a GitHub release by `.github/workflows/release.yml`.
+
+### Changed
+
+- Commands now run sandboxed where bubblewrap or `sandbox-exec` is available: a tool that writes outside the
+  project and the usual caches needs that folder in `shell.sandbox_writable` (or `shell.sandbox = "off"`).
+- The web page is native ES modules (`web/static/js/`), replacing `app.js`, `views.js` and `md.js`.
+- The version lives only in `src/rein/__init__.py`.
+
+## 0.1.0 - 2026-12-13
+
+The first version: the agent loop, providers, tools and safety model, three frontends, and domain packs.
+
+- The harness: an append-only transcript, server-side compaction and tool-result clearing, the Anthropic
+  Messages API and OpenAI-compatible providers (OpenAI, Gemini, DeepSeek, OpenRouter, Ollama, vLLM),
+  sub-agents, hooks, MCP, SQL with read-only enforced by the database, retrieval with BM25 and embeddings,
+  and long-term memory that refuses credentials.
+- Permissions: approvals for every side effect, a read-only command allowlist, project trust, and a
+  redactor for everything a tool returns, shows or saves.
+- Frontends: the terminal UI, `rein web` (projects, artifacts, an activity panel, usage and settings),
+  and headless `rein -p`.
+- Domain packs `ops`, `software`, `data`, `finance` and `healthcare`, each with scenarios `rein eval` runs.

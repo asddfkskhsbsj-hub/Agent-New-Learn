@@ -12,12 +12,24 @@ command line or a small repository that reproduces it helps most.
 
 ## The boundary
 
-rein has **no operating-system sandbox**. Every command it runs, every hook and every MCP server runs as
-you, with your privileges: whatever your account can read on disk (`~/.aws/credentials`, an SSH key,
-`~/.config/gh/hosts.yml`), an approved command can read too. What rein adds is a policy in front of that:
-it decides which actions need your approval, keeps keys and configured secrets away from what it runs and
-from the model, and records what happened. Run it in a container or VM for untrusted code, unattended
-runs, or anything shared.
+Commands the agent runs (the bash tool, and `run_checks` through it) run in an **operating-system sandbox**
+where the machine has one: bubblewrap on Linux, `sandbox-exec` on macOS (`shell.sandbox = "auto"`, the
+default). A command auto-approved as read-only can write nothing but the temporary folder, can't reach the
+network, and can't see credential files (`~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.netrc`, ... and rein's
+own home); so if the read-only classifier misjudges a command, the command still can't do anything. A
+command you approved can write only inside the project, its `additional_dirs`, the temporary folder and
+the package caches (`shell.sandbox_writable`); it reaches the network and your credentials (a `git push`
+needs your key), never rein's own keys file. On Linux every command also runs in a PID namespace of its
+own, so it can't read other processes' environments (where your exported API keys are). `shell.sandbox = "strict"`
+refuses to run a command without a sandbox and hides your credentials from approved commands too. A
+project's own config can make the sandbox stricter, never weaker. `rein doctor` and the web UI's
+Environment say which sandbox is in use.
+
+Everything else runs as you, with your privileges: hooks and MCP servers (programs you configured), the ops
+pack's fixed read-only probes (which need your cluster credentials), and any command on Windows, which has
+no sandbox. What rein adds there is a policy in front: it decides which actions need your approval, keeps
+keys and configured secrets away from what it runs and from the model, and records what happened. Run it
+in a container or VM for untrusted code, unattended runs, or anything shared.
 
 ## What runs without asking
 
@@ -137,7 +149,7 @@ It is an operator's record written on a best-effort basis, not a tamper-proof lo
 
 | Gap | Why |
 |---|---|
-| No OS sandbox | The fix is a separate execution plane (containers or VMs, network policy, a credential broker): a product decision, not a patch. Until it exists, don't run rein unattended on untrusted code or as a shared service. |
+| The sandbox covers commands, not everything | Hooks, MCP servers and the ops probes run unsandboxed (they are programs you chose, or fixed read-only ones that need your credentials); Windows has no sandbox; an approved command can still change anything in the project and use the network. It limits a mistake's reach; it is not an isolation boundary for hostile code: use a container or VM for that, and don't run rein as a shared service. |
 | Retrieved text can steer the model (prompt injection) | No deterministic fix keeps an agent useful. What limits the damage is approval for side effects, the trust gate and the environment scrub, not a provenance system. |
 | MCP trust is per server | `"trust": true` is an opt-in you write; without it every MCP tool asks, and `mcp__server__tool` rules give finer control. A server's `readOnlyHint` only lets calls the model issued together run in parallel; it grants no permission. |
 | No MCP OAuth client | Static headers (with `${VAR}` expansion) work for token-based servers; servers that need OAuth discovery or refresh are not supported. |

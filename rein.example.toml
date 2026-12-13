@@ -69,6 +69,11 @@ max_timeout_s = 600
 scrub_env = true                 # remove provider API keys from the environment of commands the agent runs
 scrub_env_extra = []             # more names to remove from commands and hooks, e.g. ["AWS_*", "GH_TOKEN"]
                                  # (commands auto-approved as read-only never get credential-like variables)
+sandbox = "auto"                 # auto | strict | off: bubblewrap (Linux) / sandbox-exec (macOS) for commands
+                                 # (strict: no command runs without one; a project can only make it stricter)
+# sandbox_writable = ["~/.cache", "~/.npm", "~/.cargo", "~/.rustup", "~/go", "~/.gradle", "~/.m2"]
+#                                # where approved commands may write besides the project and the temp folder
+# sandbox_network = true         # strict: whether approved commands reach the network
 
 # [checks]                       # run_checks: the project's verification commands, by name
 # test = "pytest -q"             # default: the Makefile's test/lint/typecheck/check/build targets,

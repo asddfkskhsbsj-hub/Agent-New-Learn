@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rein-agent"
-version = "0.1.0"
+dynamic = ["version"]  # src/rein/__init__.py's __version__: the one place a release changes it
 description = "A compact LLM agent harness for Claude, OpenAI, Gemini, DeepSeek and OpenAI-compatible models: streaming TUI, tools, MCP, RAG, SQL, long-term memory and context management."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -43,6 +43,9 @@ browser = ["playwright==1.65.3"]  # tests/test_web_browser.py (REIN_BROWSER_TEST
 
 [project.scripts]
 rein = "rein.cli:main"
+
+[tool.hatch.version]
+path = "src/rein/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/rein"]

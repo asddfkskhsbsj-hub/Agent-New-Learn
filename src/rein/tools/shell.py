@@ -20,7 +20,9 @@ need approval. This classifier is a convenience, not a sandbox.
 Execution: a fresh shell per call (no hidden state between calls) with the
 working directory carried over, stdin closed, a process group per command so a
 timeout or Ctrl+C kills the whole tree, and head/tail output capture with the
-full log spilled to disk when it is large.
+full log spilled to disk when it is large. Where the machine has one, the shell
+runs in an OS sandbox (``rein.sandbox``): writes only inside the workspace, and
+for read-only commands no network and no credential files.
 """
 
 from __future__ import annotations
@@ -39,13 +41,14 @@ from typing import Any, BinaryIO
 
 from pydantic import BaseModel, Field
 
-from rein import textio
+from rein import sandbox, textio
 from rein.core.events import ToolProgress
 from rein.core.permissions import Decision, PermissionCheck
 from rein.paths import create_new, expand_user, is_within, open_for_write, outputs_dir
 from rein.procutil import group_kwargs, kill_tree, scrub_env, which
 from rein.providers import all_key_envs
 from rein.tools.base import Tool, ToolContext, ToolResult, error
+from rein.tools.fs import workspace_roots
 from rein.tools.gitcheck import harden_env, offline_env
 from rein.tools.shell_policy import (
     Simple,
@@ -227,6 +230,17 @@ class Bash(Tool):
                 argv = [shell, script_file.replace("\\", "/")]
             else:
                 argv = [shell, "-c", script]
+            # The OS sandbox (rein.sandbox) by the same verdict that decided whether to ask: a read-only
+            # command writes nothing and reaches no network; an approved one writes only in the workspace.
+            argv = sandbox.for_command(
+                argv,
+                mode=cfg.sandbox,
+                root=ctx.root,
+                read_only=read_only,
+                extra_dirs=workspace_roots(ctx.root, ctx.settings)[1:],
+                writable=cfg.sandbox_writable,
+                network=cfg.sandbox_network,
+            )
             proc = await asyncio.create_subprocess_exec(
                 *argv,
                 cwd=cwd,
@@ -236,6 +250,10 @@ class Bash(Tool):
                 stderr=asyncio.subprocess.STDOUT,
                 **group_kwargs(),
             )
+        except sandbox.SandboxUnavailable as e:
+            _read_marker(marker)
+            _remove(script_file)
+            return error(f"{e}. Not run.", summary="no sandbox")
         except (OSError, ValueError) as e:  # ValueError: a NUL byte or an unencodable character
             _read_marker(marker)  # removes it
             _remove(script_file)

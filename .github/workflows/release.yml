@@ -1,0 +1,67 @@
+name: release
+
+# Pushing a tag vX.Y.Z publishes rein X.Y.Z: the tag must match the package's version and CHANGELOG.md must
+# have a dated section for it (.github/scripts/release.py); then the whole test matrix, the browser and
+# package checks, and the desktop builds run on the tagged commit, and only when all pass is the GitHub
+# release created, with the wheel, the source distribution and the desktop apps. See CONTRIBUTING.md.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: tag, version and changelog
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Check the tag against the package and the changelog
+        run: python .github/scripts/release.py "$GITHUB_REF_NAME" notes.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notes
+          path: notes.md
+
+  tests:
+    needs: check
+    uses: ./.github/workflows/tests.yml
+
+  desktop:
+    needs: check
+    uses: ./.github/workflows/desktop.yml
+
+  publish:
+    needs: [check, tests, desktop]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write  # (creating the release)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build the wheel and the source distribution
+        run: |
+          python -m pip install build
+          python -m build
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* artifacts/desktop-*/* \
+            --title "rein ${GITHUB_REF_NAME#v}" --notes-file artifacts/notes/notes.md --verify-tag

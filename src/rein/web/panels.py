@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import rein
-from rein import projects, textio, trust
+from rein import projects, sandbox, textio, trust
 from rein.config import granted_rules, revoke_allow_rule
 from rein.core.messages import blocks
 from rein.core.session import SessionNotFound
@@ -291,6 +291,7 @@ def environment(ctl: WebController) -> dict[str, Any]:
         "sql": s.sql.names() if s.sql is not None else [],
         "memory": s.memory is not None,
         "state_dir": str(rein_home()),
+        "sandbox": sandbox.describe(rt.settings.shell.sandbox),
     }
 
 
