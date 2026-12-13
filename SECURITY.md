@@ -19,8 +19,9 @@ network, and can't see credential files (`~/.ssh`, `~/.aws`, `~/.config/gh`, `~/
 own home); so if the read-only classifier misjudges a command, the command still can't do anything. A
 command you approved can write only inside the project, its `additional_dirs`, the temporary folder and
 the package caches (`shell.sandbox_writable`); it reaches the network and your credentials (a `git push`
-needs your key), never rein's own keys file. On Linux every command also runs in a PID namespace of its
-own, so it can't read other processes' environments (where your exported API keys are). `shell.sandbox = "strict"`
+needs your key), never rein's own keys file. On Linux a command sees the machine's processes (`ps` and
+`lsof` are how a host is diagnosed) but not the environment or memory of rein and the shells it was started
+from, where API keys you exported live; under "strict" it sees no other process at all. `shell.sandbox = "strict"`
 refuses to run a command without a sandbox and hides your credentials from approved commands too. A
 project's own config can make the sandbox stricter, never weaker. `rein doctor` and the web UI's
 Environment say which sandbox is in use.

@@ -16,6 +16,10 @@ Policy, by what the command is:
   ssh key), except rein's own keys file. With ``shell.sandbox = "strict"`` it gets the read-only policy's
   hidden credentials too, and the network only with ``shell.sandbox_network``.
 
+Either way a command sees the machine's processes (``ps``, ``lsof`` and ``top`` are how a host is
+diagnosed), but not the environment or memory of rein and the shells it was started from, where API keys
+you exported live (bubblewrap). Under ``strict`` it gets a PID namespace and sees no other process at all.
+
 ``shell.sandbox``: ``auto`` (the default) uses a sandbox when this machine has one and runs commands
 without one otherwise (``rein doctor`` and the web UI's Environment say which); ``strict`` refuses to run a
 command without one; ``off`` never uses one. A project's own config can make this stricter, never weaker
@@ -25,6 +29,7 @@ command without one; ``off`` never uses one. A project's own config can make thi
 from __future__ import annotations
 
 import functools
+import os
 import shutil
 import subprocess
 import sys
@@ -64,6 +69,11 @@ class Policy:
     writable: tuple[Path, ...]  # folders the command may write (everything else is read-only)
     hidden: tuple[Path, ...]  # files and folders it can't see at all
     network: bool
+    # "strict": a PID namespace of its own (it sees no other process). Otherwise it sees them (ps, lsof and
+    # top are how a host is diagnosed) except the memory and environment of `guarded` (rein and the shells
+    # it was started from, where API keys you exported live).
+    own_pids: bool = False
+    guarded: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -144,7 +154,21 @@ def policy(
         net = network or not strict
     # Never hide what the command works in (a project under ~/.docker, say): it would see an empty folder.
     hidden = [h for h in hidden if not any(_within(a, h) for a in [root.resolve(), *allowed])]
-    return Policy(tuple(allowed), tuple(hidden), net)
+    return Policy(tuple(allowed), tuple(hidden), net, own_pids=strict, guarded=() if strict else _lineage())
+
+
+def _lineage() -> tuple[int, ...]:
+    """This process and its ancestors (Linux: from /proc), the ones whose environment can hold your keys."""
+    out: list[int] = []
+    pid = os.getpid()
+    while pid > 1 and len(out) < 64:
+        out.append(pid)
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+        except OSError:
+            break
+        pid = int(stat.rsplit(")", 1)[1].split()[1])  # (the name in parentheses may hold spaces)
+    return tuple(out)
 
 
 def wrap(argv: Sequence[str], backend: Backend, p: Policy) -> list[str]:
@@ -155,27 +179,22 @@ def wrap(argv: Sequence[str], backend: Backend, p: Policy) -> list[str]:
 
 
 def _bwrap_args(p: Policy) -> list[str]:
-    # Later mounts cover earlier ones: the read-only root, then the writable folders, then what is hidden.
-    # --die-with-parent: a killed rein leaves nothing running; --unshare-pid: the command can't see or
-    # signal other processes. The process group survives, so a timeout still kills the whole tree.
-    args = [
-        "--die-with-parent",
-        "--unshare-pid",
-        "--unshare-ipc",
-        "--ro-bind",
-        "/",
-        "/",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-    ]
+    # Later mounts cover earlier ones: the read-only root (with the host's /proc), then the writable folders,
+    # then what is hidden. --die-with-parent: a killed rein leaves nothing running. The process group
+    # survives the wrapper, so a timeout still kills the whole tree.
+    args = ["--die-with-parent", "--unshare-ipc", "--ro-bind", "/", "/", "--dev", "/dev"]
+    if p.own_pids:
+        args += ["--unshare-pid", "--proc", "/proc"]
     if not p.network:
         args.append("--unshare-net")
     for w in p.writable:
         args += ["--bind", str(w), str(w)]
     for h in p.hidden:
         args += ["--tmpfs", str(h)] if h.is_dir() else ["--ro-bind", "/dev/null", str(h)]
+    for pid in () if p.own_pids else p.guarded:
+        for part in ("environ", "mem"):
+            if Path(f"/proc/{pid}/{part}").exists():
+                args += ["--ro-bind", "/dev/null", f"/proc/{pid}/{part}"]
     return args
 
 

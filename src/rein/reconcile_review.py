@@ -23,6 +23,7 @@ from __future__ import annotations
 import datetime as dt
 import getpass
 import hashlib
+import html
 import json
 import logging
 import os
@@ -114,11 +115,19 @@ def load_journal(root: Path) -> Journal:
     return j
 
 
-def _append(root: Path, record: dict[str, Any]) -> None:
+def _append(root: Path, *records: dict[str, Any]) -> None:
+    """Add ``records`` to the journal in one write: a disposition of many rows is recorded whole or not."""
     store._reports_dir(root)  # real folders inside the project (UnsafePath otherwise)
+    data = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records).encode("utf-8")
     fd = open_for_write(_journal_path(root), append=True)
     with os.fdopen(fd, "ab") as f:
-        f.write((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
+        f.write(data)
+
+
+def _row_id(r: dict[str, Any]) -> tuple[str, str] | None:
+    """(side, key) of a row, or None for a row without a key (an old report's), which nothing can name."""
+    key = r.get("key")
+    return (str(r.get("side")), str(key)) if key else None
 
 
 def _now() -> str:
@@ -214,6 +223,57 @@ def _review_kinds(path: Path) -> dict[tuple[str, str], list[str]]:
     return out
 
 
+Version = tuple[int, int, int]  # a file's (inode, mtime_ns, size): a replaced or appended file is another
+_derived: dict[
+    tuple[Path, Version], dict[str, Any]
+] = {}  # per report version: its review kinds, manual matches
+_summaries: dict[tuple[Path, Version, Version], dict[str, Any]] = {}  # per report and journal version
+
+
+def _version(path: Path) -> Version:
+    try:
+        st = path.stat()
+    except OSError:
+        return (0, 0, 0)
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _bounded_put(cache: dict[Any, Any], key: Any, value: Any, size: int = 8) -> Any:
+    with _cache_lock:
+        if key not in cache and len(cache) >= size:
+            cache.pop(next(iter(cache)))
+        cache[key] = value
+    return value
+
+
+def _report_parts(path: Path) -> dict[str, Any]:
+    """What the workspace shows of a report besides the page of rows, read once per version of the file: the
+    review kinds per row and the matches made by hand (a report of 200,000 matches is read once, not on
+    every click)."""
+    key = (path, _version(path))
+    with _cache_lock:
+        hit = _derived.get(key)
+    if hit is not None:
+        return hit
+    manual = [m for m in store.iter_rows(path, "matches") if m.get("decision")]
+    return _bounded_put(_derived, key, {"kinds": _review_kinds(path), "manual": manual})
+
+
+def _summary(
+    root: Path, path: Path, head: dict[str, Any], disp: dict[tuple[str, str], dict[str, Any]]
+) -> dict[str, Any]:
+    """engine.close_summary of the report, once per version of the report and of the journal."""
+    key = (path, _version(path), _version(_journal_path(root)))
+    with _cache_lock:
+        hit = _summaries.get(key)
+    if hit is not None:
+        return hit
+    summary = engine.close_summary(
+        head, store.iter_rows(path, "unmatched"), {k: v["disposition"] for k, v in disp.items()}
+    )
+    return _bounded_put(_summaries, key, summary)
+
+
 def _item(r: dict[str, Any], disp: dict[str, Any] | None, kinds: list[str]) -> dict[str, Any]:
     return {
         **r,
@@ -278,20 +338,19 @@ def view(root: Path, rel: str, which: str = "open", offset: int = 0, limit: int 
     path, rel, head = _report(root, rel)
     journal = load_journal(root)
     disp = journal.for_files(*_files(head))
-    kinds = _review_kinds(path)
-    summary = engine.close_summary(
-        head, store.iter_rows(path, "unmatched"), {k: v["disposition"] for k, v in disp.items()}
-    )
+    parts = _report_parts(path)
+    kinds = parts["kinds"]
+    summary = _summary(root, path, head, disp)
     items, total = [], 0
     for r in store.iter_rows(path, "unmatched"):
-        k = (str(r.get("side")), str(r.get("key")))
-        status = _status(disp.get(k))
-        if which != "all" and (status == "explained") != (which == "explained"):
+        k = _row_id(r)
+        d = disp.get(k) if k else None
+        if which != "all" and (_status(d) == "explained") != (which == "explained"):
             continue
         if offset <= total < offset + limit:
-            items.append(_item(r, disp.get(k), kinds.get(k, [])))
+            items.append(_item(r, d, kinds.get(k, []) if k else []))
         total += 1
-    manual = [m for m in store.iter_rows(path, "matches") if m.get("decision")]
+    manual = parts["manual"]
     return {
         "report": rel,
         "head": {k: v for k, v in head.items() if k != "lengths"},
@@ -324,8 +383,8 @@ def _dispose(
     wanted = set(rows)
     found: dict[tuple[str, str], dict[str, Any]] = {}
     for r in store.iter_rows(path, "unmatched"):
-        k = (str(r.get("side")), str(r.get("key")))
-        if k in wanted:
+        k = _row_id(r)
+        if k is not None and k in wanted:
             found[k] = r
     if len(found) != len(wanted):
         raise ReviewError("a chosen row is not an unmatched row of this report (reload: it may have changed)")
@@ -349,8 +408,8 @@ def _dispose(
             "by": by,
             "report": rel,
         }
-        _append(root, rec)
         records.append(rec)
+    _append(root, *records)
     return {
         "count": len(records),
         "disposition": disposition,
@@ -431,8 +490,8 @@ def context_text(root: Path, rel: str, rows: list[tuple[str, str]]) -> tuple[str
     names: dict[str, str] = {s: str((src.get(s) or {}).get("name") or s) for s in engine.SIDES}
     lines = []
     for r in store.iter_rows(path, "unmatched") if wanted else ():
-        k = (str(r.get("side")), str(r.get("key")))
-        if k not in wanted:
+        k = _row_id(r)
+        if k is None or k not in wanted:
             continue
         d = disp.get(k)
         state = d["disposition"] if d else "no disposition"
@@ -459,7 +518,10 @@ def context_text(root: Path, rel: str, rows: list[tuple[str, str]]) -> tuple[str
     ]
     if lines:
         body += [f"Rows they selected ({len(lines)}):", *lines]
-    text = f'<workspace name="reconciliation" report="{rel}">\n' + "\n".join(body) + "\n</workspace>"
+    # Escaped: a file name or a row's description (a repository can ship either) can't add an attribute or
+    # close the block early.
+    inner = html.escape("\n".join(body), quote=False)
+    text = f'<workspace name="reconciliation" report="{html.escape(rel)}">\n{inner}\n</workspace>'
     label = (
         f"{len(lines)} selected row{'s' * (len(lines) != 1)}"
         if lines
@@ -529,7 +591,8 @@ def workpaper(root: Path, rel: str) -> Path:
     out += ["", "## Reconciling items", ""]
     groups: dict[str, list[tuple[dict[str, Any], dict[str, Any] | None]]] = defaultdict(list)
     for r in store.iter_rows(path, "unmatched"):
-        d = disp.get((str(r.get("side")), str(r.get("key"))))
+        k = _row_id(r)
+        d = disp.get(k) if k else None
         groups[d["disposition"] if d else "open"].append((r, d))
     if not groups:
         out.append("None: every row matched.")

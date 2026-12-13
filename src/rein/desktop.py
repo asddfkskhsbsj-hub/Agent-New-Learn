@@ -12,7 +12,9 @@ the built-in packs, a pack's patterns measured in the worker, and a page served 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import os
 import sys
 import tempfile
 import urllib.request
@@ -34,12 +36,17 @@ def default_folder() -> Path:
 
 
 def _log_without_console() -> None:
-    """A windowed app on Windows has no stdout or stderr: rein's messages go to ~/.rein/logs/desktop.log."""
+    """A windowed app on Windows has no stdout or stderr: rein's messages go to ~/.rein/logs/desktop.log,
+    readable by you only (it names the folders you work in)."""
     if sys.stdout is not None and sys.stderr is not None:
         return
-    from rein.paths import logs_dir
+    from rein.paths import logs_dir, open_for_write
 
-    log = open(logs_dir() / "desktop.log", "a", encoding="utf-8", buffering=1)
+    path = logs_dir() / "desktop.log"
+    fd = open_for_write(path, append=True, mode=0o600)
+    with contextlib.suppress(OSError):  # (an older log made with the default mode)
+        os.chmod(path, 0o600)
+    log = os.fdopen(fd, "a", encoding="utf-8", buffering=1)
     sys.stdout = sys.stdout or log
     sys.stderr = sys.stderr or log
 

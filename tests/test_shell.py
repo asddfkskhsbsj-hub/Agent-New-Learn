@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from rein import sandbox, textio
+from rein import textio
 from rein.config import Settings
 from rein.core.permissions import Decision, PermissionEngine
 from rein.tools.shell import (
@@ -182,9 +182,9 @@ async def test_background_children_die_with_the_command(tmp_path: Path) -> None:
 
     t0 = _time.monotonic()
     r = await Bash().run(BashInput(command="sleep 300.741 & echo started", timeout=1), tool_ctx(tmp_path))
-    # Without a sandbox the child holds the output open until the deadline kills the group; in one, the
-    # command's end takes its PID namespace, and every child, with it at once.
-    assert _time.monotonic() - t0 < 10 and ("timed out" in r.content or sandbox.detect()[0] is not None)
+    # The child holds the output open until the deadline kills the group (in a PID namespace, the "strict"
+    # sandbox's, the command's end takes every child with it at once).
+    assert _time.monotonic() - t0 < 10 and "timed out" in r.content
     await asyncio.sleep(0.3)
     assert not _running("sleep 300.741"), "background child survived"
     t0 = _time.monotonic()

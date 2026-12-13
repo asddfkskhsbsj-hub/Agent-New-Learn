@@ -248,9 +248,11 @@ else runs alone, in the order issued. Approvals are serialized.
 once it does. `Bash.execute` wraps the shell in bubblewrap (Linux) or `sandbox-exec` (macOS) with a policy
 chosen by the same read-only verdict that skipped the approval: read-only means a read-only filesystem but
 for the temporary folder, no network and no credential files; approved means writes only in the workspace
-and the package caches. Under bubblewrap both get a PID namespace: `/proc/<rein>/environ` would otherwise hand a
-command the keys `scrub_env` took out of its environment. The process group survives the wrapper, so a
-timeout still kills the whole tree, and the namespace's end takes background children with it. A project's
+and the package caches. Under bubblewrap the `environ` and `mem` of rein and its ancestors are covered with
+`/dev/null`: they would otherwise hand a command the keys `scrub_env` took out of its environment. A PID
+namespace would hide them too, but also every other process, and `ps`/`lsof` are how a host is diagnosed (the
+ops pack): only "strict" uses one. The process group survives the wrapper, so a timeout still kills the
+whole tree. A project's
 config can tighten the sandbox, never loosen it (`config._sandbox_only_stricter`). Hooks, MCP servers and
 the fixed ops probes are out of its scope: they are programs you configured, or need your credentials.
 

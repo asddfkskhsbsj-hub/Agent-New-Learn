@@ -19,8 +19,9 @@ How a release is made: [CONTRIBUTING.md](CONTRIBUTING.md#releasing).
   full width, remembered per project.
 - **A sandbox for commands** (`shell.sandbox`, default `auto`): bash and `run_checks` run in bubblewrap
   (Linux) or `sandbox-exec` (macOS). Read-only commands write nothing, reach no network and see no credential
-  files; approved commands write only in the workspace and package caches; on Linux none can read other
-  processes' environments. `strict` refuses to run without a sandbox. A project's config can only make it stricter.
+  files; approved commands write only in the workspace and package caches; on Linux none can read the
+  environment or memory of rein or the shells it came from. `strict` refuses to run without a sandbox. A
+  project's config can only make it stricter.
 - **rein-desktop** and `rein web --app`: the workbench in a window of its own, closing with it. Release
   builds for Windows, macOS and Linux (PyInstaller), each checked by running it before it ships.
 - **Releases**: a tagged version is checked against the package and this changelog, tested, built and

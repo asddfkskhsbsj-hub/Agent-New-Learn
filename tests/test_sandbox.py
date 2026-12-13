@@ -91,7 +91,13 @@ def test_the_backends_arguments(tmp_path: Path) -> None:
     hidden_file.write_text("x")
     p = sandbox.Policy((w,), (hidden_dir, hidden_file), network=False)
     argv = sandbox.wrap(["bash", "-c", "true"], sandbox.Backend("bubblewrap", "/usr/bin/bwrap"), p)
-    assert argv[-4:] == ["--", "bash", "-c", "true"] and "--unshare-net" in argv and "--unshare-pid" in argv
+    assert (
+        argv[-4:] == ["--", "bash", "-c", "true"] and "--unshare-net" in argv and "--unshare-pid" not in argv
+    )
+    isolated = sandbox.wrap(
+        ["true"], sandbox.Backend("bubblewrap", "bwrap"), sandbox.Policy((), (), True, own_pids=True)
+    )
+    assert "--unshare-pid" in isolated and isolated[isolated.index("--proc") + 1] == "/proc"
     # the read-only root first, then what is writable, then what is hidden (later mounts win)
     assert argv.index("--ro-bind") < argv.index("--bind") < argv.index("--tmpfs")
     assert (
@@ -185,16 +191,28 @@ def test_an_approved_command_writes_only_in_the_workspace(home: Path, tmp_path: 
 
 
 @needs_sandbox
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PID namespaces are bubblewrap's")
-def test_a_command_cant_see_reins_process(tmp_path: Path) -> None:
-    """Without this, /proc/<rein>/environ would give a command the API keys you exported in your shell."""
-    argv = sandbox.for_command(
-        ["sh", "-c", f"ls /proc/{os.getpid()} 2>&1 || echo hidden"],
-        mode="auto",
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc and PID namespaces are bubblewrap's")
+def test_a_command_sees_the_machines_processes_but_not_reins_environment(tmp_path: Path) -> None:
+    """ps and lsof are how a host is diagnosed (the ops pack), so processes stay visible; the environment and
+    memory of rein and the shells it came from (where exported API keys live) don't."""
+    me, parent = os.getpid(), os.getppid()
+    script = (
+        f"ps -e -o pid= | grep -qw {me} && echo sees-rein; "
+        f"cat /proc/{me}/environ >/dev/null 2>&1 || echo env-hidden; "
+        f"cat /proc/{parent}/environ >/dev/null 2>&1 || echo parent-hidden; "
+        f"head -c1 /proc/{me}/mem >/dev/null 2>&1 || echo mem-hidden"
+    )
+    out = _run(
+        sandbox.for_command(["sh", "-c", script], mode="auto", root=tmp_path, read_only=True), tmp_path
+    )
+    assert out.stdout.split() == ["sees-rein", "env-hidden", "parent-hidden", "mem-hidden"]
+    strict = sandbox.for_command(
+        ["sh", "-c", f"ls /proc/{me} >/dev/null 2>&1 || echo alone"],
+        mode="strict",
         root=tmp_path,
         read_only=False,
     )
-    assert "hidden" in _run(argv, tmp_path).stdout
+    assert _run(strict, tmp_path).stdout.split() == ["alone"]  # strict: a PID namespace of its own
 
 
 @needs_sandbox
@@ -203,7 +221,7 @@ async def test_the_bash_tool_runs_in_it(tmp_path: Path, home: Path) -> None:
     ctx = tool_ctx(tmp_path)
     listing = await Bash().run(BashInput(command="ls -a ~/.ssh"), ctx)  # read-only: runs without asking
     assert "id_ed25519" not in listing.content  # hidden from it
-    status = await Bash().run(BashInput(command="ls /proc"), ctx)
-    assert str(os.getpid()) not in status.content.split()  # its own processes only
+    env = await Bash().run(BashInput(command=f"cat /proc/{os.getpid()}/environ"), ctx)
+    assert "HOME=" not in env.content  # rein's environment stays out of reach
     made = await Bash().run(BashInput(command="echo x > made.txt"), ctx)  # approved: the project is writable
     assert not made.is_error and (tmp_path / "made.txt").exists()

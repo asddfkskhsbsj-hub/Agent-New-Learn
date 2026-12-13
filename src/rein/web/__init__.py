@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import sys
 import threading
 import webbrowser
@@ -15,7 +14,7 @@ from rein.core.session import Session
 from rein.runtime import Runtime
 from rein.web.controller import WebController
 from rein.web.server import WebServer
-from rein.web.window import open_window
+from rein.web.window import Window, open_window
 from rein.web.workbench import RuntimeFactory, Workbench
 
 
@@ -41,8 +40,15 @@ async def serve(
     bench = Workbench(controller, factory)
     server = WebServer(bench, port=port)
     await server.start()
-    print(f"rein is running at {server.url}", file=out)
-    print("Keep this link private: it controls the agent. Ctrl+C stops the server.", file=out, flush=True)
+    if app:  # the window gets a one-time code; the token goes nowhere (a desktop app's output is a log file)
+        print(
+            f"rein is running on port {server.port}, in its own window. Closing it stops rein.",
+            file=out,
+            flush=True,
+        )
+    else:
+        print(f"rein is running at {server.url}", file=out)
+        print("Keep this link private: it controls the agent. Ctrl+C stops the server.", file=out, flush=True)
     window = None
     if app:
         window = await open_window(server.launch_url())
@@ -69,16 +75,12 @@ async def serve(
 IDLE_S = 60.0  # an app opened in the default browser: how long without any tab before rein stops
 
 
-async def _until_closed(window: asyncio.subprocess.Process | None, bench: Workbench) -> None:
-    """Serve while the app window is open: until its browser process exits, or, when the page went to the
-    default browser (whose closing rein can't see), until no tab has been connected for IDLE_S."""
+async def _until_closed(window: Window | None, bench: Workbench) -> None:
+    """Serve while the app window is open: until its browser process exits (Ctrl+C in rein's terminal closes
+    the window too), or, when the page went to the default browser (whose closing rein can't see), until no
+    tab has been connected for IDLE_S."""
     if window is not None:
-        try:
-            await window.wait()
-        finally:  # (rein stopped first: Ctrl+C in its terminal closes the window too)
-            if window.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    window.terminate()
+        await window.wait()
         return
     seen, idle = False, 0.0
     while idle < (IDLE_S if seen else 3 * IDLE_S):  # (a page that never opened: give up later, not never)

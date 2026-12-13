@@ -71,35 +71,58 @@ def _fake_browser(bin_dir: Path, seconds: float) -> Path:
     return exe
 
 
+@pytest.fixture
+def browser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """A fake Chromium on PATH that records its arguments and stays open ``seconds``."""
+
+    def make(seconds: float) -> Path:
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        _fake_browser(bin_dir, seconds)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+        monkeypatch.setattr(window, "_NAMES", ("chromium",))
+        return bin_dir / "args"
+
+    return make
+
+
 @POSIX
-async def test_the_window_is_a_browser_in_app_mode_and_rein_stops_when_it_closes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _fake_browser(tmp_path, 0.3)
-    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setattr(window, "_NAMES", ("chromium",))
-    proc = await window.open_window("http://127.0.0.1:1/#launch=abc")
-    assert proc is not None
+async def test_the_window_is_a_browser_in_app_mode_and_rein_stops_when_it_closes(browser: Any) -> None:
+    args = browser(0.3)
+    win = await window.open_window("http://127.0.0.1:1/#launch=abc")
+    assert win is not None and win.profile.is_dir()
     t0 = time.monotonic()
-    await asyncio.wait_for(web_pkg._until_closed(proc, bench=None), 10)  # type: ignore[arg-type]
+    await asyncio.wait_for(web_pkg._until_closed(win, bench=None), 10)  # type: ignore[arg-type]
     assert time.monotonic() - t0 < 5
-    args = (tmp_path / "args").read_text()
-    assert "--app=http://127.0.0.1:1/#launch=abc" in args and "--user-data-dir=" in args
+    seen = args.read_text()
+    assert "--app=http://127.0.0.1:1/#launch=abc" in seen and f"--user-data-dir={win.profile}" in seen
+    assert not win.profile.exists()  # (a throwaway profile: removed with the window)
 
 
 @POSIX
-async def test_stopping_rein_closes_the_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _fake_browser(tmp_path, 60)
-    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setattr(window, "_NAMES", ("chromium",))
-    proc = await window.open_window("http://127.0.0.1:1/")
-    assert proc is not None
-    task = asyncio.create_task(web_pkg._until_closed(proc, bench=None))  # type: ignore[arg-type]
+async def test_two_windows_are_two_browsers(browser: Any) -> None:
+    """A browser started with a profile another one uses hands the page over and exits at once: a second
+    rein would stop as it opened. Each window has a profile of its own."""
+    browser(1)
+    first, second = (
+        await window.open_window("http://127.0.0.1:1/"),
+        await window.open_window("http://127.0.0.1:2/"),
+    )
+    assert first is not None and second is not None and first.profile != second.profile
+    await asyncio.gather(first.wait(), second.wait())
+
+
+@POSIX
+async def test_stopping_rein_closes_the_window(browser: Any) -> None:
+    browser(60)
+    win = await window.open_window("http://127.0.0.1:1/")
+    assert win is not None
+    task = asyncio.create_task(web_pkg._until_closed(win, bench=None))  # type: ignore[arg-type]
     await asyncio.sleep(0.2)
     task.cancel()  # (Ctrl+C in rein's terminal)
     with pytest.raises(asyncio.CancelledError):
         await task
-    await asyncio.wait_for(proc.wait(), 5)
+    assert win.proc.returncode is not None and not win.profile.exists()
 
 
 async def test_without_a_window_rein_stops_once_no_tab_is_left(
@@ -162,3 +185,37 @@ def test_rein_web_has_an_app_flag() -> None:
     from rein import cli
 
     assert cli._web_parser().parse_args(["--app"]).app and not cli._web_parser().parse_args([]).app
+
+
+@POSIX
+def test_without_a_console_the_log_is_yours_only(monkeypatch: pytest.MonkeyPatch, rein_home: Path) -> None:
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    desktop._log_without_console()
+    log = rein_home / "logs" / "desktop.log"
+    print("hello")  # (now into the log)
+    sys.stdout.flush()
+    assert "hello" in log.read_text() and stat.S_IMODE(log.stat().st_mode) == 0o600
+
+
+async def test_an_app_never_prints_the_token(make_runtime: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+
+    async def no_window(url: str) -> None:
+        assert "#launch=" in url and "token" not in url
+        return None
+
+    monkeypatch.setattr(web_pkg, "open_window", no_window)
+    monkeypatch.setattr(web_pkg, "IDLE_S", 0.2)  # (no tab ever connects: it stops after 3 x IDLE_S)
+    rt = await make_runtime()
+    out = io.StringIO()
+    servers: list[WebServer] = []
+    real = web_pkg.WebServer
+
+    def capture(*a: Any, **kw: Any) -> WebServer:
+        servers.append(real(*a, **kw))
+        return servers[-1]
+
+    monkeypatch.setattr(web_pkg, "WebServer", capture)
+    assert await asyncio.wait_for(web_pkg.serve(rt, app=True, out=out), 20) == 0
+    assert servers[0].token not in out.getvalue() and "own window" in out.getvalue()

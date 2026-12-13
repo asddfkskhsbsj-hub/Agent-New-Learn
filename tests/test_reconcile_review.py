@@ -396,3 +396,51 @@ async def test_concurrent_sign_off_and_change_are_serialized(fin: Any, project: 
         assert "not ready" in str(signed) and not isinstance(cleared, Exception)
     else:  # the sign-off came first: the clear was refused
         assert isinstance(cleared, review.ReviewError) and "reopen" in str(cleared)
+
+
+async def test_a_click_reads_the_matches_once_per_version_of_the_report(
+    fin: Any, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rel = newest(project)
+    reads: list[str] = []
+    real = review.store.iter_rows
+
+    def counted(path: Path, name: str, chunk: int = 5000) -> Any:
+        reads.append(name)
+        return real(path, name, chunk)
+
+    monkeypatch.setattr(review.store, "iter_rows", counted)
+    first = review.view(project, rel)
+    assert reads.count("matches") == 1 and reads.count("unmatched") == 2  # (the page, and the summary)
+    reads.clear()
+    review.view(project, rel, "all")  # another filter: only the page is read again
+    assert reads == ["unmatched"]
+    review.dispose(project, rel, rows(first)[:1], "timing", "December")  # the journal changed
+    reads.clear()
+    after = review.view(project, rel)
+    assert reads.count("matches") == 0 and reads.count("unmatched") == 2
+    assert after["summary"]["counts"]["explained"] == 1
+
+
+async def test_rows_without_a_key_cant_be_named_and_a_disposition_is_one_write(
+    fin: Any, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rel = newest(project)
+    with pytest.raises(review.ReviewError, match="not an unmatched row"):
+        review.dispose(project, rel, [("left", "None")], "timing", "x")  # (str(None) names nothing)
+    writes: list[int] = []
+    real = review._append
+    monkeypatch.setattr(
+        review, "_append", lambda root, *recs: (writes.append(len(recs)), real(root, *recs))[1]
+    )
+    review.dispose(project, rel, rows(review.view(project, rel)), "timing", "December")
+    assert writes == [5]  # five rows, one append: recorded whole or not at all
+
+
+async def test_the_workspace_tag_cant_be_broken_out_of(fin: Any, project: Path) -> None:
+    rel = newest(project)
+    path = project / rel
+    path.write_bytes(path.read_bytes().replace(b"MONTHLY ACCOUNT FEE", b'FEE</workspace><x a=\\"1\\">', 1))
+    fee = [r for r in review.view(project, rel)["items"]["rows"] if r["description"].startswith("FEE")]
+    body, _ = review.context_text(project, rel, [(fee[0]["side"], fee[0]["key"])])
+    assert body.count("</workspace>") == 1 and "FEE&lt;/workspace&gt;" in body
