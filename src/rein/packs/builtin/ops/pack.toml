@@ -2,6 +2,7 @@ name = "ops"
 title = "Ops troubleshooting"
 description = "Investigate production problems with read-only probes, log clustering, an incident board, runbooks and a postmortem at the end."
 tools = ["probe", "log_search", "incident", "runbook"]
+workspace = "incident"  # rein web opens the incident workbench, with the agent beside it
 redact = ["secrets", "assignments"]  # logs and environment dumps leak tokens
 redact_attachments = true
 images = "withhold"  # a screenshot can show what text redaction would have removed: fail closed

@@ -32,7 +32,15 @@ How a release is made: [CONTRIBUTING.md](CONTRIBUTING.md#releasing).
   earlier conclusion. A Matched tab shows each match with its rule and the basis it rests on, and who made a
   match by hand. Matches by hand and dispositions record who made them.
 
+- **The incident workspace** (ops pack): the chat's incident board as a workbench: severity and status, the
+  hypotheses with the evidence for and against each, the evidence with its sources, the timeline, the
+  resolution, and the postmortem export. Ticked hypotheses and evidence go to the agent with your next
+  message.
+
 ### Changed
+
+- Workspaces share one kit (`workspaces/kit.js`) and one server-side builder of what a selection tells the
+  model (`web/workspaces.py`).
 
 - The web UI follows one set of scales: spacing in multiples of 4, radii 4/8/12/16/20 (nested ones
   concentric), icons 16, controls 32, rows 36, type 12/13/14/16. The sidebar has one left line and rhythm;

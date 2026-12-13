@@ -327,10 +327,10 @@ def test_ops_incident_board_and_a_subagents_transcript(page: Any, serve: Any) ->
     send(page, "the api is down")
     page.wait_for_selector("text=Done looking.")
     idle(page)
-    page.wait_for_selector("#incident-chip:not([hidden])")
-    assert "SEV1" in page.inner_text("#incident-chip").upper()
-    open_panel(page, "Incident")
-    page.wait_for_selector('.panel-body >> text="API down"')
+    # The ops pack has an incident workspace: the board and its state are there (no second copy as a chip).
+    page.wait_for_selector('#bar-slot:has-text("SEV1")')
+    assert page.locator("#incident-chip").is_hidden()
+    page.wait_for_selector('#bar-slot .bar-title:has-text("API down")')  # (the panel's tab gives way to it)
     open_panel(page, "Agents")
     page.click('.panel-body .list-row:has-text("scan the logs")')
     page.wait_for_selector(".panel-body >> text=Nothing odd in the logs.")
@@ -784,3 +784,67 @@ def test_a_launch_code_opens_the_page(page: Any, serve: Any) -> None:
     page.wait_for_selector("#model-btn span")  # traded for the token: connected
     assert page.url.endswith("/") and page.evaluate("localStorage.getItem('rein-token')") == s.server.token
     assert not s.server.launch_codes  # used up (a second use: tests/test_desktop.py)
+
+
+def test_the_incident_workspace_shows_hypotheses_with_their_evidence(page: Any, serve: Any) -> None:
+    s = serve(
+        [
+            [
+                tool(
+                    "incident",
+                    action="open",
+                    title="Checkout 502s",
+                    severity="sev2",
+                    impact="11% of checkouts fail",
+                )
+            ],
+            [tool("incident", action="hypothesis", text="DB pool exhausted")],
+            [tool("incident", action="hypothesis", text="The 17:55 deploy")],
+            [
+                tool(
+                    "incident",
+                    action="evidence",
+                    text="pool timeout x400",
+                    hypothesis_id=1,
+                    verdict="supports",
+                    source="log_search",
+                )
+            ],
+            [
+                tool(
+                    "incident",
+                    action="evidence",
+                    text="the deploy only changed logging",
+                    hypothesis_id=2,
+                    verdict="refutes",
+                )
+            ],
+            [text("Two hypotheses recorded.")],
+            [text("Testing H1 next.")],
+        ],
+        pack="ops",
+    )
+    page.goto(s.url)
+    page.wait_for_selector(".ws-empty")  # no incident yet in this chat
+    send(page, "checkout is failing")
+    page.wait_for_selector("text=Two hypotheses recorded.")
+    idle(page)
+    page.wait_for_selector('#bar-slot .bar-title:has-text("Checkout 502s")')
+    assert "SEV2 · investigating" in page.inner_text("#bar-slot")
+    assert page.locator('#bar-slot button:has-text("Postmortem")').is_disabled()  # not resolved yet
+    assert "11% of checkouts fail" in page.inner_text(".ws-strip")
+    rows = page.locator(".ws-queue tbody tr:not(.ws-evidence)")
+    assert rows.count() == 2 and "1 for · 0 against" in rows.nth(0).inner_text()
+    rows.nth(1).locator(".ws-expand").click()
+    page.wait_for_selector(".ws-evidence:not([hidden]) >> text=the deploy only changed logging")
+    page.click('.ws-evidence:not([hidden]) button:has-text("Ask the agent to test it")')
+    assert page.input_value("#input").startswith("What would confirm or rule out H2?")
+    assert "1 selected item" in page.inner_text("#context-chip")
+    page.press("#input", "Enter")
+    page.wait_for_selector("text=Testing H1 next.")
+    idle(page)
+    sent = s.call(lambda: [m for m in s.ctl.session.messages if m["role"] == "user"][-1])
+    block = next(b["text"] for b in sent["content"] if b["text"].startswith("<workspace "))
+    assert 'name="incident"' in block and "H2 (open): The 17:55 deploy" in block and "refutes" in block
+    page.click('.ws-filter button:has-text("Timeline")')
+    page.wait_for_selector(".ws-timeline >> text=Incident opened: Checkout 502s")

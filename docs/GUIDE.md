@@ -205,8 +205,8 @@ conversation. A project whose pack has one opens in it, with the agent docked on
 what you select there and acts on it, and the work stays on screen while you talk. The switch at the top
 (**Reconciliation** | **Chat**) gives the conversation the full width for planning and discussion, and the
 choice is remembered per project; the button beside it (Ctrl+J) folds the agent away. Below 1100px wide the
-agent floats over the work and starts folded. Today the `finance` pack has one (the reconciliation
-workspace, under [Domain packs](#domain-packs)); the other packs use the chat.
+agent floats over the work and starts folded. Today `finance` has one (the reconciliation workspace) and so
+does `ops` (the incident workspace), both under [Domain packs](#domain-packs); the other packs use the chat.
 
 Around the chat is a small workbench, all of it local:
 
@@ -359,6 +359,13 @@ workspace. Ask the agent to reconcile two files; its report opens there, and you
   totals of each group, and the sign-off.
 
 The model can read the reports but can't match, mark or sign anything: those are yours, in the workspace.
+
+**The incident workspace.** In `rein web`, a project with the ops pack opens on the chat's incident board.
+The bar shows the incident, its severity and status, and the postmortem export (enabled once it is resolved).
+Below: the impact, how long it has been open, and what has to happen next; then the hypotheses, each with the
+evidence for and against it one click away, the evidence with its sources, and the timeline; once resolved,
+the root cause, resolution and follow-ups. The agent keeps the board with the incident tool; tick hypotheses
+or evidence and your next message tells it which you mean (**Ask the agent to test it** does that for one).
 
 **The healthcare pack.** No pattern can tell that "Jane" in "Jane was admitted" is a patient, so this pack
 runs on this machine: rein refuses to start it, or to switch to a model, embedding service or reranker,

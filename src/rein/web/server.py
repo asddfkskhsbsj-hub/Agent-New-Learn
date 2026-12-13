@@ -29,7 +29,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from rein.config import ConfigError
 from rein.core.session import SessionNotFound
-from rein.web import panels
+from rein.web import panels, workspaces
 from rein.web import reconciliation as recon
 from rein.web.controller import Busy, WebController
 from rein.web.workbench import Workbench
@@ -384,7 +384,7 @@ class WebServer:
                 return c.history(text("session", 64), data.get("before"))
             elif name == "prompt":
                 typed = text("text")  # (checked before the context is built from the report)
-                ctx = await asyncio.to_thread(recon.prompt_context, c, data.get("context"))
+                ctx = await asyncio.to_thread(workspaces.prompt_context, c, data.get("context"))
                 await c.prompt(typed, ctx)
             elif name == "interrupt":
                 c.interrupt()

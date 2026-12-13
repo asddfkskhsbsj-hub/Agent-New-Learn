@@ -628,7 +628,7 @@ on("selection", (sel) => {
   S.context = sel && sel.label ? sel : null;
   const chip = $("context-chip");
   chip.hidden = !S.context;
-  if (S.context) chip.replaceChildren(icon("ledger"), el("span", null, S.context.label),
+  if (S.context) chip.replaceChildren(icon(S.context.payload?.kind === "incident" ? "alert" : "ledger"), el("span", null, S.context.label),
     h("button", { class: "icon-btn tiny", type: "button", "aria-label": "Don't send the selection", title: "Don't send the selection", onclick: () => emit("selection", null) }, icon("x")));
 });
 

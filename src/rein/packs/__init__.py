@@ -37,7 +37,7 @@ NAME = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 Origin = Literal["builtin", "user", "project"]
 _MAX_TEXT = 40_000
 # Workspaces a pack can name, and the tool family each one works on (its work objects come from that tool).
-WORKSPACES: dict[str, str] = {"reconciliation": "reconcile"}
+WORKSPACES: dict[str, str] = {"reconciliation": "reconcile", "incident": "incident"}
 
 
 class _Strict(BaseModel):
@@ -100,7 +100,7 @@ class PackSpec(_Strict):
     prompts: list[PackPrompt] = Field(default_factory=list)
     starters: list[str] = Field(default_factory=list)  # suggestions shown on a new chat
     # A workbench of rein's own for this kind of work, shown in the web UI next to the agent (WORKSPACES).
-    workspace: Literal["reconciliation"] | None = None
+    workspace: Literal["reconciliation", "incident"] | None = None
 
     @field_validator("name")
     @classmethod

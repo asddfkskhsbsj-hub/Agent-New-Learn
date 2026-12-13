@@ -63,9 +63,10 @@ module per subject), design notes in `docs/ARCHITECTURE.md`, the security model 
   records (`decisions.jsonl`, `review.jsonl`) that the model has no tool to write. A signed-off report is
   closed: anything that changes it checks `reconcile_review.ensure_open` under `reconcile_review.write_lock`.
 - The web page is ES modules in `web/static/js/` (see ARCHITECTURE.md §17): dependencies point one way, modules
-  talk through the bus in `api.js`, and a domain's workbench is a `workspaces/<name>.js` that registers with
-  `shell.js`, named by `PackSpec.workspace`. What a workspace sends with a prompt is rebuilt by the server from
-  its own data, never taken from the page.
+  talk through the bus in `api.js`, and a domain's workbench is a `workspaces/<name>.js` built from
+  `workspaces/kit.js` that registers with `shell.js`, named by `PackSpec.workspace` (listed in
+  `packs.WORKSPACES`). What a workspace sends with a prompt is rebuilt by the server from its own data
+  (`web/workspaces.py`, escaped), never taken from the page. Nothing in a workspace is shown only on hover.
 
 ## Conventions
 - Python 3.11+, type hints throughout, pydantic for tool inputs and config.

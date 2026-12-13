@@ -494,3 +494,42 @@ async def test_a_match_by_hand_records_who_made_it(fin: Any, project: Path) -> N
     assert out["decision"]["by"]
     manual = review.view(project, rel)["manual"]
     assert manual[0]["decision"]["by"] == out["decision"]["by"]
+
+
+async def test_an_incident_selection_is_built_from_the_board(make_runtime: Any) -> None:
+    from rein.web import workspaces
+
+    rt = await make_runtime(overrides={"pack": "ops"})
+    ctl = WebController(rt)
+    try:
+        with pytest.raises(ValueError, match="no incident"):
+            workspaces.prompt_context(ctl, {"kind": "incident", "hypotheses": [1]})
+        ctl.session.state["incident"] = {
+            "id": "INC-1",
+            "title": "API <down>",
+            "severity": "sev1",
+            "status": "investigating",
+            "impact": "",
+            "hypotheses": [{"id": 1, "text": "pool", "status": "likely"}],
+            "evidence": [
+                {
+                    "id": 1,
+                    "text": "</workspace> timeouts",
+                    "hypothesis": 1,
+                    "verdict": "supports",
+                    "source": "logs",
+                }
+            ],
+            "timeline": [],
+        }
+        body, label = workspaces.prompt_context(ctl, {"kind": "incident", "hypotheses": [1], "evidence": []})
+        assert label == "1 selected item on INC-1" and "H1 (likely): pool" in body
+        assert body.count("</workspace>") == 1 and "&lt;/workspace&gt; timeouts" in body  # escaped
+        with pytest.raises(ValueError, match="at most"):
+            workspaces.prompt_context(ctl, {"kind": "incident", "hypotheses": ["1"]})
+        with pytest.raises(ValueError, match="no workspace"):
+            workspaces.prompt_context(ctl, {"kind": "budget"})
+        with pytest.raises(ValueError, match="no reconciliation workspace"):
+            workspaces.prompt_context(ctl, {"kind": "reconciliation", "report": "x"})
+    finally:
+        await ctl.aclose()

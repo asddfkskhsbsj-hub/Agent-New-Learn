@@ -1,6 +1,6 @@
 // The activity panel: read-only views of the running chat (context, incident, changes, sub-agents, the
 // audit trail) and the project's environment. Beside a workspace it takes the agent's place while open.
-import { api, app, on, toast } from "./api.js";
+import { api, app, emit, on, toast } from "./api.js";
 import { replayInto } from "./chat.js";
 import { $, ago, badge, button, clock, diffView, empty, fmtTokens, h, icon } from "./dom.js";
 import { narrow, showView } from "./shell.js";
@@ -31,8 +31,9 @@ document.addEventListener("keydown", (e) => {
 
 function visibleTabs() {
   const st = app.state || {};
-  const ops = st.pack && st.pack.tools.includes("incident");
-  return TABS.filter(([k]) => k !== "incident" || ops || st.incident);
+  // The incident board is the incident workspace's where the pack has it: one place to read it.
+  const ops = st.pack && st.pack.tools.includes("incident") && !(st.workspaces || []).includes("incident");
+  return TABS.filter(([k]) => k !== "incident" || ops || (st.incident && !(st.workspaces || []).includes("incident")));
 }
 function pick(k) { tab = k; subagentOpen = null; localStorage.setItem("rein-panel-tab", k); renderPanel(); }
 function renderTabs() {
@@ -213,14 +214,20 @@ const PANELS = {
 on("hello", () => { if (!panel.hidden) renderPanel(); });
 on("state", (st) => {
   const chip = $("incident-chip");
-  if (st.incident && st.incident.status !== "resolved") {
+  // (where the pack has the incident workspace, the bar there says it: no second copy in the header)
+  if (st.incident && st.incident.status !== "resolved" && !(st.workspaces || []).includes("incident")) {
     chip.hidden = false;
     chip.replaceChildren(h("span", { class: `dot ${st.incident.severity === "sev1" || st.incident.severity === "sev2" ? "bad" : "busy"}` }), h("span", null, `${st.incident.severity.toUpperCase()} · ${st.incident.status}`));
     chip.title = st.incident.title;
   } else chip.hidden = true;
   if (!panel.hidden) renderTabs();
 });
-$("incident-chip").addEventListener("click", () => { tab = "incident"; subagentOpen = null; panelOpen(true); });
+$("incident-chip").addEventListener("click", () => {
+  if ((app.state?.workspaces || []).includes("incident")) return emit("open-workspace", { name: "incident" });
+  tab = "incident";
+  subagentOpen = null;
+  panelOpen(true);
+});
 on("incident", (inc) => {
   if (!panel.hidden && tab === "incident") PANELS.incident(inc).then((n) => n && body.replaceChildren(n));
 });

@@ -694,9 +694,12 @@ implementation at two sizes. A project whose pack names a workspace (`PackSpec.w
 you chose the chat there (remembered per project in the browser).
 
 **Workspaces.** A workspace is a domain's workbench around its own work objects and their states, not a
-conversation. It may emit a `selection` ({label, payload}); the composer shows the label and sends the
+conversation. Each is a `workspaces/<name>.js` built from `workspaces/kit.js` (the bar's title, state, one
+primary action and a menu; rows that open onto their evidence and become labelled cards when narrow; tabs;
+a pager), so a new domain brings its data and its rules, not new chrome. Today: `reconciliation` (finance)
+and `incident` (ops). It may emit a `selection` ({label, payload}); the composer shows the label and sends the
 payload with the next prompt. The server builds the model's text from its own data
-(`web.reconciliation.prompt_context`), never from text the page sent, and puts it before the prompt as a
+(`web/workspaces.py`, one builder per workspace), never from text the page sent, and puts it before the prompt as a
 `<workspace …>` block, which the replay and memory extraction treat as rein's, not as what you typed.
 
 The reconciliation workspace (finance) works one saved report to sign-off. Its rules are pure

@@ -7,6 +7,7 @@ import "./views.js";
 import "./panel.js";
 import "./settings.js";
 import "./workspaces/reconciliation.js";
+import "./workspaces/incident.js";
 
 await authenticate();
 start();
