@@ -53,6 +53,14 @@ module per subject), design notes in `docs/ARCHITECTURE.md`, the security model 
   (no I/O), money is integer minor units, and an input it can't read exactly or a match it can't make
   uniquely is reported, never rounded or guessed.
 
+- A person's conclusions about a reconciliation (matches by hand, dispositions, sign-off) are append-only
+  records (`decisions.jsonl`, `review.jsonl`) that the model has no tool to write. A signed-off report is
+  closed: anything that changes it checks `reconcile_review.ensure_open` under `reconcile_review.write_lock`.
+- The web page is ES modules in `web/static/js/` (see ARCHITECTURE.md §17): dependencies point one way, modules
+  talk through the bus in `api.js`, and a domain's workbench is a `workspaces/<name>.js` that registers with
+  `shell.js`, named by `PackSpec.workspace`. What a workspace sends with a prompt is rebuilt by the server from
+  its own data, never taken from the page.
+
 ## Conventions
 - Python 3.11+, type hints throughout, pydantic for tool inputs and config.
 - New tools: subclass `tools.base.Tool`, register them in `runtime._build_registry`, add tests.

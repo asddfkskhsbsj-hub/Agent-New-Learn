@@ -28,6 +28,7 @@ import os
 import re
 import secrets
 import threading
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, Literal
@@ -518,7 +519,7 @@ def _read(path: Path, wanted: dict[str, tuple[int, int]]) -> tuple[dict[str, Any
             idx = hit[1] if hit is not None and hit[0] == version else _scan(f)
             if idx is not None:
                 with _indexes_lock:
-                    if path not in _indexes and len(_indexes) >= 16:
+                    if path not in _indexes and len(_indexes) >= 64:  # (the run list reads many)
                         _indexes.pop(next(iter(_indexes)))
                     _indexes[path] = (version, idx)
                 out: Lists = {}
@@ -555,6 +556,50 @@ def page(root: Path, rel: str, name: str, offset: int, limit: int = 200) -> dict
         return None
     total, offset, rows = got[1][name]
     return {"list": name, "offset": offset, "total": total, "rows": rows}
+
+
+def report_path(root: Path, rel: str) -> Path | None:
+    """The file of the saved report ``rel`` of this project, or None when ``rel`` isn't one."""
+    return _report_file(root, rel)
+
+
+def report_head(path: Path) -> dict[str, Any] | None:
+    """A saved report's fields without its lists (status, sources, totals, counts, ...), and per list its
+    length under ``lengths``; None when ``path`` isn't a report. Cheap after the first read of a version."""
+    got = _read(path, {k: (0, 0) for k in LISTS})
+    if got is None:
+        return None
+    return {**got[0], "lengths": {k: total for k, (total, _o, _r) in got[1].items()}}
+
+
+def iter_rows(path: Path, name: str, chunk: int = 5000) -> Iterator[dict[str, Any]]:
+    """Every row of one list of a saved report, read ``chunk`` rows at a time (bounded memory). Stops early
+    if the file stops being a report."""
+    offset = 0
+    while True:
+        got = _read(path, {name: (offset, chunk)})
+        if got is None:
+            return
+        total, at, rows = got[1][name]
+        if at != offset or not rows:
+            return
+        yield from rows
+        offset += len(rows)
+        if offset >= total:
+            return
+
+
+def report_files(root: Path) -> list[Path]:
+    """This project's saved reports, newest first (no link followed; nothing created)."""
+    d = root / REPORTS
+    if d.is_symlink() or (root / ".rein").is_symlink() or not d.is_dir():
+        return []
+    found = []
+    for f in d.iterdir():
+        if f.suffix == ".json" and not f.name.startswith(".") and not f.is_symlink() and f.is_file():
+            with contextlib.suppress(OSError):
+                found.append((f.stat().st_mtime, f))
+    return [f for _, f in sorted(found, key=lambda x: (-x[0], x[1].name))]
 
 
 def _save(root: Path, report: dict[str, Any], args: ReconcileInput) -> Path:

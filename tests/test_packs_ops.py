@@ -104,6 +104,23 @@ def test_redact_columns_are_validated(rein_home: Path) -> None:
     assert packs["cols-ok"].summary()["redact"] == ["mrn"]
 
 
+def test_a_workspace_needs_the_tool_it_works_on(rein_home: Path) -> None:
+    base = rein_home / "packs"
+    _pack_dir(base, "ws-bare", 'name = "ws-bare"\ntitle = "x"\nworkspace = "reconciliation"\n')
+    _pack_dir(
+        base, "ws-unknown", 'name = "ws-unknown"\ntitle = "x"\ntools = ["reconcile"]\nworkspace = "trading"\n'
+    )
+    _pack_dir(
+        base, "ws-ok", 'name = "ws-ok"\ntitle = "x"\ntools = ["reconcile"]\nworkspace = "reconciliation"\n'
+    )
+    packs, problems = available_packs(None, trusted=False)
+    errors = {p.name: p.error for p in problems}
+    assert "works on the 'reconcile' tool" in errors["ws-bare"]
+    assert "reconciliation" in errors["ws-unknown"]  # (only rein's own workspaces)
+    assert packs["ws-ok"].summary()["workspace"] == "reconciliation"
+    assert resolve_pack("finance", None, trusted=False).spec.workspace == "reconciliation"  # type: ignore[union-attr]
+
+
 async def test_a_packs_redact_columns_reach_the_runtime_redactor(make_runtime: Any, project: Path) -> None:
     (project / "p.csv").write_text("name,mrn\nJane Doe,A1234567\n")
     rt = await make_runtime(

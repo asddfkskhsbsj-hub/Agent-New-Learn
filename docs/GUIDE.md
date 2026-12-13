@@ -190,6 +190,14 @@ turn still running: the last 20 turns at once, earlier ones a page at a time wit
 phone width. Typing `/` in the box opens a command palette: `/new`, `/compact`, `/model`, `/effort`, `/mode`
 and the prompt templates of the project and its pack (`!shell` and `#memory` are in the terminal UI).
 
+**Workspaces.** A domain pack can bring a workbench of its own, built around its work objects rather than a
+conversation. A project whose pack has one opens in it, with the agent docked on the right: the agent sees
+what you select there and acts on it, and the work stays on screen while you talk. The switch at the top
+(**Reconciliation** | **Chat**) gives the conversation the full width for planning and discussion, and the
+choice is remembered per project; the button beside it (Ctrl+J) folds the agent away. Below 1100px wide the
+agent floats over the work and starts folded. Today the `finance` pack has one (the reconciliation
+workspace, under [Domain packs](#domain-packs)); the other packs use the chat.
+
 Around the chat is a small workbench, all of it local:
 
 - **Projects.** A project is a folder on this machine. The switcher at the top of the sidebar opens
@@ -213,8 +221,8 @@ Around the chat is a small workbench, all of it local:
 There are no accounts or billing: rein is a local tool, and costs are computed from token usage and the
 model catalog's prices.
 
-The server is the standard library's asyncio and the page plain HTML, CSS and JavaScript, with no build
-step. The page is local: see [SECURITY.md](../SECURITY.md#the-web-ui) for how it is protected.
+The server is the standard library's asyncio and the page plain HTML, CSS and JavaScript modules, with no
+build step. The page is local: see [SECURITY.md](../SECURITY.md#the-web-ui) for how it is protected.
 
 ## Sessions and other subcommands
 
@@ -313,6 +321,31 @@ there as they were; one that no longer fits is reported, not forced. The model c
 Undo, next to a match made by hand, puts its rows back and is recorded too, so later runs leave them open. A
 list longer than 200 rows shows 200 at a time, with First, Previous, Next and Last under it, so every row of a
 saved report can be reached; rows you tick stay ticked when you change pages.
+
+**The reconciliation workspace.** In `rein web`, a project with the finance pack opens in its reconciliation
+workspace. Ask the agent to reconcile two files; its report opens there, and you work it to sign-off:
+
+![The reconciliation workspace: the tie-out strip, the open items with three ticked, and the agent beside it](images/web-reconciliation.png)
+
+- **The strip** at the top says, per currency, the difference between the two files, how much of it you have
+  explained, and what is unexplained, then what still stands in the way of sign-off.
+- **The queue** lists the rows left open (**Open**, **Explained**, **All**), with the review notes the rules
+  attached (ambiguous, partial, duplicate, currency) and fees or interest marked. Tick rows on any page; the
+  bar that appears sums them per side. **Match** records them as one match by hand (as described above);
+  **Mark as** says what they are: a **timing** difference that clears in a later period, an **adjustment** to
+  book in the ledger, the other side's **error**, or **being investigated**. Each needs a reason. These go to
+  `.rein/reconciliations/review.jsonl` and the audit trail as yours, and like matches by hand they carry over
+  to later runs of the same two files while the rows are still open. **Ask** puts a question about the ticked
+  rows to the agent, which is told what they are (from the saved report, not from the page).
+- **Sign off** is enabled once every row was read, each currency ties out, and every open row is explained
+  (timing, adjustment or error; "being investigated" isn't). It records your name, the time, a note, and the
+  SHA-256 of the report: a report changed afterwards shows as changed since sign-off, not as signed off. A
+  signed-off report is closed: no match, undo or disposition changes it until you **Reopen** it, with a reason.
+- **Workpaper** writes `<report>.workpaper.md` next to the report (also listed in Artifacts): the tie-out, the
+  matches by rule and by hand, every reconciling item grouped by what you said it is with your reasons, the
+  totals of each group, and the sign-off.
+
+The model can read the reports but can't match, mark or sign anything: those are yours, in the workspace.
 
 **The healthcare pack.** No pattern can tell that "Jane" in "Jane was admitted" is a patient, so this pack
 runs on this machine: rein refuses to start it, or to switch to a model, embedding service or reranker,

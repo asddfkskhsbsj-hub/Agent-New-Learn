@@ -285,9 +285,10 @@ def test_a_huge_open_code_block_costs_what_arrives(page: Any, serve: Any) -> Non
     page.goto(s.url)
     page.wait_for_selector("#model-btn span")
     ms = page.evaluate(
-        """() => {
+        """async () => {
+          const { Prose } = await import('/js/md.js');
           const host = document.createElement('div');
-          const p = new window.reinMarkdown.Prose(host, () => {});
+          const p = new Prose(host, () => {});
           const line = 'value = compute(index, total)  # 40 characters of code\\n';
           const t0 = performance.now();
           p.append('```python\\n');
@@ -457,6 +458,7 @@ def test_rows_the_rules_left_open_can_be_matched_by_hand(page: Any, serve: Any, 
     send(page, "reconcile")
     page.wait_for_selector("text=One cheque to match.")
     idle(page)
+    page.click('#layout-switch button:has-text("Chat")')  # (the finance pack opens in its workspace)
     page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
     view = page.locator(".thread .recon")
     bar = view.locator(".recon-resolve")
@@ -496,6 +498,8 @@ def test_a_long_list_is_paged_and_a_match_by_hand_can_be_undone(page: Any, serve
     page.wait_for_selector("text=Many open rows.")
     idle(page)
     page.on("dialog", lambda d: d.accept())
+    # The finance pack opens in its workspace; the full report with its paging is the chat's, full width.
+    page.click('#layout-switch button:has-text("Chat")')
     checkboxes = "() => document.querySelectorAll('.thread .recon .recon-table input[type=checkbox]').length"
     page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
     assert page.evaluate(checkboxes) == 200  # 252 open rows, the first page of 200 in the chat
@@ -646,3 +650,121 @@ def test_switching_projects_moves_the_page(page: Any, serve: Any, project: Path,
     page.wait_for_selector('.project-card.on:has-text("other")')
     page.click(f'.project-card:has-text("{project.name}") button:has-text("Open")')
     page.wait_for_selector(f'#project-name:text-is("{project.name}")')
+
+
+# ---------------------------------------------------------------------------- the reconciliation workspace
+
+WS_BANK = (
+    "date,reference,description,amount\n"
+    "2026-11-02,INV-1001,ACME SUPPLY,-1250.00\n"
+    "2026-11-05,CHQ 1043,CHEQUE 1043,-250.00\n"
+    "2026-11-12,,MONTHLY ACCOUNT FEE,-15.00\n"
+)
+WS_LEDGER = (
+    "date,reference,description,amount\n"
+    "2026-11-01,INV-1001,Acme Supply,-1250.00\n"
+    "2026-11-20,INV-6001,Office chairs,-250.00\n"
+)
+
+
+def reconciled(page: Any, serve: Any, project: Path, after: list[Any] | None = None) -> Served:
+    """A finance project whose agent has reconciled WS_BANK against WS_LEDGER, shown in the browser."""
+    (project / "bank.csv").write_text(WS_BANK)
+    (project / "ledger.csv").write_text(WS_LEDGER)
+    s = serve(
+        [
+            [tool("reconcile", left="bank.csv", right="ledger.csv")],
+            [text("Three rows are open.")],
+            *(after or []),
+        ],
+        pack="finance",
+    )
+    page.goto(s.url)
+    page.wait_for_selector(".ws-empty")  # the workspace first, before any report
+    send(page, "reconcile")
+    page.wait_for_selector(".ws-strip")  # the agent's report opened in the workspace by itself
+    idle(page)
+    return s
+
+
+def test_the_workspace_takes_an_item_from_open_to_sign_off(page: Any, serve: Any, project: Path) -> None:
+    reconciled(page, serve, project)
+    assert page.locator(".ws-queue .ws-table tbody tr").count() == 3
+    assert "3 open items without a disposition" in page.inner_text(".ws-blockers")
+    assert page.locator('.ws-head button:has-text("Sign off")').is_disabled()
+    # In the dock the chat's report is a summary: its detail is the workspace's.
+    assert page.locator(".chat .recon .recon-section").first.is_hidden()
+    # The cheque and INV-6001 are 15 days apart (no rule pairs them): match them by hand.
+    page.locator("#workspace").get_by_label("Choose bank.csv row 3", exact=True).check()
+    page.locator("#workspace").get_by_label("Choose ledger.csv row 3", exact=True).check()
+    assert "they balance" in page.inner_text(".ws-picked")
+    page.get_by_label("Reason", exact=True).fill("Cheque 1043 paid the chairs")
+    page.click('.ws-actions button:has-text("Match")')
+    page.wait_for_function("() => document.querySelectorAll('.ws-queue .ws-table tbody tr').length === 1")
+    # The fee: an adjustment to book.
+    page.locator("#workspace").get_by_label("Choose bank.csv row 4", exact=True).check()
+    page.get_by_label("Reason", exact=True).fill("Book the November account fee")
+    page.select_option(".ws-disp", "adjustment")
+    page.click('.ws-actions button:has-text("Apply")')
+    page.wait_for_selector(".ws-note.ok")  # every item explained: ready
+    assert page.locator(".ws-queue .ws-table").count() == 0 and "1 of 1 items explained" in page.inner_text(
+        ".ws-strip"
+    )
+    page.click('.ws-filter button:has-text("Explained")')
+    page.wait_for_selector('.ws-queue .ws-table .badge:text-is("Adjustment")')
+    page.click('.ws-head button:has-text("Sign off")')
+    page.fill(".ws-dialog textarea", "Agreed to the November statement")
+    page.click('.ws-dialog button:has-text("Sign off")')
+    page.wait_for_selector('.ws-head .badge:text-is("Signed off")')
+    assert page.locator(
+        ".ws-queue .ws-table input[type=checkbox]"
+    ).first.is_disabled()  # closed until reopened
+    page.click('.ws-head button:has-text("Reopen")')
+    reopen = page.locator('.ws-dialog button:has-text("Reopen")')
+    assert reopen.is_disabled()  # a reason is required
+    page.fill(".ws-dialog textarea", "The bank corrected the fee")
+    reopen.click()
+    page.wait_for_selector('.ws-head .badge:text-is("Not signed off")')
+    page.click('.ws-head button:has-text("Workpaper")')
+    page.wait_for_selector('.list-title:has-text(".workpaper.md")')  # shown among the Artifacts
+    paper = next((project / ".rein" / "reconciliations").glob("*.workpaper.md")).read_text()
+    assert "Book the November account fee" in paper and "Cheque 1043 paid the chairs" in paper
+
+
+def test_the_agent_beside_the_workspace_is_told_what_is_selected(
+    page: Any, serve: Any, project: Path
+) -> None:
+    s = reconciled(page, serve, project, after=[[text("That is the monthly account fee.")]])
+    assert "bank.csv ↔ ledger.csv" in page.inner_text("#context-chip")
+    page.locator("#workspace").get_by_label("Choose bank.csv row 4", exact=True).check()
+    assert "1 selected row" in page.inner_text("#context-chip")
+    page.click('.ws-actions button:has-text("Ask")')  # puts a question in the agent's box
+    assert page.input_value("#input").startswith("What explains the selected rows?")
+    page.press("#input", "Enter")
+    page.wait_for_selector("text=That is the monthly account fee.")
+    idle(page)
+    assert "With the workspace: 1 selected row" in page.inner_text(".thread .notes")
+    sent = s.call(lambda: [m for m in s.ctl.session.messages if m["role"] == "user"][-1])
+    block = next(b["text"] for b in sent["content"] if b["text"].startswith("<workspace "))
+    assert "MONTHLY ACCOUNT FEE" in block  # built by the server from the saved report
+    # The chip can be dismissed: the next prompt goes without the selection.
+    page.click("#context-chip button")
+    assert page.locator("#context-chip").is_hidden()
+
+
+def test_workspace_and_chat_switch_and_the_dock_folds(page: Any, serve: Any, project: Path) -> None:
+    reconciled(page, serve, project)
+    assert page.get_attribute("#app", "data-mode") == "workspace"
+    page.click("#dock-toggle")  # the work gets the whole width
+    assert page.locator("#chat").is_hidden() and page.locator("#workspace").is_visible()
+    page.keyboard.press("Control+j")
+    page.wait_for_selector("#chat", state="visible")
+    page.click('#layout-switch button:has-text("Chat")')
+    assert page.get_attribute("#app", "data-mode") == "chat" and page.locator("#workspace").is_hidden()
+    page.reload()  # the choice is remembered for this project
+    page.wait_for_selector("#model-btn span")
+    page.wait_for_function("() => document.getElementById('app').dataset.mode === 'chat'")
+    page.evaluate("document.querySelectorAll('.thread details').forEach((d) => (d.open = true))")
+    page.click(".recon-open")  # a report in the chat opens in the workspace
+    page.wait_for_selector(".ws-strip")
+    assert page.get_attribute("#app", "data-mode") == "workspace"

@@ -7,9 +7,7 @@
 <title>rein</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/app.css">
-<script src="/md.js" defer></script>
-<script src="/app.js" defer></script>
-<script src="/views.js" defer></script>
+<script type="module" src="/js/main.js"></script>
 </head>
 <body>
 <div class="app" id="app">
@@ -25,6 +23,7 @@
       <span class="project-text"><span class="project-name" id="project-name">Project</span><span class="project-pack" id="project-pack"></span></span>
       <svg class="chev-down" viewBox="0 0 20 20" aria-hidden="true"><path d="m6.5 8 3.5 3.5L13.5 8"/></svg>
     </button>
+    <nav class="side-nav workspace-nav" id="workspace-nav" aria-label="Workspaces" hidden></nav>
     <nav class="side-nav" aria-label="Views">
       <button class="side-item strong" id="new-chat" type="button"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4.5v11M4.5 10h11"/></svg><span>New chat</span></button>
       <button class="side-item" data-view="projects" type="button"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 6.5A1.5 1.5 0 0 1 5 5h3l1.5 1.5H15a1.5 1.5 0 0 1 1.5 1.5v6.5A1.5 1.5 0 0 1 15 16H5a1.5 1.5 0 0 1-1.5-1.5z"/></svg><span>Projects</span></button>
@@ -48,15 +47,20 @@
       <button class="icon-btn" id="side-open" type="button" aria-label="Open sidebar" title="Open sidebar (Ctrl+.)">
         <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="12" rx="2.5"/><path d="M8 4v12"/></svg>
       </button>
+      <div class="seg layout-switch" id="layout-switch" role="radiogroup" aria-label="Show" hidden></div>
       <p class="chat-title" id="chat-title"></p>
       <span class="conn" id="conn" hidden>Reconnecting…</span>
       <button class="chip quiet incident-chip" id="incident-chip" type="button" hidden></button>
+      <button class="icon-btn" id="dock-toggle" type="button" aria-label="Agent" aria-expanded="true" hidden>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h9A1.5 1.5 0 0 1 16 5.5v6a1.5 1.5 0 0 1-1.5 1.5H9l-3.5 3v-3A1.5 1.5 0 0 1 4 11.5z"/></svg>
+      </button>
       <button class="icon-btn" id="panel-toggle" type="button" aria-label="Show activity panel" aria-expanded="false" title="Activity panel (Ctrl+/)">
         <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="12" rx="2.5"/><path d="M12 4v12"/></svg>
       </button>
     </header>
 
     <section class="view" id="view" hidden aria-live="polite"></section>
+    <section class="workspace" id="workspace" hidden aria-label="Workspace"></section>
 
     <div class="chat" id="chat">
       <div class="scroll" id="scroll">
@@ -78,6 +82,7 @@
           <ol id="tasks-list"></ol>
         </details>
         <div class="slash" id="slash" role="listbox" aria-label="Commands" hidden></div>
+        <div class="context-chip" id="context-chip" hidden></div>
         <form class="composer" id="composer" autocomplete="off">
           <label class="sr" for="input">Message</label>
           <textarea id="input" rows="1" placeholder="How can I help you today?" enterkeyhint="send" aria-autocomplete="list" aria-controls="slash"></textarea>

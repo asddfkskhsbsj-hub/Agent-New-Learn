@@ -22,12 +22,14 @@ import logging
 import secrets
 from dataclasses import dataclass
 from importlib import resources
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from rein.config import ConfigError
 from rein.core.session import SessionNotFound
 from rein.web import panels
+from rein.web import reconciliation as recon
 from rein.web.controller import Busy, WebController
 from rein.web.workbench import Workbench
 
@@ -38,14 +40,33 @@ MAX_BODY = 1_000_000
 HEAD_TIMEOUT_S = 15.0
 KEEPALIVE_S = 15.0
 LOOPBACK = ("127.0.0.1", "::1")
-STATIC = {
-    "/": ("index.html", "text/html; charset=utf-8"),
-    "/app.css": ("app.css", "text/css; charset=utf-8"),
-    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
-    "/md.js": ("md.js", "text/javascript; charset=utf-8"),
-    "/views.js": ("views.js", "text/javascript; charset=utf-8"),
-    "/favicon.svg": ("favicon.svg", "image/svg+xml"),
-}  # (no secrets in these: the page asks for the token before it shows anything)
+TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+}
+
+
+def _static_routes() -> dict[str, tuple[str, str]]:
+    """URL path -> (file under static/, content type), for every file the package ships there: the page,
+    its stylesheet, its ES modules (js/**). Exact paths only: nothing is resolved from the request. (None
+    of these is private: the page asks for the token before it shows anything.)"""
+    routes: dict[str, tuple[str, str]] = {}
+
+    def walk(d: Any, prefix: str) -> None:
+        for f in d.iterdir():
+            if f.is_dir():
+                walk(f, f"{prefix}{f.name}/")
+            elif (ctype := TYPES.get(Path(f.name).suffix)) is not None and not f.name.startswith("."):
+                routes[f"/{prefix}{f.name}"] = (f"{prefix}{f.name}", ctype)
+
+    walk(resources.files("rein.web").joinpath("static"), "")
+    routes["/"] = routes.pop("/index.html")
+    return routes
+
+
+STATIC = _static_routes()
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
     "font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
@@ -72,6 +93,39 @@ class HttpError(Exception):
         self.status = status
 
 
+_MISSING: Any = object()
+
+
+def _arg(data: dict[str, Any], key: str, kind: type, limit: int, default: Any = _MISSING) -> Any:
+    """``data[key]`` checked to be a ``kind`` (a string at most ``limit`` long); a 400 otherwise."""
+    v = data.get(key, default)
+    if (
+        v is _MISSING
+        or not isinstance(v, kind)
+        or isinstance(v, bool)
+        or (isinstance(v, str) and len(v) > limit)
+    ):
+        raise HttpError(
+            400,
+            f"{key} must be a {kind.__name__}" + (f" of at most {limit} characters" if kind is str else ""),
+        )
+    return v
+
+
+def _int(data: dict[str, Any], key: str, default: int) -> int:
+    v = data.get(key, default)
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise HttpError(400, f"{key} must be a number")
+    return v
+
+
+def _keys(data: dict[str, Any], key: str) -> list[str]:
+    v = data.get(key)
+    if not isinstance(v, list) or len(v) > 500 or not all(isinstance(x, str) and len(x) <= 64 for x in v):
+        raise HttpError(400, f"{key} must be a list of row keys")
+    return v
+
+
 @dataclass
 class Request:
     method: str
@@ -93,7 +147,7 @@ class Request:
 
 
 def _static(name: str) -> bytes:
-    return resources.files("rein.web").joinpath("static", name).read_bytes()
+    return resources.files("rein.web").joinpath("static", *name.split("/")).read_bytes()
 
 
 class WebServer:
@@ -240,21 +294,8 @@ class WebServer:
                 raise HttpError(400, f"{key} must be true or false")
             return v
 
-        def keys(key: str) -> list[str]:
-            v = data.get(key)
-            if (
-                not isinstance(v, list)
-                or len(v) > 500
-                or not all(isinstance(x, str) and len(x) <= 64 for x in v)
-            ):
-                raise HttpError(400, f"{key} must be a list of row keys")
-            return v
-
         def number(key: str, default: int) -> int:
-            v = data.get(key, default)
-            if isinstance(v, bool) or not isinstance(v, int):
-                raise HttpError(400, f"{key} must be a number")
-            return v
+            return _int(data, key, default)
 
         b = self.bench
         views: dict[str, Any] = {
@@ -289,15 +330,9 @@ class WebServer:
                 return await panels.memories(c, text("query", 500) if "query" in data else "")
             elif name == "memory/add":
                 return await panels.memory_add(c, text("text", 2000), text("scope", 16))
-            elif name == "reconciliation/resolve":
-                return panels.resolve_reconciliation(
-                    c, text("report", 1000), keys("left"), keys("right"), text("note", 2000)
-                )
-            elif name == "reconciliation/revoke":
-                return panels.revoke_reconciliation(c, text("report", 1000), text("id", 64))
-            elif name == "reconciliation/page":
-                return panels.reconciliation_page(
-                    c, text("report", 1000), text("list", 16), number("offset", 0), number("limit", 200)
+            elif name.startswith("reconciliation/"):
+                return await asyncio.to_thread(
+                    self._reconciliation, c, name.removeprefix("reconciliation/"), data
                 )
             elif name == "memory/delete":
                 return panels.memory_delete(c, data.get("id"))
@@ -324,7 +359,9 @@ class WebServer:
             elif name == "history":
                 return c.history(text("session", 64), data.get("before"))
             elif name == "prompt":
-                await c.prompt(text("text"))
+                typed = text("text")  # (checked before the context is built from the report)
+                ctx = await asyncio.to_thread(recon.prompt_context, c, data.get("context"))
+                await c.prompt(typed, ctx)
             elif name == "interrupt":
                 c.interrupt()
             elif name == "approve":
@@ -353,6 +390,44 @@ class WebServer:
         except OSError as e:  # unreadable file or folder
             raise HttpError(400, f"cannot read it: {e.strerror or e}") from e
         return {"ok": True}
+
+    @staticmethod
+    def _reconciliation(c: WebController, action: str, data: dict[str, Any]) -> dict[str, Any]:
+        """The reconciliation workspace (rein.web.reconciliation), off the event loop: a large report takes
+        a moment to read. ValueError (a 400) says what is wrong with the request."""
+        report = _arg(data, "report", str, 1000, "")  # ("" names no report: refused where one is needed)
+        if action == "runs":
+            return recon.runs(c)
+        if action == "open":
+            which = data.get("which", "open")
+            return recon.open_run(
+                c,
+                report,
+                which if isinstance(which, str) else "",
+                _int(data, "offset", 0),
+                _int(data, "limit", 100),
+            )
+        if action == "page":
+            return recon.page(
+                c, report, _arg(data, "list", str, 16), _int(data, "offset", 0), _int(data, "limit", 200)
+            )
+        if action == "resolve":
+            return recon.resolve(
+                c, report, _keys(data, "left"), _keys(data, "right"), _arg(data, "note", str, 2000)
+            )
+        if action == "revoke":
+            return recon.revoke(c, report, _arg(data, "id", str, 64))
+        if action == "dispose":
+            return recon.dispose(
+                c, report, data.get("rows"), data.get("disposition"), _arg(data, "note", str, 2000, "")
+            )
+        if action == "signoff":
+            return recon.sign_off(c, report, _arg(data, "note", str, 2000, ""))
+        if action == "reopen":
+            return recon.reopen(c, report, _arg(data, "note", str, 2000))
+        if action == "export":
+            return recon.export(c, report)
+        raise HttpError(404, f"no API 'reconciliation/{action}'")
 
     # ------------------------------------------------------------------ responses
 

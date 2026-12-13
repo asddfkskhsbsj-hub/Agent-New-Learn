@@ -28,7 +28,8 @@ secrets redacted before the model sees them and every tool call in an audit trai
 ## What it does
 
 - **One agent, three ways in.** A streaming terminal UI, `rein web` (a local page with projects,
-  artifacts, an activity panel, usage and settings), and `rein -p` for scripts and CI.
+  artifacts, an activity panel, usage and settings, and for a domain pack that has one, a workspace of its
+  own with the agent docked beside it), and `rein -p` for scripts and CI.
 - **Any of the major models.** The Anthropic Messages API with every Claude feature (server-side
   compaction, context editing, citations, web search), and OpenAI-style Chat Completions for OpenAI, Gemini,
   DeepSeek, OpenRouter, Ollama, vLLM and LM Studio. The model name picks the provider.
@@ -39,7 +40,8 @@ secrets redacted before the model sees them and every tool call in an audit trai
 - **Domain packs, evaluated.** `ops` (probes, `log_search`, incident board, postmortems), `software` and
   `data` (`run_checks`: the project's tests, lint and build as a digest), `finance` (`reconcile`: two
   transaction files matched by rules in code, exact amounts, ambiguous items left for review, a tie-out per
-  currency) and `healthcare` (a local model unless you allow a remote one; identifiers redacted in tables
+  currency, then worked to sign-off in the reconciliation workspace: every open item explained with a reason,
+  a sign-off pinned to the report, a workpaper) and `healthcare` (a local model unless you allow a remote one; identifiers redacted in tables
   and free text): instructions, tools, rules, redaction and runbooks in plain files, and your own packs the
   same way. `rein eval` runs each pack's
   scenarios through the harness and checks the outcome, the permission decisions and what the model saw.
@@ -53,7 +55,7 @@ secrets redacted before the model sees them and every tool call in an audit trai
 - **The plumbing a real agent needs.** MCP servers, SQL with read-only enforced by the database,
   sub-agents, hooks compatible with Claude Code's, resumable sessions, and cost tracking per model.
 
-It is about 22k lines of Python (78 modules) and a 2.7k-line web page, built on established libraries
+It is about 27k lines of Python (87 modules) and a 3.6k-line web page (ES modules, no build step), built on established libraries
 (the Anthropic and MCP SDKs, SQLAlchemy and sqlglot, SQLite FTS5, pydantic, rich, prompt_toolkit), and
 small enough to read end to end.
 

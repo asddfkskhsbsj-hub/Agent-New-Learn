@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from rein import textio
 from rein.paths import is_within, rein_home
@@ -36,6 +36,8 @@ BUILTIN_DIR = Path(__file__).parent / "builtin"
 NAME = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 Origin = Literal["builtin", "user", "project"]
 _MAX_TEXT = 40_000
+# Workspaces a pack can name, and the tool family each one works on (its work objects come from that tool).
+WORKSPACES: dict[str, str] = {"reconciliation": "reconcile"}
 
 
 class _Strict(BaseModel):
@@ -97,6 +99,8 @@ class PackSpec(_Strict):
     log_dirs: list[str] = Field(default_factory=list)  # searched by log_search without asking
     prompts: list[PackPrompt] = Field(default_factory=list)
     starters: list[str] = Field(default_factory=list)  # suggestions shown on a new chat
+    # A workbench of rein's own for this kind of work, shown in the web UI next to the agent (WORKSPACES).
+    workspace: Literal["reconciliation"] | None = None
 
     @field_validator("name")
     @classmethod
@@ -104,6 +108,13 @@ class PackSpec(_Strict):
         if not NAME.match(v):
             raise ValueError("pack names are lowercase letters, digits and dashes (at most 32)")
         return v
+
+    @model_validator(mode="after")
+    def _workspace_tools(self) -> PackSpec:
+        needs = WORKSPACES.get(self.workspace) if self.workspace else None
+        if needs is not None and needs not in self.tools:
+            raise ValueError(f"workspace {self.workspace!r} works on the {needs!r} tool: add it to tools")
+        return self
 
     @field_validator("redact_columns")
     @classmethod
@@ -166,6 +177,7 @@ class Pack:
             "prompts": [{"name": p.name, "description": p.description} for p in s.prompts],
             "starters": list(s.starters),
             "runbooks": [{"name": r.name, "title": r.title} for r in self.runbooks],
+            "workspace": s.workspace,
         }
 
 

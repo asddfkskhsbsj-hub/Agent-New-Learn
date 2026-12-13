@@ -42,7 +42,7 @@ PAGE_TURNS = 20  # turns sent when a tab connects; earlier ones are fetched a pa
 # Wrappers rein itself puts around text in user turns; anything else is what the user typed.
 _WRAPPED = re.compile(
     r"^<(system-reminder|file|directory|stdin|user-shell-command|recalled-memories|hook-context|"
-    r"hook-feedback|stop-hook-feedback|conversation-summary)[\s>]"
+    r"hook-feedback|stop-hook-feedback|conversation-summary|workspace)[\s>]"
 )
 _HELP = (
     "Commands here: /new, /compact [focus], /model [id], /effort [level], /mode [mode], and your prompt "
@@ -174,6 +174,9 @@ class WebController:
                 if self.rt.pack
                 else None
             ),
+            "workspaces": [self.rt.pack.spec.workspace]
+            if self.rt.pack and self.rt.pack.spec.workspace
+            else [],
             "redaction": self.rt.redactor.names,
             "destination": self._destination(),
             "incident": _incident_brief(self.session.state.get("incident")),
@@ -276,7 +279,9 @@ class WebController:
 
     # ------------------------------------------------------------------ turns
 
-    async def prompt(self, text: str) -> None:
+    async def prompt(self, text: str, context: tuple[str, str] | None = None) -> None:
+        """Start a turn with ``text``. ``context``: what a workspace has selected, as (the text the model
+        gets before the prompt, a label shown with it); a slash command ignores it."""
         self._idle()
         text = text.strip("\n")
         if not text.strip():
@@ -293,9 +298,13 @@ class WebController:
             files=self.agent.files,
             redactor=self.rt.attachment_redactor,
         )
-        self._start(
-            self.agent.run(content), {"type": "User", "text": text, "notes": [asdict(n) for n in notes]}, True
-        )
+        shown = [asdict(n) for n in notes]
+        if context is not None:
+            content.insert(
+                len(content) - 1, {"type": "text", "text": context[0]}
+            )  # (the last block is the prompt)
+            shown.append({"level": "ok", "text": f"With the workspace: {context[1]}"})
+        self._start(self.agent.run(content), {"type": "User", "text": text, "notes": shown}, True)
 
     async def command(self, line: str) -> None:
         name, _, arg = line[1:].partition(" ")
@@ -491,6 +500,9 @@ def transcript_events(
                 if b.get("type") in ("image",)
                 or (b.get("type") == "text" and b["text"].startswith(("<file ", "<directory ")))
             )
+            with_workspace = any(
+                b.get("type") == "text" and b["text"].startswith("<workspace ") for b in blocks(m)
+            )
             if typed:
                 if out:
                     out.append({"type": "TurnEnded", "replay": True})
@@ -499,6 +511,8 @@ def transcript_events(
                     if attached
                     else []
                 )
+                if with_workspace:
+                    notes.append({"level": "ok", "text": "With the workspace selection"})
                 out.append({"type": "User", "text": "\n".join(typed), "notes": notes})
             continue
         for b in blocks(m):

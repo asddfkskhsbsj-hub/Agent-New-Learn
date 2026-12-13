@@ -115,7 +115,9 @@ async def test_requests_need_the_token_this_host_and_this_origin(web: Any) -> No
     good = {"Authorization": c.auth}
     assert server.url.endswith(f"/#token={server.token}")  # a fragment: browsers never send it anywhere
     status, head, page = await c.raw("GET", "/", {})
-    assert status == 200 and b"app.js" in page and "set-cookie" not in head.lower()  # nothing secret in it
+    assert (
+        status == 200 and b"/js/main.js" in page and "set-cookie" not in head.lower()
+    )  # nothing secret in it
     assert (await c.raw("GET", "/api/events", {}))[0] == 401
     assert (await c.raw("GET", "/api/events?token=wrong", {}))[0] == 401
     assert (await c.post("ping", Authorization=f"Basic {server.token}"))[0] == 401
@@ -130,8 +132,10 @@ async def test_requests_need_the_token_this_host_and_this_origin(web: Any) -> No
     assert (await c.post("mode", {"mode": "yolo"}))[0] == 400
     assert (await c.raw("PUT", "/", good))[0] == 405
     assert (await c.raw("GET", "/../../etc/passwd", good))[0] == 404
-    status, head, _ = await c.raw("GET", "/app.js", good)
+    status, head, _ = await c.raw("GET", "/js/main.js", good)
     assert status == 200 and "script-src 'self'" in head and "nosniff" in head
+    assert "text/javascript" in head  # (a module script needs a JavaScript type)
+    assert (await c.raw("GET", "/js/../index.html", good))[0] == 404  # exact paths only
     big = b'{"text": "' + b"a" * 1_100_000 + b'"}'
     assert (
         await c.raw(

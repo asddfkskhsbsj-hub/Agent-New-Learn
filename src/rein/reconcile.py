@@ -937,3 +937,77 @@ def revoke_decision(report: dict[str, Any], decision_id: str) -> dict[str, Any]:
     out["matches"] = [x for x in report["matches"] if x is not m]
     out["unmatched"] = sorted([*report["unmatched"], *rows], key=lambda r: (r["side"], r["row"]))
     return _recount(report, out, m.get("currency") or "")
+
+
+# ---------------------------------------------------------------------------- review and sign-off
+
+# What a person says about a row the rules and the matches by hand left open. The first three explain the
+# row (a reconciling item with a reason); "investigate" says it is being looked into, which explains nothing.
+DISPOSITIONS: dict[str, str] = {
+    "timing": "Timing difference: clears in a later period",
+    "adjustment": "Needs an adjustment in the ledger (a fee, interest, a posting error)",
+    "bank_error": "An error on the other side, raised with them",
+    "investigate": "Being investigated",
+}
+EXPLAINED = frozenset({"timing", "adjustment", "bank_error"})
+
+
+def close_summary(
+    head: Mapping[str, Any],
+    unmatched: Iterable[Mapping[str, Any]],
+    dispositions: Mapping[tuple[str, str], str],
+) -> dict[str, Any]:
+    """Whether a report can be signed off, and what stands in the way. ``head``: the report's fields (its
+    status); ``unmatched``: its unmatched rows; ``dispositions``: (side, key) -> disposition.
+
+    A report is ready when every row was read (not ``incomplete``), each currency ties out, and every unmatched
+    row is explained (a disposition in EXPLAINED). The amounts of the explained rows are summed exactly per
+    disposition, currency and side, for the workpaper: what the difference consists of."""
+    counts = {"open": 0, "investigating": 0, "explained": 0, "unkeyed": 0}
+    sums: dict[str, dict[str, dict[str, Any]]] = {}
+    for r in unmatched:
+        key = r.get("key")
+        if not key:
+            counts["unkeyed"] += 1
+            continue
+        d = dispositions.get((str(r.get("side")), str(key)))
+        if d in EXPLAINED:
+            counts["explained"] += 1
+            cur = sums.setdefault(d, {}).setdefault(
+                r.get("currency") or "", {"left": Decimal(0), "right": Decimal(0), "count": 0}
+            )
+            cur[str(r.get("side"))] += Decimal(str(r.get("amount") or "0"))
+            cur["count"] += 1
+        elif d == "investigate":
+            counts["investigating"] += 1
+        else:
+            counts["open"] += 1
+    blockers = []
+    rejected = (head.get("counts") or {}).get("rejected") or 0
+    if head.get("status") == "incomplete" or rejected:
+        blockers.append(
+            f"{rejected or 'Some'} row{'s' * (rejected != 1)} could not be read: fix the file and reconcile again"
+        )
+    if not all(t.get("balanced") for t in head.get("totals") or []):
+        blockers.append("A currency does not tie out")
+    if counts["unkeyed"]:
+        blockers.append(f"{counts['unkeyed']} open rows have no key: reconcile the files again")
+    if counts["open"]:
+        blockers.append(f"{counts['open']} open item{'s' * (counts['open'] != 1)} without a disposition")
+    if counts["investigating"]:
+        blockers.append(
+            f"{counts['investigating']} item{'s' * (counts['investigating'] != 1)} still being investigated"
+        )
+    places = {t.get("currency") or "": int(t.get("decimals", 2)) for t in head.get("totals") or []}
+
+    def text(amount: Decimal, currency: str) -> str:
+        return f"{amount:.{places.get(currency, 2)}f}"
+
+    by_disposition = {
+        d: {
+            c: {"left": text(v["left"], c), "right": text(v["right"], c), "count": v["count"]}
+            for c, v in sorted(per.items())
+        }
+        for d, per in sorted(sums.items())
+    }
+    return {"counts": counts, "blockers": blockers, "ready": not blockers, "by_disposition": by_disposition}

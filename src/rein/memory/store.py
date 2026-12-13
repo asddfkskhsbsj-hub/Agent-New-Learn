@@ -546,7 +546,9 @@ def render_excerpt(messages: builtins.list[Message], limit: int = 14_000) -> str
             t = b.get("type")
             if t == "text":
                 txt = b["text"]
-                if txt.startswith(("<recalled-memories>", "<system-reminder>", "<hook-context>")):
+                if txt.startswith(
+                    ("<recalled-memories>", "<system-reminder>", "<hook-context>", "<workspace ")
+                ):
                     continue
                 lines.append(f"{'User' if role == 'user' else 'Assistant'}: {txt.strip()[:2000]}")
             elif t == "tool_use":

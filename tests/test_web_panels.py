@@ -17,6 +17,7 @@ from rein.llm.base import TokenUsage
 from rein.llm.fake import FakeProvider, text, tool
 from rein.runtime import Runtime
 from rein.web import panels
+from rein.web import reconciliation as recon
 from rein.web.controller import WebController
 from rein.web.workbench import Workbench
 
@@ -573,8 +574,8 @@ async def test_a_match_by_hand_is_audited_as_yours_and_its_reason_redacted(proje
         chq1 = next(e for e in report["unmatched"] if e["reference"] == "CHQ 1")
         inv = next(e for e in report["unmatched"] if e["reference"] == "INV-6001")
         with pytest.raises(ValueError, match="chosen twice"):
-            panels.resolve_reconciliation(ctl, item["path"], [chq1["key"]], [inv["key"], inv["key"]], "x")
-        out = panels.resolve_reconciliation(
+            recon.resolve(ctl, item["path"], [chq1["key"]], [inv["key"], inv["key"]], "x")
+        out = recon.resolve(
             ctl, item["path"], [chq1["key"]], [inv["key"]], "paid by card 4111 1111 1111 1111"
         )
         assert out["display"]["status"] == "differences" and out["display"]["counts"]["by_rule"] == {
@@ -584,7 +585,7 @@ async def test_a_match_by_hand_is_audited_as_yours_and_its_reason_redacted(proje
         audit = panels.audit(ctl)["items"][0]
         assert audit["tool"] == "reconcile" and audit["decision"] == "by_user"
         assert audit["label"] == "manual match [2] = [2]"
-        undone = panels.revoke_reconciliation(ctl, item["path"], out["decision"]["id"])
+        undone = recon.revoke(ctl, item["path"], out["decision"]["id"])
         assert undone["display"]["counts"]["by_rule"] == {}
         last = panels.audit(ctl)["items"][0]
         assert last["decision"] == "by_user" and last["label"] == f"undo manual match {out['decision']['id']}"

@@ -648,3 +648,38 @@ adding or deleting a memory, and changing a project's pack or trust (trust needs
 binaries and files that look like they hold secrets. The page builds its DOM from text nodes (no
 `innerHTML`) under a CSP that allows only its own scripts and styles, so even inline styles are set
 through the CSSOM.
+
+**The page's modules.** `web/static/js/` holds native ES modules (no build step; the server serves exactly
+the files the package ships, `server._static_routes`). Dependencies point one way, and modules never import
+each other to notify: they `emit` and `on` through the bus in `api.js`.
+
+```text
+dom.js (elements, icons, formatting) ← md.js ← api.js (token, POST /api/*, the bus, app.state)
+  ← results.js (structured tool results) ← chat.js (the transcript, composer, event stream)
+  ← shell.js (layout) ← views.js · panel.js · settings.js · workspaces/*.js ← main.js
+```
+
+`shell.js` owns the layout and imports none of what fills it: views and workspaces register themselves
+(`registerView`, `registerWorkspace`). The main area shows one of three things (`#app[data-mode]`): the
+**chat** at full width, a **view** (Projects, Artifacts, Library, Plugins), or a **workspace** with the chat
+docked beside it. The dock is the same `#chat` element placed in a second grid column, so there is one chat
+implementation at two sizes. A project whose pack names a workspace (`PackSpec.workspace`, in
+`packs.WORKSPACES` with the tool family it works on; the State lists it under `workspaces`) opens in it unless
+you chose the chat there (remembered per project in the browser).
+
+**Workspaces.** A workspace is a domain's workbench around its own work objects and their states, not a
+conversation. It may emit a `selection` ({label, payload}); the composer shows the label and sends the
+payload with the next prompt. The server builds the model's text from its own data
+(`web.reconciliation.prompt_context`), never from text the page sent, and puts it before the prompt as a
+`<workspace …>` block, which the replay and memory extraction treat as rein's, not as what you typed.
+
+The reconciliation workspace (finance) works one saved report to sign-off. Its rules are pure
+(`reconcile.close_summary`: what blocks sign-off, exact sums per disposition); its state is
+`rein/reconcile_review.py`: an append-only `.rein/reconciliations/review.jsonl` beside `decisions.jsonl`,
+where the newest record wins. Dispositions are keyed like decisions (the two files and the row key), so they
+carry over to later runs of the same files. A sign-off pins the report's SHA-256: a report changed afterwards
+reads as `changed`, never as `signed_off`. A signed-off report is closed: matches by hand, undo and
+dispositions are refused until it is reopened (`ensure_open`), and `write_lock` is held from that check to the
+write, for these and for the matches by hand, so a sign-off can't be overtaken by a change it didn't see. The
+server runs every reconciliation endpoint in a thread (`asyncio.to_thread`): reading a large report takes a
+moment and must not stall the event stream.

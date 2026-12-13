@@ -5,6 +5,7 @@ tools = ["reconcile", "runbook"]
 redact = ["card", "iban", "ssn", "secrets", "assignments"]
 redact_attachments = true
 images = "withhold"  # text patterns can't check a scan or a screenshot
+workspace = "reconciliation"  # rein web opens the reconciliation workbench, with the agent beside it
 starters = [
   "Reconcile the bank export against the ledger for last month and list every difference.",
   "Explain the variance between budget and actuals by cost center, largest first.",

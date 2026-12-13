@@ -86,6 +86,13 @@ sites). Writes are JSON-only POSTs; trusting a project needs an explicit confirm
 DOM from text (no `innerHTML`) under a Content-Security-Policy that allows only its own scripts and styles.
 Treat the link like a password; restarting rein revokes it.
 
+The reconciliation workspace's writes (a match by hand, a disposition, a sign-off, reopening) are a person's:
+the model has no tool that makes them. Each one is checked against the saved report (only unmatched rows of
+that report, only a report file inside the project's `.rein/reconciliations`, no link followed), redacted like
+anything rein saves, recorded in the audit trail as yours, and refused on a signed-off report until it is
+reopened. What the workspace sends with a prompt is a reference to a report and rows; the text the model gets
+is built by the server from the saved (already redacted) report.
+
 ## Domain packs: redaction and the audit trail
 
 A pack (`ops`, `software`, `data`, `finance`, `healthcare` or your own) can redact values before they reach
