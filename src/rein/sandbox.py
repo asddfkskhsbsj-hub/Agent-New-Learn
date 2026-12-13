@@ -35,7 +35,7 @@ from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from rein.paths import expand_user, is_within, rein_home
+from rein.paths import expand_user, rein_home
 from rein.procutil import which
 
 if TYPE_CHECKING:
@@ -190,19 +190,17 @@ def _probe(which_one: tuple[str, str]) -> str | None:
 def policy(settings: Settings, root: Path, *, backend: Backend) -> Policy:
     """The policy for a command in project ``root`` under ``settings``."""
     cfg = settings.sandbox
-    home = Path.home().resolve()
-    writable = _unique(
-        [root.resolve(), *_paths([*settings.permissions.additional_dirs, *cfg.writable], root)]
-    )
+    home = _real(Path.home())
+    writable = _unique([_real(root), *_paths([*settings.permissions.additional_dirs, *cfg.writable], root)])
     exists_only = backend == "bwrap"  # a bind mount needs a path; a Seatbelt rule covers creating one
     if exists_only:
         writable = [w for w in writable if w.is_dir()]
     protected: list[Path] = []
     for w in writable:
         protected += _protected_in(w, writable, exists_only)
-    if any(is_within(home, w) for w in writable):  # the project is (or contains) your home directory
+    if any(_inside(home, w) for w in writable):  # the project is (or contains) your home directory
         try:
-            protected += [p for p in home.iterdir() if p.name.startswith(".")]
+            protected += [home / p.name for p in home.iterdir() if p.name.startswith(".")]
         except OSError:
             pass
     hidden = [rein_home(), *(home / c for c in CREDENTIAL_STORES), *_paths(cfg.hidden, root)]
@@ -212,16 +210,14 @@ def policy(settings: Settings, root: Path, *, backend: Backend) -> Policy:
         hidden.append(Path("/run/user"))
     resolved: list[Path] = []
     for h in hidden:
-        r = h.resolve()
+        r = _real(h)
         if exists_only and not os.path.lexists(r):
             continue
-        if any(is_within(w, r) for w in writable):  # hiding it would hide the project (or a writable root)
+        if any(_inside(w, r) for w in writable):  # hiding it would hide the project (or a writable root)
             continue
         resolved.append(r)
     resolved = _unique(resolved)
-    protected = [
-        p for p in _unique(p.resolve() for p in protected) if not any(is_within(p, h) for h in resolved)
-    ]
+    protected = [p for p in _unique(_real(p) for p in protected) if not any(_inside(p, h) for h in resolved)]
     sockets = _sockets(resolved) if backend == "bwrap" else ()
     pinned = _pinned(protected, writable, exists_only)
     return Policy(
@@ -232,15 +228,29 @@ def policy(settings: Settings, root: Path, *, backend: Backend) -> Policy:
 def _pinned(protected: list[Path], writable: list[Path], exists_only: bool) -> list[Path]:
     out: list[Path] = []
     for p in protected:
-        roots = [w for w in writable if is_within(p, w)]
+        roots = [w for w in writable if _inside(p, w)]
         if not roots:
             continue
         root = max(roots, key=lambda w: len(w.parts))
-        out += [a for a in p.parents if a != root and is_within(a, root)]
+        out += [a for a in p.parents if a != root and _inside(a, root)]
     found = _unique(out)
     if exists_only:
         found = [d for d in found if d.is_dir() and not d.is_symlink()]
     return sorted(found, key=lambda d: len(d.parts))
+
+
+def _real(p: Path) -> Path:
+    """``p`` with symlinks resolved; its absolute path when that fails (a symlink loop: Python 3.11's
+    resolve raises on one, and /run/udev holds some)."""
+    try:
+        return p.resolve()
+    except (OSError, RuntimeError):
+        return Path(os.path.abspath(p))
+
+
+def _inside(p: Path, root: Path) -> bool:
+    """``p`` is ``root`` or below it (both already real: no filesystem access)."""
+    return p == root or root in p.parents
 
 
 def _paths(raw: Iterable[str], root: Path) -> list[Path]:
@@ -249,7 +259,7 @@ def _paths(raw: Iterable[str], root: Path) -> list[Path]:
         p = expand_user(r)
         if p is None:
             continue
-        out.append((p if p.is_absolute() else root / p).resolve())
+        out.append(_real(p if p.is_absolute() else root / p))
     return out
 
 
@@ -269,18 +279,18 @@ def _protected_in(w: Path, writable: list[Path], exists_only: bool) -> list[Path
     try:
         gitdir = gitcheck._gitdir_of(w)
         if gitdir is not None:
-            common = gitcheck._common_dir(gitdir).resolve()
-            gitdir = gitdir.resolve()
+            common = _real(gitcheck._common_dir(gitdir))
+            gitdir = _real(gitdir)
             dirs = _unique([gitdir, common])
             try:
                 dirs += gitcheck._modules(common)
-            except (gitcheck.Unsafe, OSError):
+            except (gitcheck.Unsafe, OSError, RuntimeError):
                 out.append(common / "modules")  # can't list them safely: none of them is writable
             for d in dirs:
                 out += [d / "hooks", d / "config", d / "config.worktree"]
-    except (gitcheck.Unsafe, OSError):
+    except (gitcheck.Unsafe, OSError, RuntimeError):
         out.append(w / ".git")  # git's view of it is unclear: all of it stays read-only
-    out = [p for p in out if any(is_within(p, x) for x in writable)]  # (elsewhere it's read-only anyway)
+    out = [p for p in out if any(_inside(p, x) for x in writable)]  # (elsewhere it's read-only anyway)
     return [p for p in out if os.path.lexists(p)] if exists_only else out
 
 
@@ -302,7 +312,7 @@ def _sockets(hidden: list[Path]) -> list[Path]:
             for e in entries:
                 seen += 1
                 p = Path(e.path)
-                if any(is_within(p, h) for h in hidden):
+                if any(_inside(p, h) for h in hidden):
                     continue
                 try:
                     st = e.stat(follow_symlinks=False)

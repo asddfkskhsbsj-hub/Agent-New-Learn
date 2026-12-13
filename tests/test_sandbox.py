@@ -154,6 +154,7 @@ def test_submodule_hooks_are_protected(tmp_path: Path) -> None:
     assert root.resolve() not in pol.pinned
 
 
+@pytest.mark.skipif(os.name == "nt", reason="bubblewrap is Linux-only (POSIX paths)")
 def test_bwrap_argv_mount_order(tmp_path: Path) -> None:
     w, prot, hid = tmp_path / "w", tmp_path / "w" / ".git" / "hooks", tmp_path / "h"
     prot.mkdir(parents=True)
@@ -444,3 +445,27 @@ def test_cli_flag_sets_the_mode() -> None:
 
     assert _overrides(_parser().parse_args(["--sandbox", "required"]))["sandbox"] == {"mode": "required"}
     assert "sandbox" not in _overrides(_parser().parse_args([]))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Unix sockets and symlink loops")
+def test_policy_survives_symlink_loops(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket
+
+    run = tmp_path / "run"
+    (run / "udev" / "watch").mkdir(parents=True)
+    os.symlink("29", run / "udev" / "watch" / "29")  # a link to itself, as /run/udev/watch has them
+    os.symlink("loop-b", tmp_path / "loop-a")
+    os.symlink("loop-a", tmp_path / "loop-b")
+    sock_path = run / "app.sock"
+    if len(str(sock_path)) > 100:
+        pytest.skip("temporary path too long for a Unix socket")
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(str(sock_path))
+    monkeypatch.setattr(sandbox, "_SOCKET_DIRS", (str(run),))
+    try:
+        root = _repo(tmp_path)
+        s = _settings(hidden=[str(tmp_path / "loop-a")], writable=[str(tmp_path / "loop-b")])
+        pol = sandbox.policy(s, root, backend="bwrap")
+        assert sock_path in pol.sockets
+    finally:
+        srv.close()

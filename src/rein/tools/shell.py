@@ -253,6 +253,13 @@ class Bash(Tool):
             )
         # (outside_sandbox in required mode never gets here: permission() refuses it; this holds regardless)
         boxed = box is not None and box.active and (box.mode == "required" or not args.outside_sandbox)
+        pol: sandbox.Policy | None = None
+        if boxed:
+            assert box is not None and box.backend is not None
+            try:
+                pol = await asyncio.to_thread(sandbox.policy, ctx.settings, ctx.root, backend=box.backend)
+            except Exception as e:  # never run it unsandboxed instead
+                return error(f"Could not prepare the sandbox: {e}", summary="sandbox failed")
         scratch: Path | None = None
         if boxed:  # the marker goes in a directory the sandbox lets the command write
             scratch = Path(tempfile.mkdtemp(prefix="rein-sbx-"))
@@ -272,8 +279,7 @@ class Bash(Tool):
             else:
                 argv = [shell, "-c", script]
             if boxed:
-                assert box is not None and box.backend is not None and scratch is not None
-                pol = await asyncio.to_thread(sandbox.policy, ctx.settings, ctx.root, backend=box.backend)
+                assert box is not None and box.backend is not None and scratch is not None and pol is not None
                 wrapped = sandbox.wrap(box.backend, box.detail, pol, argv, cwd=cwd, scratch=scratch)
                 argv = wrapped.argv
                 env.update(wrapped.env)
