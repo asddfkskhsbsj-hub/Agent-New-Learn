@@ -30,6 +30,9 @@ module per subject), design notes in `docs/ARCHITECTURE.md`, the security model 
   `tools/gitcheck.repository_ok` (a repository's own config can run programs). Tests:
   `tests/test_shell_policy.py` (the tables of commands that must ask and must keep running) and
   `tests/test_gitcheck.py`.
+- Commands the agent runs go through `Bash.execute`, so the OS sandbox (`rein/sandbox.py`) applies to
+  them; `[sandbox]` is read from rein home's `config.toml` only, and an `auto_allow` verdict needs the
+  network off. Live tests in `tests/test_sandbox.py` run wherever bubblewrap or sandbox-exec works.
 - A project's own config files (`.rein/config.toml`, `.mcp.json`, `.env`, `.rein/packs/`, ...) take effect
   only when the project is trusted (`rein/trust.py`); keep anything that can run code or redirect requests
   behind it.

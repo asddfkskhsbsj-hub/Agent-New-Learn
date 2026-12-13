@@ -65,6 +65,11 @@ def _parser() -> argparse.ArgumentParser:
         "--allow", action="append", default=[], metavar="RULE", help='Allow rule, e.g. "bash(npm test:*)".'
     )
     p.add_argument("--deny", action="append", default=[], metavar="RULE", help="Deny rule.")
+    p.add_argument(
+        "--sandbox",
+        choices=["off", "on", "required"],
+        help="Run the agent's commands in an OS sandbox (overrides sandbox.mode; see docs/GUIDE.md).",
+    )
     p.add_argument("--max-turns", type=int, help="Max model calls per user message.")
     p.add_argument("--no-mcp", action="store_true", help="Don't start MCP servers.")
     p.add_argument("--cwd", type=Path, help="Run as if started in this directory.")
@@ -89,6 +94,8 @@ def _overrides(a: argparse.Namespace) -> dict[str, Any]:
         o.setdefault("permissions", {})["deny"] = a.deny
     if a.max_turns:
         o.setdefault("context", {})["max_turns"] = a.max_turns
+    if getattr(a, "sandbox", None):
+        o.setdefault("sandbox", {})["mode"] = a.sandbox
     return o
 
 

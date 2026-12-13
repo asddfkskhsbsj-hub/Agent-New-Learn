@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from rein import models, projects, residency, trust
+from rein import models, projects, residency, sandbox, trust
 from rein.config import ConfigError, Settings, load_settings
 from rein.core.agent import Agent, Approver
 from rein.core.audit import AuditLog
@@ -170,6 +170,8 @@ class Runtime:
         rt.views = ToolViews(db)
         rt.ignored_config = [] if trusted else trust.project_files(root)
         rt.git = await asyncio.to_thread(git_summary, root)  # (git can be slow: not on the event loop)
+        if settings.sandbox.mode != "off":  # (probing runs the sandbox once: not on the event loop)
+            await asyncio.to_thread(rt.sandbox_status)
         embedder = rt.embedder = make_embedder(settings.rag, creds.get, local_only=guarded)
         if settings.sql.connections:
             from rein.tools.sql import SqlManager  # SQLAlchemy + sqlglot: only loaded when configured
@@ -224,7 +226,7 @@ class Runtime:
             EditFile(),
             Glob(),
             Grep(),
-            Bash(),
+            Bash(sandbox_field=self.settings.sandbox.mode != "off"),
             TodoWrite(),
             ExitPlanMode(),
             Task(),
@@ -341,6 +343,22 @@ class Runtime:
         """API-key status for ``model``'s provider (None for injected test providers)."""
         fn = getattr(self.provider, "key_status", None)
         return fn(model) if fn is not None else None
+
+    def sandbox_status(self) -> sandbox.Status:
+        """The OS sandbox for the agent's commands, as configured and as this machine provides it."""
+        return sandbox.status(self.settings, exclude=[self.root])
+
+    def startup_notes(self) -> list[str]:
+        """Warnings every frontend shows when a project opens (besides key problems)."""
+        notes = list(self.residency_notes)
+        box = self.sandbox_status()
+        if box.broken:
+            notes.append(
+                f"The sandbox is required but unavailable ({box.detail}): no command can run."
+                if box.mode == "required"
+                else f"The sandbox is on but unavailable ({box.detail}): commands run unsandboxed, asking as usual."
+            )
+        return notes
 
     def key_warnings(self, model: str) -> list[str]:
         """Problems with the API key setup for ``model`` (empty for test providers)."""

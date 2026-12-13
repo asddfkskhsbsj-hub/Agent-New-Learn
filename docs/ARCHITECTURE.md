@@ -338,6 +338,31 @@ servers, `shell.shell`), loosen permissions or redirect API requests along with 
 Until a project is on it, `load_settings`, `Credentials` and `load_mcp_specs` skip those files, and the UI
 names what it ignores. The terminal UI asks once; `rein trust` records it for headless use.
 
+**The sandbox** (`rein/sandbox.py`, `[sandbox]`) contains what an approved command can reach; it doesn't
+replace approval. `Bash.execute` (and so `run_checks`) wraps the shell's argv when `sandbox.status` says
+the sandbox is active: `bwrap` on Linux, `sandbox-exec` on macOS, each probed once per process with a
+trivial command, because an installed binary can still be unusable (no user namespaces). `sandbox.policy`
+is computed per call off the event loop: the writable roots, what stays read-only inside them (git's
+hooks and configuration found by `gitcheck`'s own discovery, submodules included; `.rein/`, `.mcp.json`,
+`.env`, `.envrc`; home dot-files when a root contains home) and what is hidden (rein's home, credential
+stores, `sandbox.hidden`; on Linux also the runtime directory and the sockets found under `/run`, because a
+socket on a read-only mount still accepts connections). Read-only mounts inside a writable directory can be
+defeated by renaming their parent (`mv .git .git-old`, then a new `.git/hooks`), so every directory between
+a writable root and a protected path is pinned: bound onto itself, since the kernel refuses to rename or
+remove a mount point, or (Seatbelt) denied writes as a literal path. bwrap mounts in that order (later
+mounts cover earlier ones) after the whole system read-only and a private `/tmp`; the shell's directory marker lives in
+a per-call scratch directory bound in writable. The Seatbelt profile takes every path as a `-D` parameter,
+never as text, so no path can change its syntax; it can also deny paths that don't exist yet, which bind
+mounts can't.
+
+The verdict side (`shell._sandbox_verdict`) runs after the classifier: `required` refuses `outside_sandbox`
+(and everything, when no sandbox works); `auto_allow` turns an ask into an allow only with the network off,
+for a command `lex` can read and `danger` doesn't flag, and the engine still applies deny rules and plan
+mode first. The engine now keeps an allow's reason, so the audit row says `sandbox (auto_allow)`, and
+`execute` scrubs credential-like variables for those calls as for read-only ones. The model sees
+`outside_sandbox` only when `[sandbox]` is configured, so a session without it has the same tool list as
+before. `[sandbox]` is refused in a project's files, like `[packs]`.
+
 ## 8. Long-term memory
 
 Rows carry scope (`user` or `project` + path), kind (preference, fact, procedure, episode), importance,

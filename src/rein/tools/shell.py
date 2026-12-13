@@ -31,6 +31,7 @@ import contextlib
 import os
 import re
 import shlex
+import shutil
 import tempfile
 import time
 from dataclasses import dataclass
@@ -39,7 +40,7 @@ from typing import Any, BinaryIO
 
 from pydantic import BaseModel, Field
 
-from rein import textio
+from rein import sandbox, textio
 from rein.core.events import ToolProgress
 from rein.core.permissions import Decision, PermissionCheck
 from rein.paths import create_new, expand_user, is_within, open_for_write, outputs_dir
@@ -62,6 +63,8 @@ from rein.tools.shell_policy import (
 # Git Bash parses its command line with Cygwin's rules, which turn \\ into \ inside quotes (Python quotes
 # for the MSVC rules): the command would differ from the one approved. A script file passes it unchanged.
 SCRIPT_FILE = os.name == "nt"
+
+SANDBOX_ALLOWED = "sandbox (auto_allow)"  # why a command ran without asking: the sandbox contains it
 
 # The classifier lives in shell_policy; these names stay importable from here.
 __all__ = [
@@ -86,6 +89,7 @@ class Execution:
     timeout: float
     seconds: float
     cwd: Path  # the working directory it started in
+    sandboxed: bool = False  # it ran in the OS sandbox (rein.sandbox)
 
 
 class BashInput(BaseModel):
@@ -94,6 +98,11 @@ class BashInput(BaseModel):
         None, description="5-10 word description of what the command does, for the user."
     )
     timeout: float | None = Field(None, description="Timeout in seconds (default 120, max 600).")
+    outside_sandbox: bool = Field(
+        False,
+        description="Run outside the sandbox (always asks the user). Only after a command failed because of "
+        "the sandbox: it needed the network, to write outside the project, or a credential.",
+    )
 
 
 class Bash(Tool):
@@ -108,7 +117,25 @@ class Bash(Tool):
     Input = BashInput
     rule_kind = "command"
 
+    def __init__(self, *, sandbox_field: bool = False, for_user: bool = False) -> None:
+        # sandbox_field: offer the model `outside_sandbox` (only when [sandbox] is configured, so the tool
+        # list stays as it was otherwise). for_user: the user's own `!` commands, which never run sandboxed.
+        self.sandbox_field = sandbox_field
+        self.for_user = for_user
+
+    def definition(self) -> dict[str, Any]:
+        d = super().definition()
+        if not self.sandbox_field:
+            d["input_schema"].get("properties", {}).pop("outside_sandbox", None)
+        return d
+
     def permission(self, args: BashInput, ctx: ToolContext) -> PermissionCheck:
+        check = self._classify(args, ctx)
+        if self.for_user or check.decision is Decision.DENY:
+            return check
+        return _sandbox_verdict(check, args, ctx)
+
+    def _classify(self, args: BashInput, ctx: ToolContext) -> PermissionCheck:
         cmd = args.command.strip()
         title = args.description or "Run shell command"
         warning = danger(cmd)
@@ -171,6 +198,8 @@ class Bash(Tool):
             parts.append(f"Exit code: {code}")
         if ctx.cwd != ran.cwd:
             parts.append(f"[Working directory is now {ctx.cwd}]")
+        if ran.sandboxed and (ran.timed_out or code not in (0, None)):
+            parts.append(sandbox_note(ctx))
         last = [ln for ln in output.strip().splitlines() if ln.strip()]
         if ran.timed_out:
             summary = f"timed out after {timeout:.0f}s"
@@ -197,14 +226,16 @@ class Bash(Tool):
             "TERM": os.environ.get("TERM", "dumb") if os.name != "nt" else "dumb",
             "PYTHONUNBUFFERED": "1",
         }
-        read_only = self.permission(args, ctx).read_only
+        verdict = self.permission(args, ctx)
+        read_only = verdict.read_only
         # The harness's own API keys are none of the command's business; a command that runs without
-        # approval (read-only) needs no credentials at all (GH_TOKEN, AWS_*, the ssh agent, ...).
+        # approval (read-only, or contained by the sandbox) needs no credentials at all (GH_TOKEN, AWS_*,
+        # the ssh agent, ...).
         scrub_env(
             env,
             all_key_envs(ctx.settings) if cfg.scrub_env else (),
             cfg.scrub_env_extra,
-            credentials=read_only,
+            credentials=read_only or verdict.reason == SANDBOX_ALLOWED,
         )
         if os.name == "nt":  # Python children print UTF-8 to the pipe instead of the ANSI code page
             env.setdefault("PYTHONIOENCODING", "utf-8")
@@ -214,8 +245,21 @@ class Bash(Tool):
         shell = find_bash(cfg.shell, ctx.root)
         if shell is None:
             return error(NO_BASH_HELP, summary="bash not found")
-        fd, marker = tempfile.mkstemp(prefix="rein-cwd-")
-        os.close(fd)
+        box = None if self.for_user else sandbox.status(ctx.settings, exclude=[ctx.root])
+        if box is not None and box.broken and box.mode == "required":
+            return error(
+                f'The sandbox is required (sandbox.mode = "required") and unavailable: {box.detail}.',
+                summary="no sandbox",
+            )
+        # (outside_sandbox in required mode never gets here: permission() refuses it; this holds regardless)
+        boxed = box is not None and box.active and (box.mode == "required" or not args.outside_sandbox)
+        scratch: Path | None = None
+        if boxed:  # the marker goes in a directory the sandbox lets the command write
+            scratch = Path(tempfile.mkdtemp(prefix="rein-sbx-"))
+            marker = str(scratch / "cwd")
+        else:
+            fd, marker = tempfile.mkstemp(prefix="rein-cwd-")
+            os.close(fd)
         script = wrap_command(args.command, marker)
         script_file: str | None = None
         t0 = time.monotonic()
@@ -227,6 +271,12 @@ class Bash(Tool):
                 argv = [shell, script_file.replace("\\", "/")]
             else:
                 argv = [shell, "-c", script]
+            if boxed:
+                assert box is not None and box.backend is not None and scratch is not None
+                pol = await asyncio.to_thread(sandbox.policy, ctx.settings, ctx.root, backend=box.backend)
+                wrapped = sandbox.wrap(box.backend, box.detail, pol, argv, cwd=cwd, scratch=scratch)
+                argv = wrapped.argv
+                env.update(wrapped.env)
             proc = await asyncio.create_subprocess_exec(
                 *argv,
                 cwd=cwd,
@@ -239,6 +289,8 @@ class Bash(Tool):
         except (OSError, ValueError) as e:  # ValueError: a NUL byte or an unencodable character
             _read_marker(marker)  # removes it
             _remove(script_file)
+            if scratch is not None:
+                shutil.rmtree(scratch, ignore_errors=True)
             return error(f"Could not start {shell}: {e}. {NO_BASH_HELP}", summary="shell failed to start")
         capture = _Capture(ctx, args)
         timed_out = False
@@ -257,9 +309,54 @@ class Bash(Tool):
             capture.close()
             _remove(script_file)
             new_cwd = _read_marker(marker)
+            if scratch is not None:
+                shutil.rmtree(scratch, ignore_errors=True)
         if new_cwd and new_cwd.is_dir():
             ctx.cwd = new_cwd
-        return Execution(capture.render(), proc.returncode, timed_out, timeout, time.monotonic() - t0, cwd)
+        return Execution(
+            capture.render(), proc.returncode, timed_out, timeout, time.monotonic() - t0, cwd, sandboxed=boxed
+        )
+
+
+def sandbox_note(ctx: ToolContext, again: str = "run it again with outside_sandbox: true") -> str:
+    """What the model is told after a sandboxed command failed (the sandbox may be why)."""
+    note = sandbox.FAILED_NOTE.format(limits=sandbox.limits(ctx.settings.sandbox.network), again=again)
+    if ctx.settings.sandbox.mode == "required":
+        note = note.split(" If it failed", 1)[0] + " Commands can't run outside it here.]"
+    return note
+
+
+def _sandbox_verdict(check: PermissionCheck, args: BashInput, ctx: ToolContext) -> PermissionCheck:
+    """The classifier's verdict, adjusted for the sandbox: refused outside it when it is required, and
+    allowed without asking when it contains the command (``auto_allow``, network off, a command the
+    classifier can read and gave no danger warning). Deny rules and plan mode still come first (the engine
+    checks them before an allow), and read-only verdicts stay as they are."""
+    box = sandbox.status(ctx.settings, exclude=[ctx.root])
+    if box.mode == "off":
+        return check
+    if box.mode == "required" and (args.outside_sandbox or box.broken):
+        why = (
+            "commands can't run outside it"
+            if args.outside_sandbox
+            else f"it is unavailable here ({box.detail}), so no command can run"
+        )
+        return PermissionCheck(
+            Decision.DENY, reason=f'The sandbox is required (sandbox.mode = "required"): {why}.'
+        )
+    if check.decision is not Decision.ASK:
+        return check
+    if args.outside_sandbox or box.broken:
+        check.title = f"{check.title} (outside the sandbox)" if box.active else check.title
+        return check
+    if box.auto_allows and check.warning is None and lex(args.command.strip()) is not None:
+        return PermissionCheck(
+            Decision.ALLOW,
+            subjects=check.subjects,
+            deny_subjects=check.deny_subjects,
+            reason=SANDBOX_ALLOWED,
+        )
+    check.title = f"{check.title} (in the sandbox)"
+    return check
 
 
 def _redact_file(path: Path, redactor: Any) -> None:

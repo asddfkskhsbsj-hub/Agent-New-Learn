@@ -652,6 +652,7 @@
       const modes = [["default", "Ask before edits"], ["accept-edits", "Accept edits"], ["plan", "Plan only"]];
       return h("div", { class: "set-list" },
         setting("Mode for this chat", "Bypass (nothing asked) is available only by typing /mode bypass.", seg(modes, p.mode, async (v) => { if (await api("mode", { mode: v })) renderSettings(); })),
+        setting("Sandbox", "Where the agent's commands run: [sandbox] in ~/.rein/config.toml, or rein --sandbox.", h("span", null, s.sandbox.mode === "off" ? "Off" : s.sandbox.summary)),
         setting("Protect secrets", "Reading .env files, keys and credentials always asks.", h("span", null, p.protect_secrets ? "On" : "Off")),
         h("p", { class: "set-label" }, "Allowed without asking"),
         h("p", { class: "set-hint" }, p.persist ? "Rules you granted with “Always allow” are saved for this project and can be removed here; the others come from configuration files and packs." : "This project isn't trusted, so grants last for this session only."),

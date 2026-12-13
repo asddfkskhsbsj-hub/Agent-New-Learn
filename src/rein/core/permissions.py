@@ -204,7 +204,11 @@ class PermissionEngine:
             )
         if check.always_ask and check.decision is Decision.ASK:
             return check
-        if self.mode == "bypass" or check.decision is Decision.ALLOW:
+        if check.decision is Decision.ALLOW:  # (keeps why: read-only, or the sandbox contains it)
+            return PermissionCheck(
+                Decision.ALLOW, subjects=subjects, read_only=check.read_only, reason=check.reason
+            )
+        if self.mode == "bypass":
             return PermissionCheck(Decision.ALLOW, subjects=subjects)
         if subjects:
             if all(any(matches(r, s) for r in self.allow) for s in subjects):

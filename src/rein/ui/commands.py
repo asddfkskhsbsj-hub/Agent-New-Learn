@@ -17,7 +17,7 @@ import rein
 from rein.config import config_files
 from rein.core.session import SessionNotFound, transcript_markdown
 from rein.models import CATALOG, get_model
-from rein.paths import state_db_path
+from rein.paths import display_path, state_db_path
 from rein.providers import route
 from rein.templates import Template, prompt_templates
 from rein.ui.render import fmt_tokens
@@ -212,6 +212,36 @@ async def cmd_permissions(app: ReinApp, arg: str) -> None:
             "Edit rules in .rein/config.toml ([permissions] allow/deny); grants made with "
             "'don't ask again' live in .rein/permissions.local.json"
             + ("." if app.rt.permissions.persist else " (in an untrusted project, for this session only)."),
+            style="dim",
+        )
+    )
+
+
+async def cmd_sandbox(app: ReinApp, arg: str) -> None:
+    from rein import sandbox
+
+    rt = app.rt
+    box = rt.sandbox_status()
+    style = "warn" if box.broken else ("accent" if box.active else "muted")
+    app.console.print(Text.assemble(("Sandbox: ", ""), (box.describe(), style)))
+    if box.active and box.backend is not None:
+        pol = await asyncio.to_thread(sandbox.policy, rt.settings, rt.root, backend=box.backend)
+        t = Table.grid(padding=(0, 2))
+        t.add_column()
+        t.add_column()
+        here = rt.root.resolve()
+        places = ["the project" if p == here else display_path(p, rt.root) for p in pol.writable]
+        _kv(t, "writes", ", ".join([*places, "temporary files"]))
+        _kv(t, "read-only", ", ".join(display_path(p, rt.root) for p in pol.protected) or "(none)")
+        _kv(t, "hidden", ", ".join(display_path(p, rt.root) for p in pol.hidden) or "(none)")
+        if pol.sockets:
+            _kv(t, "sockets", f"{len(pol.sockets)} under /run masked")
+        _kv(t, "network", "allowed" if pol.network else "none")
+        app.console.print(t)
+    app.console.print(
+        Text(
+            "Set it in ~/.rein/config.toml ([sandbox] mode, network, auto_allow, writable, hidden) or with "
+            "rein --sandbox; a project's own config can't. Your own ! commands never run in it.",
             style="dim",
         )
     )
@@ -578,6 +608,14 @@ async def doctor_report(rt: Any, console: Any, model: str) -> None:
         _kv(t, "bash", f"{bad} {bash} isn't bash: every shell command asks for approval", "warn")
     else:
         _kv(t, "bash", f"{ok} {bash}")
+    box = rt.sandbox_status()
+    if box.mode != "off":
+        _kv(
+            t,
+            "sandbox",
+            f"{ok} {box.describe()} ({box.detail})" if box.active else f"{bad} {box.describe()}",
+            "" if box.active else ("err" if box.mode == "required" else "warn"),
+        )
     ignored = trust.untrusted_files(rt.root)
     _kv(
         t,
@@ -675,6 +713,7 @@ def builtin_commands() -> dict[str, Command]:
         Command("effort", "Show or set reasoning effort", cmd_effort, complete=_efforts),
         Command("mode", "Show or set the permission mode", cmd_mode, complete=_modes),
         Command("permissions", "List permission rules", cmd_permissions),
+        Command("sandbox", "Show where the agent's commands run and what they can reach", cmd_sandbox),
         Command("tools", "List available tools", cmd_tools),
         Command("mcp", "Show MCP server status", cmd_mcp),
         Command("pack", "Show the domain pack and the others available", cmd_pack),

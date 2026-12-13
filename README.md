@@ -34,8 +34,9 @@ secrets redacted before the model sees them and every tool call in an audit trai
   DeepSeek, OpenRouter, Ollama, vLLM and LM Studio. The model name picks the provider.
 - **Asks before it acts.** Edits, writes and commands need approval unless a rule you wrote allows them;
   only commands a strict allowlist proves read-only skip the prompt. A repository you clone can't change
-  rein's behavior until you trust it, and API keys never reach the commands it runs.
-  See [SECURITY.md](SECURITY.md).
+  rein's behavior until you trust it, and API keys never reach the commands it runs. An optional OS sandbox
+  (bubblewrap on Linux, Seatbelt on macOS) keeps approved commands to the project, away from your
+  credentials and off the network. See [SECURITY.md](SECURITY.md).
 - **Domain packs, evaluated.** `ops` (probes, `log_search`, incident board, postmortems), `software` and
   `data` (`run_checks`: the project's tests, lint and build as a digest), `finance` (`reconcile`: two
   transaction files matched by rules in code, exact amounts, ambiguous items left for review, a tie-out per
@@ -132,8 +133,9 @@ stay valid, and every tool call gets a result, also on errors and interrupts.
 
 ## Limitations
 
-rein is a single-user tool with **no OS-level sandbox**: an approved command runs with your privileges, so use
-a container or VM for untrusted code or unattended runs. Provider request shapes are pinned by
+rein is a single-user tool. Without `[sandbox]` an approved command runs with your privileges; the
+optional sandbox covers the agent's commands on Linux and macOS but not hooks, MCP servers or Windows, so
+use a container or VM for untrusted code or unattended runs. Provider request shapes are pinned by
 mocked-transport tests, not exercised against the live APIs where rein was built: run `rein doctor` and a
 short session before relying on a provider. The domain packs are working examples, not compliance tooling;
 redaction is pattern matching and can miss what it doesn't recognize. The full list is in

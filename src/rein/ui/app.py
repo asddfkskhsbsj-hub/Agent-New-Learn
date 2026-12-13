@@ -274,10 +274,12 @@ class ReinApp:
         if not command:
             return
         self.echo_user("!" + command)
-        bash = Bash()
+        bash = Bash(for_user=True)  # (your own command: never sandboxed)
         ctx = self.agent._make_ctx("user-shell")
         with self.console.status(f"Running {command[:60]}…"):
-            res = await bash.run(BashInput(command=command, description=None, timeout=None), ctx)
+            res = await bash.run(
+                BashInput(command=command, description=None, timeout=None, outside_sandbox=False), ctx
+            )
         out = res.content if isinstance(res.content, str) else ""
         self.console.print(Text(out.rstrip()[-6000:] or "(no output)", style="dim"))
         await self.agent.add_bash_output(command, out)
@@ -327,6 +329,9 @@ class ReinApp:
             f"{self.agent.current_effort} · {fmt_tokens(self.agent.context.budget())} context budget",
         )
         grid.add_row("project", str(rt.root).replace(str(Path.home()), "~", 1))
+        box = rt.sandbox_status()
+        if box.active:
+            grid.add_row("sandbox", box.describe())
         extras = []
         if rt.services.knowledge is not None:
             st = rt.services.knowledge.stats()
@@ -351,7 +356,7 @@ class ReinApp:
         )
         for warning in rt.key_warnings(self.session.model):
             self.console.print(Text(f"  ⚠ {warning}", style="warn"))
-        for note in rt.residency_notes:
+        for note in rt.startup_notes():
             self.console.print(Text(f"  ⚠ {note}", style="warn"))
         if rt.ignored_config:
             names = ", ".join(str(display_path(f, rt.root)) for f in rt.ignored_config)

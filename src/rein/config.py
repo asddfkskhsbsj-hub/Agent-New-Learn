@@ -115,6 +115,26 @@ class ShellConfig(_Model):
     scrub_env_extra: list[str] = Field(default_factory=list)
 
 
+class SandboxConfig(_Model):
+    """``[sandbox]``: an OS sandbox around the commands the agent runs (rein.sandbox). Your machine's
+    policy, so only ~/.rein/config.toml (or ``--sandbox``) may set it, never a repository."""
+
+    # off: commands run with your privileges, as before. on: in the sandbox where the platform has one
+    # (Linux: bubblewrap; macOS: sandbox-exec), else as before with a warning. required: never outside it.
+    mode: Literal["off", "on", "required"] = "off"
+    # Sandboxed commands reach the network. Off, they can't send what they read anywhere.
+    network: bool = False
+    # Commands that would ask run without asking, because the sandbox contains them. Only with the network
+    # off, and never for opaque commands or ones that get a danger warning; deny rules and plan mode still
+    # apply. Inside the project such a command can change anything: keep your work in git.
+    auto_allow: bool = False
+    # More paths commands may write besides the project, permissions.additional_dirs and a private /tmp
+    # (e.g. "~/.cache", "~/.npm"); ~ expands, relative paths are from the project.
+    writable: list[str] = Field(default_factory=list)
+    # More paths commands may not read, on top of rein's home and the usual credential stores.
+    hidden: list[str] = Field(default_factory=list)
+
+
 class WebConfig(_Model):
     search: bool = True  # Anthropic server-side web search
     fetch: bool = True  # Anthropic server-side web fetch (only URLs already in context)
@@ -257,6 +277,7 @@ class Settings(_Model):
     context: ContextConfig = Field(default_factory=ContextConfig)
     permissions: PermissionsConfig = Field(default_factory=PermissionsConfig)
     shell: ShellConfig = Field(default_factory=ShellConfig)
+    sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     web: WebConfig = Field(default_factory=WebConfig)
     rag: RagConfig = Field(default_factory=RagConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
@@ -377,8 +398,9 @@ def load_settings(
     if not isolated:
         for i, f in enumerate(config_files(project_root) if trusted else config_files(project_root)[:1]):
             layer = _read_toml(f)
-            if i and "packs" in layer:  # consent is yours to give, not a repository's
-                raise ConfigError(f"{f}: [packs] can only be set in {config_files(project_root)[0]}")
+            for own in ("packs", "sandbox"):  # consent and containment are yours to set, not a repository's
+                if i and own in layer:
+                    raise ConfigError(f"{f}: [{own}] can only be set in {config_files(project_root)[0]}")
             data = _merge(data, layer)
         data = _merge(data, _env_layer(env or os.environ.get))
         if trusted:

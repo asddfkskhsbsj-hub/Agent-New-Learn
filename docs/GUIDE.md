@@ -13,6 +13,7 @@ configuration option.
 - [Web UI](#web-ui)
 - [Sessions and other subcommands](#sessions-and-other-subcommands)
 - [Domain packs](#domain-packs)
+- [The sandbox](#the-sandbox)
 - [Configuration](#configuration)
 - [What the parts do](#what-the-parts-do)
 - [Embedding rein](#embedding-rein)
@@ -439,6 +440,45 @@ max_approvals = 0
 why = "a rule refuses it before anyone is asked"
 ```
 
+## The sandbox
+
+Approval decides whether a command runs; the sandbox decides what it can reach once it does. Turn it on in
+`~/.rein/config.toml` (a project's own config can't set it, in either direction):
+
+```toml
+[sandbox]
+mode = "on"            # "required": never run a command outside it, and none at all if it's unavailable
+auto_allow = true      # optional: contained commands run without asking (only with the network off)
+# network = true       # let sandboxed commands reach the network (auto_allow then no longer applies)
+# writable = ["~/.cache", "~/.npm"]   # more places commands may write
+# hidden = ["~/work/other-client"]    # more places commands may not read
+```
+
+or for one run with `rein --sandbox on`. The agent's commands (`bash` and `run_checks`) then write only the
+project and temporary files, can't touch git hooks and configuration or rein's own project files, can't
+read rein's home or the usual credential stores, and have no network. [SECURITY.md](../SECURITY.md#the-boundary)
+lists exactly what is contained and what isn't. `/sandbox` shows what this project's commands can write,
+what stays read-only and what is hidden; `rein doctor` says whether the sandbox works here. Approval prompts
+say "(in the sandbox)" or "(outside the sandbox)".
+
+When a sandboxed command fails, the model is told it ran in the sandbox; if the sandbox was the reason (a
+download, a write outside the project), it can ask to run the command with `outside_sandbox: true`, which
+always asks you (and is refused with `mode = "required"`). Your own `!` commands never run in the sandbox.
+
+Typical adjustments: package managers keep caches in your home (`writable = ["~/.cache", "~/.npm"]`, or
+let them fail to cache); tools that download need `network = true` or the outside-the-sandbox prompt; a
+git worktree whose git directory is outside the project can't commit from inside it (add that directory to
+`writable`). On Linux a background process (`npm run dev &`) ends with the command that started it,
+because each command gets its own process namespace: run long-lived servers yourself, or outside the
+sandbox.
+
+**Linux** needs bubblewrap (`apt install bubblewrap`, `dnf install bubblewrap`, `pacman -S bubblewrap`)
+and unprivileged user namespaces. If `rein doctor` says bwrap doesn't work, they are probably restricted
+(Ubuntu 23.10 and later restrict them through AppArmor): allow them for bwrap with an AppArmor profile, or
+system-wide with `sysctl kernel.apparmor_restrict_unprivileged_userns=0`. **macOS** uses the built-in
+`sandbox-exec`. **Windows** has no sandbox: `mode = "on"` warns and runs commands as before, `"required"`
+runs none.
+
 ## Configuration
 
 Settings merge from `~/.rein/config.toml`, `<project>/.rein/config.toml` (commit it),
@@ -464,6 +504,8 @@ every option.** The most common ones:
 | `api.betas` | `true` | Master switch for Claude beta features (also `REIN_NO_BETAS=1`) |
 | `shell.scrub_env` | `true` | Remove provider API keys from the bash tool's and hooks' environment |
 | `shell.scrub_env_extra` | `[]` | More variable names (fnmatch patterns) to remove from commands and hooks |
+| `sandbox.mode` | `off` | `on` or `required`: run the agent's commands in an OS sandbox ([The sandbox](#the-sandbox)); `~/.rein/config.toml` or `--sandbox` only |
+| `sandbox.auto_allow` | `false` | Contained commands run without asking; only with `sandbox.network = false` |
 | `pack` | none | Domain pack for new sessions (`ops`, `finance`, `healthcare` or your own); `--pack` and the web project list override it |
 | `redact` | `[]` | Redaction kinds applied to every tool result, on top of the pack's; accumulate across config files |
 | `packs.<name>.allow_remote` | `false` | Let a pack with `models = "local"` use a remote model; read from `~/.rein/config.toml` only |
