@@ -129,6 +129,17 @@ tool ordering, no conditional sections that change mid-session. Effort changes u
 cache-preserving form. With `api.cache_ttl = "1h"` both explicit breakpoints and the automatic one use
 the 1-hour TTL (longer TTLs must come first).
 
+### Spend ceilings
+
+`rein/spend.py` sums `usage_log.cost_usd` (indexed by time since migration v7): a session with its
+sub-agents (`parent_id`), or every row since local midnight or the first of the month. `Agent._loop` checks
+before each model call, compaction included, and stops the turn the way `context.max_turns` does (a
+`Notice`, stop reason `spend_limit`, nothing appended, so every `tool_use` already has its result); the
+router's guard, chained after the residency guard, refuses every other request once a daily or monthly
+ceiling is reached, because those requests belong to no session the loop can check. Ceilings are read from
+`settings.spend` on each check, so `/spend` applies at once. `load_settings` gives each ceiling the lowest
+value among the config files (a trusted project can only tighten it); command-line overrides win.
+
 ## 5. Context management
 
 | Layer | Mechanism | Why it is safe |

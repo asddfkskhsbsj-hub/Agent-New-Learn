@@ -155,6 +155,10 @@ MIGRATIONS: list[str] = [
         PRIMARY KEY (session_id, call_id)
     );
     """,
+    # v7: spend ceilings sum the day's and the month's calls before every request (rein.spend)
+    """
+    CREATE INDEX IF NOT EXISTS usage_ts ON usage_log(ts);
+    """,
 ]
 
 

@@ -66,6 +66,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--deny", action="append", default=[], metavar="RULE", help="Deny rule.")
     p.add_argument(
+        "--max-cost",
+        type=float,
+        metavar="USD",
+        help="Stop once this session's model calls have cost this much (sets spend.session_usd).",
+    )
+    p.add_argument(
         "--sandbox",
         choices=["off", "on", "required"],
         help="Run the agent's commands in an OS sandbox (overrides sandbox.mode; see docs/GUIDE.md).",
@@ -94,6 +100,8 @@ def _overrides(a: argparse.Namespace) -> dict[str, Any]:
         o.setdefault("permissions", {})["deny"] = a.deny
     if a.max_turns:
         o.setdefault("context", {})["max_turns"] = a.max_turns
+    if getattr(a, "max_cost", None) is not None:
+        o.setdefault("spend", {})["session_usd"] = a.max_cost
     if getattr(a, "sandbox", None):
         o.setdefault("sandbox", {})["mode"] = a.sandbox
     return o

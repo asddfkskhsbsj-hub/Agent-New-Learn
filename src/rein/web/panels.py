@@ -475,6 +475,10 @@ def usage(ctl: WebController, days: int = 30) -> dict[str, Any]:
         "by_day": [clean(r) for r in by_day],
         "by_model": [clean(r) for r in by_model],
         "by_chat": [clean(r) for r in by_chat],
+        "ceilings": [
+            {"scope": sc, "spent": round(spent, 4), "limit": limit}
+            for sc, spent, limit in ctl.rt.spend.summary(ctl.session)
+        ],
     }
 
 

@@ -693,7 +693,12 @@
           h("tbody", null, u.by_model.map((m) => h("tr", null, h("td", { class: "mono" }, m.model), h("td", null, fmtNum(m.calls)), h("td", null, `${R.fmtTokens(m.input)} / ${R.fmtTokens(m.output)}`), h("td", null, fmtMoney(m.cost)))))) : null,
         u.by_chat.length ? h("p", { class: "set-label" }, "Costliest chats") : null,
         u.by_chat.length ? h("div", { class: "kv card" }, u.by_chat.slice(0, 8).map((c) => h("div", { class: "kv-row" }, h("span", { class: "kv-key grow" }, c.title || "(untitled)"), h("span", { class: "kv-val" }, `${fmtNum(c.calls)} calls`), h("span", { class: "kv-val strong" }, fmtMoney(c.cost))))) : null,
-        h("p", { class: "set-foot" }, "Costs are computed locally from each response's token usage and the model catalog's prices."));
+        (u.ceilings || []).some((c) => c.limit != null) ? h("p", { class: "set-label" }, "Spend ceilings") : null,
+        (u.ceilings || []).some((c) => c.limit != null) ? h("div", { class: "kv card" }, u.ceilings.filter((c) => c.limit != null).map((c) =>
+          h("div", { class: "kv-row" },
+            h("span", { class: "kv-key grow" }, { session: "This chat", day: "Today (all projects)", month: "This month (all projects)" }[c.scope]),
+            h("span", { class: `kv-val${c.spent >= 0.8 * c.limit ? " strong" : ""}` }, `${fmtMoney(c.spent)} of ${fmtMoney(c.limit)}`)))) : null,
+        h("p", { class: "set-foot" }, "Costs are computed locally from each response's token usage and the model catalog's prices. Ceilings are set under [spend] in ~/.rein/config.toml."));
     },
 
     async memory() {

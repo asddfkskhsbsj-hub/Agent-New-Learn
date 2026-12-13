@@ -134,7 +134,9 @@ async def test_your_consent_lets_it_start_on_a_remote_model(rein_home: Path, pro
     (rein_home / "config.toml").write_text(CONSENT)
     rt = await _runtime(project)
     try:
-        assert isinstance(rt.provider, ProviderRouter) and rt.provider.guard is None
+        assert isinstance(rt.provider, ProviderRouter)
+        guard = rt.provider.guard  # (the spend ceiling's guard is always there; residency adds nothing)
+        assert guard is None or guard(rt.settings.model.name) is None
     finally:
         await rt.aclose()
         rt.db.close()

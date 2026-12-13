@@ -70,7 +70,9 @@ class ReinApp:
         pct = ctx.estimated_tokens() / max(1, ctx.budget())
         cost = self.session.totals().cost_usd
         model = self.session.model.removeprefix("claude-")
-        return f"{model} · {self.agent.current_effort} · ctx {pct:.0%} · ${cost:.2f}"
+        cap = self.rt.settings.spend.session_usd
+        money = f"${cost:.2f}" + (f"/${cap:.2f}" if cap is not None else "")
+        return f"{model} · {self.agent.current_effort} · ctx {pct:.0%} · {money}"
 
     # ------------------------------------------------------------------ main loop
 

@@ -217,6 +217,44 @@ async def cmd_permissions(app: ReinApp, arg: str) -> None:
     )
 
 
+async def cmd_spend(app: ReinApp, arg: str) -> None:
+    """/spend: what has been spent against each ceiling; /spend [session|day|month] <usd|off> sets one for
+    this run (your config file keeps the lasting value)."""
+    from rein import spend
+
+    words = arg.split()
+    if words:
+        scope = words[0] if words[0] in spend.SCOPES else "session"
+        value = words[-1] if len(words) == (2 if words[0] in spend.SCOPES else 1) else None
+        try:
+            amount = None if value == "off" else float(value or "")
+            if amount is not None and not amount > 0:
+                raise ValueError
+        except ValueError:
+            app.console.print(Text("Usage: /spend [session|day|month] <dollars|off>", style="err"))
+            return
+        setattr(app.rt.settings.spend, spend.KEYS[scope], amount)  # type: ignore[index]
+        label = spend.LABELS[scope]  # type: ignore[index]
+        done = f"Spend ceiling {label}: " + ("none" if amount is None else f"${amount:.2f}") + " (this run)."
+        app.console.print(Text(done, style="accent"))
+    t = Table.grid(padding=(0, 2))
+    t.add_column()
+    t.add_column(justify="right")
+    t.add_column()
+    for scope, spent, limit in app.rt.spend.summary(app.session):
+        cap = f"of ${limit:.2f}" if limit is not None else "no ceiling"
+        style = "warn" if limit is not None and spent >= spend.WARN_AT * limit else ""
+        t.add_row(Text(scope, style="muted"), Text(f"${spent:.2f}", style=style), Text(cap, style="dim"))
+    app.console.print(t)
+    app.console.print(
+        Text(
+            "Lasting ceilings: [spend] session_usd, daily_usd, monthly_usd in ~/.rein/config.toml "
+            "(rein --max-cost sets one session's). Calls to models with no known price count as $0.",
+            style="dim",
+        )
+    )
+
+
 async def cmd_sandbox(app: ReinApp, arg: str) -> None:
     from rein import sandbox
 
@@ -709,6 +747,9 @@ def builtin_commands() -> dict[str, Command]:
         ),
         Command("context", "Show context window usage", cmd_context),
         Command("cost", "Show token usage and cost for this session", cmd_cost),
+        Command(
+            "spend", "Show spend against the ceilings, or set one [session|day|month] <usd|off>", cmd_spend
+        ),
         Command("model", "Show or switch the model", cmd_model, complete=_models),
         Command("effort", "Show or set reasoning effort", cmd_effort, complete=_efforts),
         Command("mode", "Show or set the permission mode", cmd_mode, complete=_modes),

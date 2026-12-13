@@ -45,6 +45,7 @@ from rein.rag.embeddings import make_embedder
 from rein.rag.knowledge import KnowledgeBase
 from rein.rag.rerank import make_reranker
 from rein.redact import KINDS, Redactor
+from rein.spend import SpendCeiling
 from rein.storage.db import Database
 from rein.tools.base import Services, ToolRegistry
 from rein.tools.families import tool_families
@@ -85,6 +86,9 @@ class Runtime:
     redactor: Redactor = field(default_factory=Redactor)  # applied to tool results (empty: off)
     audit: AuditLog | None = None
     views: ToolViews | None = None  # each tool call's structured view, for replay
+    spend: SpendCeiling = field(
+        init=False
+    )  # the [spend] ceilings, checked before model calls (set by create)
     _extracting: set[str] = field(default_factory=set)  # sessions with a memory extraction in flight
 
     @classmethod
@@ -167,6 +171,9 @@ class Runtime:
         )
         rt.services.redactor = rt.redactor if rt.redactor else None
         rt.audit = AuditLog(db, str(root))
+        rt.spend = SpendCeiling(settings, db)
+        if isinstance(provider, ProviderRouter):  # every request, not only the agent's: titles, memory, ...
+            provider.guard = _chain(provider.guard, rt.spend.guard)
         rt.views = ToolViews(db)
         rt.ignored_config = [] if trusted else trust.project_files(root)
         rt.git = await asyncio.to_thread(git_summary, root)  # (git can be slow: not on the event loop)
@@ -351,6 +358,11 @@ class Runtime:
     def startup_notes(self) -> list[str]:
         """Warnings every frontend shows when a project opens (besides key problems)."""
         notes = list(self.residency_notes)
+        if self.spend.active and not get_model(self.settings.model.name).priced:
+            notes.append(
+                f"No price is known for {self.settings.model.name}: the spend ceiling can't count its calls "
+                f'(add price_in and price_out under [models."{self.settings.model.name}"]).'
+            )
         box = self.sandbox_status()
         if box.broken:
             notes.append(
@@ -432,6 +444,7 @@ class Runtime:
             redactor=self.redactor or None,
             audit=self.audit,
             views=self.views,
+            spend=self.spend,
         )
 
     def _hooks(self, hooks: list[Any], session_id: str) -> HookManager:
@@ -649,6 +662,17 @@ def configure_models(settings: Settings) -> None:
             for name, pc in settings.providers.items()
         },
     )
+
+
+def _chain(*guards: Callable[[str], None] | None) -> Callable[[str], None]:
+    """One router guard that runs each of ``guards`` (None: skipped) in order."""
+    present = [g for g in guards if g is not None]
+
+    def guard(model: str) -> None:
+        for g in present:
+            g(model)
+
+    return guard
 
 
 def _residency_guard(pack: Pack, settings: Settings) -> Callable[[str], None]:

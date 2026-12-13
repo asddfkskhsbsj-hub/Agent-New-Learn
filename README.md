@@ -46,7 +46,8 @@ secrets redacted before the model sees them and every tool call in an audit trai
   scenarios through the harness and checks the outcome, the permission decisions and what the model saw.
 - **Long sessions that stay in budget.** Large tool output is cut before it enters the context, old tool
   results are cleared server-side, and the conversation is compacted automatically (or with `/compact`),
-  all without rewriting history, so the prompt cache keeps working.
+  all without rewriting history, so the prompt cache keeps working. Spend ceilings per session, day and
+  month stop a turn before it costs more than you set (`--max-cost` for scripts).
 - **Retrieval and memory.** Your documents are searched with BM25 keywords (Chinese, Japanese and Korean
   too) and embeddings, fused with Reciprocal Rank Fusion, with an optional reranker and HNSW index, and
   cited in answers; code is searched with `grep` (ripgrep, regex) and `glob`. Long-term memory recalls

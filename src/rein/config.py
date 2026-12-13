@@ -115,6 +115,16 @@ class ShellConfig(_Model):
     scrub_env_extra: list[str] = Field(default_factory=list)
 
 
+class SpendConfig(_Model):
+    """``[spend]``: ceilings on what model calls may cost, in US dollars (rein.spend). Checked before every
+    model call; reaching one stops the turn. Unset: no ceiling. A project's own config may lower a ceiling
+    but never raise it (the lowest value across your config and the project's applies)."""
+
+    session_usd: float | None = Field(default=None, gt=0)  # one conversation, its sub-agents included
+    daily_usd: float | None = Field(default=None, gt=0)  # every session on this machine since local midnight
+    monthly_usd: float | None = Field(default=None, gt=0)  # every session on this machine this calendar month
+
+
 class SandboxConfig(_Model):
     """``[sandbox]``: an OS sandbox around the commands the agent runs (rein.sandbox). Your machine's
     policy, so only ~/.rein/config.toml (or ``--sandbox``) may set it, never a repository."""
@@ -278,6 +288,7 @@ class Settings(_Model):
     permissions: PermissionsConfig = Field(default_factory=PermissionsConfig)
     shell: ShellConfig = Field(default_factory=ShellConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
+    spend: SpendConfig = Field(default_factory=SpendConfig)
     web: WebConfig = Field(default_factory=WebConfig)
     rag: RagConfig = Field(default_factory=RagConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
@@ -395,9 +406,13 @@ def load_settings(
     if trusted is None:
         trusted = trust.is_trusted(project_root)
     data: dict[str, Any] = {}
+    ceilings: dict[str, list[Any]] = {}
     if not isolated:
         for i, f in enumerate(config_files(project_root) if trusted else config_files(project_root)[:1]):
             layer = _read_toml(f)
+            if isinstance(layer.get("spend"), dict):  # a project may lower a ceiling, never raise one
+                for k, v in layer["spend"].items():
+                    ceilings.setdefault(k, []).append(v)
             for own in ("packs", "sandbox"):  # consent and containment are yours to set, not a repository's
                 if i and own in layer:
                     raise ConfigError(f"{f}: [{own}] can only be set in {config_files(project_root)[0]}")
@@ -405,6 +420,10 @@ def load_settings(
         data = _merge(data, _env_layer(env or os.environ.get))
         if trusted:
             data = _merge(data, _granted_permissions(project_root))
+        for k, values in ceilings.items():
+            numbers = [v for v in values if isinstance(v, int | float) and not isinstance(v, bool)]
+            if numbers and len(numbers) == len(values):  # (anything else: validation reports it)
+                data["spend"][k] = min(numbers)
     if overrides:
         data = _merge(data, overrides)
     try:

@@ -14,6 +14,7 @@ configuration option.
 - [Sessions and other subcommands](#sessions-and-other-subcommands)
 - [Domain packs](#domain-packs)
 - [The sandbox](#the-sandbox)
+- [Spend ceilings](#spend-ceilings)
 - [Configuration](#configuration)
 - [What the parts do](#what-the-parts-do)
 - [Embedding rein](#embedding-rein)
@@ -169,7 +170,8 @@ rein -p "run the tests and fix failures" --allow "bash(pytest:*)" --permission-m
 duration) or `stream-json` (every event as a JSON line). Piped stdin is attached to the prompt (rein waits up
 to 3 s for its first byte, then reads to the end). Without an
 interactive approver, any call that would need approval is refused and reported to the model, so runs never
-hang. Exit code 0 means the turn ended normally.
+hang. Exit code 0 means the turn ended normally. `--max-cost 2.50` stops the run once its model calls
+have cost $2.50 (stop reason `spend_limit`, exit code 1), which suits CI and scheduled jobs.
 
 ## Web UI
 
@@ -479,6 +481,31 @@ system-wide with `sysctl kernel.apparmor_restrict_unprivileged_userns=0`. **macO
 `sandbox-exec`. **Windows** has no sandbox: `mode = "on"` warns and runs commands as before, `"required"`
 runs none.
 
+## Spend ceilings
+
+Every model call is priced from the model catalog and recorded, so rein can stop before a conversation, a
+day or a month costs more than you want:
+
+```toml
+[spend]                # in ~/.rein/config.toml
+session_usd = 5        # one conversation, its sub-agents included
+daily_usd = 20         # every session on this machine since local midnight
+monthly_usd = 200      # ... since the first of the month
+```
+
+They are checked before every model call. Past 80% of a ceiling rein says so once; at the ceiling the
+turn stops ("Spend ceiling reached: $5.02 of $5.00 for this session"), every tool call keeps its result,
+and the conversation can go on once the ceiling is raised. `/spend` shows what has been spent against each
+ceiling and `/spend 10`, `/spend day 30` or `/spend month off` change one for the running rein; the status
+line shows the session's ceiling next to its cost, and the web UI's Usage page lists them. Daily and monthly
+ceilings also stop background requests (titles, memory extraction). `rein --max-cost USD` sets one run's
+session ceiling.
+
+A project's own config may lower a ceiling but never raise it. The check comes before the call it allows,
+so the last call can pass a ceiling by its own cost. A model with no known price counts as $0, so rein
+warns when a ceiling is set and the model has none: add `price_in` and `price_out` under
+`[models."<id>"]`.
+
 ## Configuration
 
 Settings merge from `~/.rein/config.toml`, `<project>/.rein/config.toml` (commit it),
@@ -504,6 +531,7 @@ every option.** The most common ones:
 | `api.betas` | `true` | Master switch for Claude beta features (also `REIN_NO_BETAS=1`) |
 | `shell.scrub_env` | `true` | Remove provider API keys from the bash tool's and hooks' environment |
 | `shell.scrub_env_extra` | `[]` | More variable names (fnmatch patterns) to remove from commands and hooks |
+| `spend.session_usd` / `daily_usd` / `monthly_usd` | none | Stop before model calls cost more ([Spend ceilings](#spend-ceilings)); a project may only lower them |
 | `sandbox.mode` | `off` | `on` or `required`: run the agent's commands in an OS sandbox ([The sandbox](#the-sandbox)); `~/.rein/config.toml` or `--sandbox` only |
 | `sandbox.auto_allow` | `false` | Contained commands run without asking; only with `sandbox.network = false` |
 | `pack` | none | Domain pack for new sessions (`ops`, `finance`, `healthcare` or your own); `--pack` and the web project list override it |

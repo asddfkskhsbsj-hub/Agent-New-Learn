@@ -32,6 +32,12 @@ thinking_mismatch = "drop_block" # preserved-thinking check: degrade (drop_block
 eager_input_streaming = "auto"   # auto | on | off
 cache_ttl = "5m"                 # 5m | 1h (1h costs 2x to write; pays off for 5-60 minute gaps)
 
+# [spend]                        # stop before model calls cost more (docs/GUIDE.md#spend-ceilings)
+# session_usd = 5                # one conversation, its sub-agents included (rein --max-cost sets it)
+# daily_usd = 20                 # every session on this machine since local midnight
+# monthly_usd = 200              # ... since the first of the month
+#                                # (a project's config may lower these, never raise them)
+
 [context]
 budget_tokens = 200000           # working-set budget (capped by the model's window minus max_tokens)
 compact_at = 0.8                 # compact when the estimated context passes this fraction of the budget
