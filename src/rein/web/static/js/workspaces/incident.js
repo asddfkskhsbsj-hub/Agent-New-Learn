@@ -78,7 +78,7 @@ function strip(inc) {
   const counts = Object.fromEntries(Object.keys(HYP).map((k) => [k, inc.hypotheses.filter((x) => x.status === k).length]));
   const since = inc.opened_at ? `${when(inc.opened_at)}${inc.resolved_at ? ` – ${when(inc.resolved_at)}` : ""}` : "";
   return h("section", { class: "ws-strip", "aria-label": "Incident" },
-    h("div", { class: "ws-state" }, badge(`${inc.severity.toUpperCase()} · ${inc.status}`, TONE[inc.severity] ?? "")),
+    h("div", { class: "ws-state" }, h("span", { class: "ws-state-title" }, inc.title), h("span", { class: "bar-sub-id" }, inc.id), badge(`${inc.severity.toUpperCase()} · ${inc.status}`, TONE[inc.severity] ?? "")), // (narrow screens: the bar cuts them)
     inc.impact ? h("p", { class: "ws-impact" }, inc.impact) : null,
     h("div", { class: "ws-tie bare" },
       h("span", { class: "ws-num" }, h("span", { class: "ws-k" }, "Hypotheses"), String(inc.hypotheses.length)),

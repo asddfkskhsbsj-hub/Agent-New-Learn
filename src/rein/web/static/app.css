@@ -500,12 +500,14 @@ code, pre, kbd, .mono { font-family: var(--mono); }
    state and actions (one primary, the rest in the overflow menu) */
 
 .bar-slot { display: flex; flex: 1; align-items: center; gap: var(--s-2); min-width: 0; }
-.bar-title { overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.bar-title { flex: 0 1 auto; min-width: 0; overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .bar-sub { margin-left: var(--s-2); color: var(--muted); font: 400 12px var(--mono); }
-.bar-slot > :not(.ws-run, .grow) { flex: none; }
-.ws-state { display: none; }
+.bar-slot > :not(.ws-run, .bar-title, .grow) { flex: none; }
+.ws-state { display: none; align-items: center; gap: var(--s-2); flex-wrap: wrap; }
+.ws-state-title { font-weight: 600; overflow-wrap: anywhere; }
+.bar-sub-id { color: var(--muted); font: 400 12px var(--mono); overflow-wrap: anywhere; } /* the bar's title, cut short there on a phone */
 @media (max-width: 820px) {
-  .bar-slot > .badge { display: none; } /* (said in the strip instead: the bar keeps the title and the action) */
+  .bar-slot > .badge, .bar-sub { display: none; } /* (said in the strip instead: the bar keeps the title and the action) */
   .ws-state { display: flex; }
 }
 .ws-run { flex: 0 1 auto; min-width: 0; max-width: 28rem; height: var(--size-control); padding: 0 var(--s-6) 0 var(--s-2); border: 0; border-radius: var(--r-sm); background: transparent; color: var(--ink); font-size: 14px; font-weight: 600; text-overflow: ellipsis; cursor: pointer; }
@@ -517,6 +519,8 @@ code, pre, kbd, .mono { font-family: var(--mono); }
 /* ---------------------------------------------------------------- the queue's rows and their evidence */
 
 .ws-table :is(th, td).ws-pick, .ws-table :is(th, td).ws-more { width: var(--size-control); padding-inline: var(--s-2); }
+.ws-all { display: inline-flex; align-items: center; gap: var(--s-2); color: var(--muted); font-size: 13px; font-weight: 400; cursor: pointer; }
+.ws-all-text { display: none; } /* (in the table the column says it; on cards it is a line of its own) */
 .ws-table td.ws-src, .ws-table td.ws-date, .ws-table td.ws-ref { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .ws-table td.ws-desc { color: var(--ink-2); }
 .ws-table tr.on { background: var(--hover); }
@@ -538,11 +542,17 @@ code, pre, kbd, .mono { font-family: var(--mono); }
   .ws-table { border: 0; overflow: visible; }
   .ws-table table, .ws-table tbody, .ws-table tr, .ws-table td { display: block; width: auto; }
   .ws-table thead { display: none; }
+  .ws-table thead:has(.ws-all), .ws-table thead:has(.ws-all) tr { display: block; } /* the page's "all" box */
+  .ws-table thead:has(.ws-all) { margin-top: var(--s-3); }
+  .ws-table thead:has(.ws-all) th:not(.ws-pick) { display: none; }
+  .ws-table thead th.ws-pick { display: block; width: auto; padding: 0 0 0 calc(var(--s-3) + 1px); border: 0; }
+  .ws-all-text { display: inline; }
   .ws-table tbody tr:not(.ws-evidence) { position: relative; margin-top: var(--s-2); padding: var(--s-3) var(--s-3) var(--s-3) var(--s-6); border: 1px solid var(--line); border-radius: 12px; }
   .ws-table tbody tr.on { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
   .ws-table td { padding: 2px 0; border: 0; }
   .ws-table td[data-label] { display: grid; grid-template-columns: 6.5rem minmax(0, 1fr); gap: var(--s-2); text-align: left; white-space: normal; }
   .ws-table td[data-label]::before { content: attr(data-label); color: var(--muted); }
+  .ws-table td[data-label] > * { justify-self: start; }
   .ws-table td.num { text-align: left; }
   .ws-table td.ws-pick { position: absolute; left: var(--s-3); top: var(--s-3); padding: 0; width: auto; }
   .ws-table td.ws-more { position: absolute; right: var(--s-2); top: var(--s-2); padding: 0; width: auto; }

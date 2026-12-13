@@ -51,7 +51,8 @@ export function facts(pairs) {
 
 // head: [[label, class?], ...]; cells(row): [[label, value, class?], ...] in the same order (the label names
 // the field on a card); idOf(row): a stable id, kept in `opened` while its evidence is shown; evidence(row):
-// the node shown below it (built on first open); pick: { cell(row), head } for a column of checkboxes.
+// the node shown below it (built on first open); pick: { cell(row), head } for a column of checkboxes (head:
+// the page's "all" box or null; on cards it stays, as a line of its own above them).
 export function evidenceTable({ head, rows, idOf, cells, evidence, opened, pick = null }) {
   const cols = head.length + 1 + (pick ? 1 : 0);
   const tbody = h("tbody");
@@ -77,7 +78,7 @@ export function evidenceTable({ head, rows, idOf, cells, evidence, opened, pick 
   }
   return h("div", { class: "table ws-table" },
     h("table", null,
-      h("thead", null, h("tr", null, pick ? h("th", { class: "ws-pick" }, pick.head) : null,
+      h("thead", null, h("tr", null, pick ? h("th", { class: "ws-pick" }, pick.head ? h("label", { class: "ws-all" }, pick.head, h("span", { class: "ws-all-text" }, "All on this page")) : null) : null,
         head.map(([x, cls]) => h("th", { class: cls || null }, x)),
         h("th", { class: "ws-more" }, h("span", { class: "sr" }, "Evidence")))),
       tbody));

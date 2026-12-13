@@ -759,6 +759,26 @@ def test_the_agent_beside_the_workspace_is_told_what_is_selected(
     assert page.locator("#context-chip").is_hidden()
 
 
+def test_a_row_without_a_key_is_shown_but_cannot_be_picked(page: Any, serve: Any, project: Path) -> None:
+    reconciled(page, serve, project)
+    # A report written before rows had keys: nothing can name the row to the server.
+    path = next(p for p in (project / ".rein" / "reconciliations").glob("*.json"))
+    report = json.loads(path.read_text())
+    fee = next(r for r in report["unmatched"] if r.get("description") == "MONTHLY ACCOUNT FEE")
+    del fee["key"]
+    path.write_text(json.dumps(report))
+    page.reload()
+    page.wait_for_selector(".ws-strip")
+    ws = page.locator("#workspace")
+    assert ws.get_by_label("Choose bank.csv row 3", exact=True).count() == 1
+    assert ws.get_by_label("Choose bank.csv row 4", exact=True).count() == 0  # the fee: no box
+    page.locator('.ws-queue tr:has-text("bank.csv · 4") .ws-expand').click()
+    assert page.locator('.ws-evidence:not([hidden]) button:has-text("Ask about this row")').count() == 0
+    assert "have no key" in page.inner_text(".ws-blockers")
+    ws.get_by_label("Choose every row on this page", exact=True).check()  # picks the rows that can be named
+    assert "2 rows" in page.inner_text(".ws-picked")
+
+
 def test_workspace_and_chat_switch_and_the_dock_folds(page: Any, serve: Any, project: Path) -> None:
     reconciled(page, serve, project)
     assert page.get_attribute("#app", "data-mode") == "workspace"

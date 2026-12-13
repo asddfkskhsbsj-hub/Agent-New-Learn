@@ -505,7 +505,7 @@ def context_text(root: Path, rel: str, rows: list[tuple[str, str]]) -> tuple[str
     rows = rows[:MAX_CONTEXT_ROWS]
     wanted = set(rows)
     disp = load_journal(root).for_files(*_files(head))
-    notes = _review_notes(path) if wanted else {}
+    notes = _report_parts(path)["notes"] if wanted else {}  # (read once per version of the report)
     src = head.get("sources") or {}
     names: dict[str, str] = {s: str((src.get(s) or {}).get("name") or s) for s in engine.SIDES}
     lines = []

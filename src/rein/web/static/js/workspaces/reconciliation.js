@@ -46,6 +46,9 @@ function fresh(container, bar) {
 }
 
 const keyOf = (r) => `${r.side}:${r.key}`;
+// A row of an old report has no key: nothing can name it to the server (reconcile the files again), so it
+// can't be picked or asked about; it is told apart on the page by its row number.
+const idOf = (r) => (r.key ? keyOf(r) : `${r.side}#${r.row}`);
 const sideName = (side) => W?.data?.head?.sources?.[side]?.name || side;
 const locked = () => W?.data?.signoff?.state === "signed_off";
 const money = (amount, currency) => `${grouped(amount)}${currency ? ` ${currency}` : ""}`;
@@ -67,7 +70,7 @@ async function open(report, { keepPage = false } = {}) {
   W.report = report;
   const which = W.tab === "matched" ? "open" : W.tab;
   const [d, m] = report ? await Promise.all([
-    api("reconciliation/open", { report, which, offset: W.tab === "matched" ? 0 : W.offset, limit: PAGE }),
+    api("reconciliation/open", { report, which, offset: W.tab === "matched" ? 0 : W.offset, limit: W.tab === "matched" ? 1 : PAGE }), // (beside the matches: only its head and state)
     W.tab === "matched" ? api("reconciliation/page", { report, list: "matches", offset: W.offset, limit: PAGE }) : null,
   ]) : [null, null];
   if (!W || mine !== W.seq) return;
@@ -172,7 +175,7 @@ function strip() {
         : h("p", { class: "ws-note ok" }, "Every item is explained: ready to sign off.");
   const [label, tone] = SIGNOFF[state.state] || RECON_STATUS[d.head.status] || [d.head.status, ""];
   return h("section", { class: "ws-strip", "aria-label": "Tie-out" },
-    h("div", { class: "ws-state" }, badge(label, tone)), // (a narrow screen's bar has no room for it)
+    h("div", { class: "ws-state" }, h("span", { class: "ws-state-title" }, `${sideName("left")} ↔ ${sideName("right")}`), badge(label, tone)), // (a narrow screen's bar has no room for them)
     rows,
     h("div", { class: "ws-progress-row" },
       h("div", { class: "ws-progress", role: "progressbar", "aria-valuemin": 0, "aria-valuemax": total, "aria-valuenow": c.explained, "aria-label": "Items explained" },
@@ -209,9 +212,9 @@ function itemsTable() {
   const node = evidenceTable({
     head: [["Source"], ["Date"], ["Reference"], ["Description"], ["Amount", "num"], ["Status"]],
     rows: it.rows,
-    idOf: keyOf,
+    idOf,
     opened: W.open,
-    pick: locked() ? null : { cell: pickBox, head: allBox(it.rows) },
+    pick: locked() ? null : { cell: pickBox, head: allBox(it.rows.filter((r) => r.key)) },
     evidence: rowEvidence,
     cells: (r) => [
       ["Source", `${sideName(r.side)} · ${r.row}`, "ws-src"],
@@ -279,7 +282,7 @@ function rowEvidence(r) {
       ["Conclusion", r.disposition ? `${SHORT[r.disposition]}: ${r.disposition_note} — ${r.disposed_by || "someone"}, ${when(r.disposed_at)}` : "None yet"],
       ["Before that", history.length ? h("ol", { class: "ws-history" }, history.map((x) => h("li", null, `${x.disposition ? SHORT[x.disposition] : "Cleared"}${x.note ? `: ${x.note}` : ""} — ${x.by || "someone"}, ${when(x.at)}`))) : null],
     ]),
-    locked() ? null : button([icon("chat"), "Ask about this row"], () => { W.picked = new Map([[keyOf(r), r]]); syncBoxes(); picksChanged(); ask("What explains this row?"); }, "btn ghost small"));
+    locked() || !r.key ? null : button([icon("chat"), "Ask about this row"], () => { W.picked = new Map([[keyOf(r), r]]); syncBoxes(); picksChanged(); ask("What explains this row?"); }, "btn ghost small"));
 }
 
 function matchEvidence(x) {
@@ -297,6 +300,7 @@ function matchEvidence(x) {
 // ---------------------------------------------------------------------------- picking and acting
 
 function pickBox(r) {
+  if (!r.key) return null;
   const box = h("input", { type: "checkbox", "aria-label": `Choose ${sideName(r.side)} row ${r.row}`, checked: W.picked.has(keyOf(r)),
     onchange: (e) => { e.target.checked ? W.picked.set(keyOf(r), r) : W.picked.delete(keyOf(r)); picksChanged(); } });
   W.boxes.set(keyOf(r), box);
@@ -321,7 +325,7 @@ function syncBoxes() {
 // The picks changed: redraw the action bar and the page's "all" box only (focus and typing survive).
 function picksChanged(announce = true) {
   if (!W) return;
-  const rows = W.pageRows || [];
+  const rows = (W.pageRows || []).filter((r) => r.key);
   if (W.allBox) W.allBox.checked = rows.length > 0 && rows.every((r) => W.picked.has(keyOf(r)));
   W.actions?.replaceChildren(...(locked() ? [] : [actionBar()].filter(Boolean)));
   if (announce) announceSelection();
