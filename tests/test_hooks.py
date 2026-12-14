@@ -12,13 +12,13 @@ from typing import Any
 
 import pytest
 
-from rein.config import HookConfig
-from rein.core import events as E
-from rein.core.hooks import HookManager
-from rein.core.messages import blocks
-from rein.llm.fake import text, tool
-from rein.tools.base import Tool, ToolResult
-from rein.tools.fs import (
+from bosun.config import HookConfig
+from bosun.core import events as E
+from bosun.core.hooks import HookManager
+from bosun.core.messages import blocks
+from bosun.llm.fake import text, tool
+from bosun.tools.base import Tool, ToolResult
+from bosun.tools.fs import (
     GlobInput,
 )
 
@@ -117,8 +117,8 @@ async def test_subagents_run_the_users_tool_policy_hooks(make_runtime: Any, proj
 
 
 def test_hook_payload_is_ascii(tmp_path: Path) -> None:
-    from rein.config import HookConfig
-    from rein.core.hooks import HookManager
+    from bosun.config import HookConfig
+    from bosun.core.hooks import HookManager
 
     script = tmp_path / "hook.py"
     script.write_text(
@@ -134,7 +134,7 @@ def test_hook_payload_is_ascii(tmp_path: Path) -> None:
 
 
 async def test_post_tool_use_feedback_reaches_multi_block_results(make_runtime: Any) -> None:
-    from rein.core.hooks import HookResult
+    from bosun.core.hooks import HookResult
 
     class Blocks(Tool):
         name, description, read_only = "blocks", "test", True
@@ -153,7 +153,7 @@ async def test_post_tool_use_feedback_reaches_multi_block_results(make_runtime: 
 
 
 async def test_session_start_hooks_run_once(make_runtime: Any) -> None:
-    from rein.core.hooks import HookResult
+    from bosun.core.hooks import HookResult
 
     rt = await make_runtime([[text("a")], [text("b")]])
     agent = rt.agent_for(rt.new_session())

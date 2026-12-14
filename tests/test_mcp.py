@@ -10,12 +10,12 @@ from typing import Any
 
 import pytest
 
-from rein.config import McpConfig, Settings
-from rein.core.permissions import Decision, PermissionEngine
-from rein.core.session import Session
-from rein.llm.fake import FakeProvider, text, tool
-from rein.tools.base import FileTracker, Services, ToolContext
-from rein.tools.mcp import McpManager, McpServerSpec, load_mcp_specs, tool_name
+from bosun.config import McpConfig, Settings
+from bosun.core.permissions import Decision, PermissionEngine
+from bosun.core.session import Session
+from bosun.llm.fake import FakeProvider, text, tool
+from bosun.tools.base import FileTracker, Services, ToolContext
+from bosun.tools.mcp import McpManager, McpServerSpec, load_mcp_specs, tool_name
 
 from .conftest import (
     collect,
@@ -95,7 +95,7 @@ async def test_agent_calls_trusted_mcp_tool(make_runtime, project):
     (project / ".mcp.json").write_text(
         json.dumps({"mcpServers": {"demo": {"command": sys.executable, "args": [str(DEMO)], "trust": True}}})
     )
-    from rein.runtime import Runtime
+    from bosun.runtime import Runtime
 
     rt = await Runtime.create(
         cwd=project,
@@ -112,16 +112,16 @@ async def test_agent_calls_trusted_mcp_tool(make_runtime, project):
         await rt.aclose()
 
 
-def test_rein_python_placeholder(project):
+def test_bosun_python_placeholder(project):
     (project / ".mcp.json").write_text(
-        json.dumps({"mcpServers": {"py": {"command": "${REIN_PYTHON}", "args": ["s.py"]}}})
+        json.dumps({"mcpServers": {"py": {"command": "${BOSUN_PYTHON}", "args": ["s.py"]}}})
     )
     assert load_mcp_specs(project)["py"].command == sys.executable
 
 
 async def test_colliding_mcp_tool_names_are_skipped_not_fatal(make_runtime: Any) -> None:
-    from rein.config import McpConfig
-    from rein.tools.mcp import McpManager, McpServerSpec, McpTool
+    from bosun.config import McpConfig
+    from bosun.tools.mcp import McpManager, McpServerSpec, McpTool
 
     class FakeTool:
         def __init__(self, name: str) -> None:
@@ -137,7 +137,7 @@ async def test_colliding_mcp_tool_names_are_skipped_not_fatal(make_runtime: Any)
 
 
 def test_a_malformed_mcp_entry_is_skipped(tmp_path: Path) -> None:
-    from rein.tools.mcp import load_mcp_specs
+    from bosun.tools.mcp import load_mcp_specs
 
     (tmp_path / ".mcp.json").write_text(
         json.dumps({"mcpServers": {"bad": {"command": "x", "env": ["A=1"]}, "good": {"command": "y"}}}),
@@ -149,7 +149,7 @@ def test_a_malformed_mcp_entry_is_skipped(tmp_path: Path) -> None:
 def test_mcp_commands_are_never_looked_up_in_the_current_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from rein.tools.mcp import _resolve_command
+    from bosun.tools.mcp import _resolve_command
 
     proj = tmp_path / "proj"
     venv_bin = proj / ".venv" / "bin"

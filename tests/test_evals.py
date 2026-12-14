@@ -11,11 +11,11 @@ from typing import Any
 
 import pytest
 
-from rein.cli import main
-from rein.llm.base import ModelRequest, StreamEvent
-from rein.llm.fake import FakeProvider, FakeTurn, text, tool
-from rein.packs import Pack, load_pack, resolve_pack
-from rein.packs.evals import LoadedScenario, Scenario, _invariants, load_scenarios, run_scenario
+from bosun.cli import main
+from bosun.llm.base import ModelRequest, StreamEvent
+from bosun.llm.fake import FakeProvider, FakeTurn, text, tool
+from bosun.packs import Pack, load_pack, resolve_pack
+from bosun.packs.evals import LoadedScenario, Scenario, _invariants, load_scenarios, run_scenario
 
 from .conftest import POSIX, builtin_packs
 
@@ -151,7 +151,7 @@ async def test_a_failing_setup_command_is_reported_and_nothing_runs(tmp_path: Pa
 async def test_a_command_is_stopped_with_its_background_children(tmp_path: Path) -> None:
     import time
 
-    from rein.packs.evals import _sh
+    from bosun.packs.evals import _sh
 
     # A child that keeps the output pipe open can't hang the run past the timeout...
     t0 = time.monotonic()
@@ -165,9 +165,9 @@ async def test_a_command_is_stopped_with_its_background_children(tmp_path: Path)
 
 
 def test_the_invariants_see_every_audit_row_of_a_long_run() -> None:
-    from rein.core.audit import AuditLog
-    from rein.packs.evals import _audit_rows
-    from rein.storage.db import Database
+    from bosun.core.audit import AuditLog
+    from bosun.packs.evals import _audit_rows
+    from bosun.storage.db import Database
 
     audit = AuditLog(Database(":memory:"), "/p")
     for i in range(2345):  # more than two pages
@@ -271,7 +271,7 @@ def test_the_scenario_model_is_strict_about_unknown_keys() -> None:
 # ---------------------------------------------------------------------------- the command
 
 
-def test_rein_eval_lists_runs_and_reports(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_bosun_eval_lists_runs_and_reports(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["eval", "software", "--list"]) == 0
     listed = capsys.readouterr().out
     assert "software/fix-failing-test" in listed and "[task, verification]" in listed
@@ -287,10 +287,10 @@ def test_rein_eval_lists_runs_and_reports(tmp_path: Path, capsys: pytest.Capture
     assert data["results"][0]["passed"] is True and data["results"][0]["cost_usd"] == 0.0
 
 
-def test_rein_eval_exits_nonzero_when_a_scenario_fails(
-    rein_home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+def test_bosun_eval_exits_nonzero_when_a_scenario_fails(
+    bosun_home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    d = rein_home / "packs" / "flaky"
+    d = bosun_home / "packs" / "flaky"
     (d / "evals").mkdir(parents=True)
     (d / "pack.toml").write_text('name = "flaky"\ntitle = "Flaky"\n')
     (d / "evals" / "wrong.toml").write_text(
@@ -321,7 +321,7 @@ def test_model_saw_cannot_pass_on_the_scenarios_own_words() -> None:
 
 @POSIX
 async def test_a_probe_without_its_host_label_fails_the_host_processes_scenario() -> None:
-    from rein.tools import ops
+    from bosun.tools import ops
 
     sc = _scenario("ops", "host-processes-sandboxed")
     original = ops.HOST_PROCESSES

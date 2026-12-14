@@ -12,10 +12,10 @@ from typing import Any
 
 import pytest
 
-from rein import textio
-from rein.config import Settings
-from rein.core.permissions import Decision, PermissionEngine
-from rein.tools.shell import (
+from bosun import textio
+from bosun.config import Settings
+from bosun.core.permissions import Decision, PermissionEngine
+from bosun.tools.shell import (
     Bash,
     BashInput,
     find_bash,
@@ -88,7 +88,7 @@ async def test_large_output_is_spilled_to_disk(tmp_path):
     ctx, bash = tool_ctx(tmp_path), Bash()
     r = await bash.run(BashInput(command="python3 -c \"print('x' * 200000)\""), ctx)
     assert "bytes of output omitted" in r.content
-    log = next((tmp_path / ".rein" / "outputs").glob("bash-*.log"))
+    log = next((tmp_path / ".bosun" / "outputs").glob("bash-*.log"))
     assert log.stat().st_size > 200_000
     assert len(r.content) < 40_000
 
@@ -126,13 +126,13 @@ async def test_cwd_survives_explicit_exit_and_keeps_the_status(tmp_path: Path) -
 
 
 def test_wrap_command_records_cwd_in_a_trap() -> None:
-    script = wrap_command("echo hi", r"C:\Temp\rein-cwd-1")
-    assert "trap __rein_exit EXIT" in script and "C:/Temp/rein-cwd-1" in script
+    script = wrap_command("echo hi", r"C:\Temp\bosun-cwd-1")
+    assert "trap __bosun_exit EXIT" in script and "C:/Temp/bosun-cwd-1" in script
     assert script.rstrip().endswith("echo hi")
 
 
 def test_git_bash_is_found_and_wsl_launcher_is_not(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import rein.tools.shell as shell
+    import bosun.tools.shell as shell
 
     bash = tmp_path / "Git" / "bin" / "bash.exe"
     bash.parent.mkdir(parents=True)
@@ -151,7 +151,7 @@ def test_git_bash_is_found_and_wsl_launcher_is_not(tmp_path: Path, monkeypatch: 
 
 
 async def test_missing_bash_is_a_clear_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import rein.tools.shell as shell
+    import bosun.tools.shell as shell
 
     monkeypatch.setattr(shell, "find_bash", lambda configured=None, root=None: None)
     r = await Bash().run(BashInput(command="ls"), tool_ctx(tmp_path))
@@ -186,7 +186,7 @@ async def test_background_children_die_with_the_command(tmp_path: Path) -> None:
 def test_which_skips_relative_path_entries_and_the_project(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from rein.procutil import which
+    from bosun.procutil import which
 
     proj, bindir = tmp_path / "proj", tmp_path / "bin"
     exe = "tool.cmd" if os.name == "nt" else "tool"  # (Windows runs only names with a PATHEXT extension)
@@ -203,7 +203,7 @@ def test_which_skips_relative_path_entries_and_the_project(
 
 @POSIX
 def test_the_bash_tool_never_runs_zsh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from rein.tools import shell
+    from bosun.tools import shell
 
     zsh = tmp_path / "bin" / "zsh"
     zsh.parent.mkdir()
@@ -285,7 +285,7 @@ async def test_a_second_interrupt_still_kills_the_whole_group(tmp_path: Path) ->
 
 @POSIX
 async def test_an_unwritable_output_log_doesnt_stop_the_command(tmp_path: Path) -> None:
-    (tmp_path / ".rein").write_text("not a directory\n")  # where the full log would go
+    (tmp_path / ".bosun").write_text("not a directory\n")  # where the full log would go
     marker = tmp_path / "finished"
     r = await Bash().run(BashInput(command=f"seq 1 20000; touch {marker}; echo done"), tool_ctx(tmp_path))
     assert marker.exists() and not r.is_error
@@ -297,7 +297,7 @@ async def test_script_file_mode_runs_the_command_unchanged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Windows passes the script through a file (Git Bash's command-line parser would turn \\\\ into \\)."""
-    from rein.tools import shell
+    from bosun.tools import shell
 
     monkeypatch.setattr(shell, "SCRIPT_FILE", True)
     temp = tmp_path / "tmp"
@@ -312,7 +312,7 @@ async def test_script_file_mode_runs_the_command_unchanged(
 
 @POSIX
 def test_bash_is_never_taken_from_the_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from rein.tools.shell import find_bash
+    from bosun.tools.shell import find_bash
 
     root = tmp_path / "proj"
     (root / "bin").mkdir(parents=True)
@@ -334,7 +334,7 @@ def test_bash_is_never_taken_from_the_workspace(tmp_path: Path, monkeypatch: pyt
 async def test_read_only_command_gets_no_credentials_approved_one_keeps_them(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from rein.tools.shell import find_bash
+    from bosun.tools.shell import find_bash
 
     if find_bash(None, project) is None:
         pytest.skip("bash not available")
@@ -343,7 +343,7 @@ async def test_read_only_command_gets_no_credentials_approved_one_keeps_them(
     s = Settings()
     eng = PermissionEngine(s, project, persist=False)
     ctx = tool_ctx(project, s, engine=eng)
-    from rein.core.permissions import PermissionCheck
+    from bosun.core.permissions import PermissionCheck
 
     real = Bash.permission
     # No command that prints the environment is classified read-only; pretend this one were (a
@@ -370,7 +370,7 @@ async def test_read_only_commands_run_git_offline(tmp_path: Path, monkeypatch: p
     """A command that runs without approval gets git settings that keep it local: no transport (whatever
     the repository's config says), no lazy fetch, no LFS download, no credential prompt. An approved
     command runs with the user's own settings."""
-    from rein.tools import shell
+    from bosun.tools import shell
 
     seen: list[dict[str, str]] = []
     real = asyncio.create_subprocess_exec

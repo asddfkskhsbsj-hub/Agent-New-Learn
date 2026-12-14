@@ -1,4 +1,4 @@
-"""rein web's views and settings: projects, packs, files, changes, usage, memory, sub-agents, audit."""
+"""bosun web's views and settings: projects, packs, files, changes, usage, memory, sub-agents, audit."""
 
 from __future__ import annotations
 
@@ -10,15 +10,15 @@ from typing import Any
 
 import pytest
 
-from rein import projects
-from rein.config import persist_allow_rule
-from rein.core.session import SessionNotFound
-from rein.llm.base import TokenUsage
-from rein.llm.fake import FakeProvider, text, tool
-from rein.runtime import Runtime
-from rein.web import panels
-from rein.web.controller import WebController
-from rein.web.workbench import Workbench
+from bosun import projects
+from bosun.config import persist_allow_rule
+from bosun.core.session import SessionNotFound
+from bosun.llm.base import TokenUsage
+from bosun.llm.fake import FakeProvider, text, tool
+from bosun.runtime import Runtime
+from bosun.web import panels
+from bosun.web.controller import WebController
+from bosun.web.workbench import Workbench
 
 from .conftest import (
     collect,
@@ -102,7 +102,7 @@ async def test_file_reads_refuse_secrets_binaries_and_paths_outside(
 
 
 async def test_settings_show_masked_keys_rules_packs_and_save_instructions(
-    bench: Any, project: Path, rein_home: Path, monkeypatch: pytest.MonkeyPatch
+    bench: Any, project: Path, bosun_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-1234567890abcdef")
     s = panels.settings(bench.active)
@@ -111,9 +111,9 @@ async def test_settings_show_masked_keys_rules_packs_and_save_instructions(
     assert {p["name"] for p in s["packs"]["available"]} >= {"ops", "finance", "healthcare"}
     assert s["instructions"]["personal"] == ""
     assert panels.save_instructions("Answer in French.")["saved"]
-    assert (rein_home / "AGENTS.md").read_text() == "Answer in French.\n"
+    assert (bosun_home / "AGENTS.md").read_text() == "Answer in French.\n"
     assert "Answer in French." in bench.active.rt.system_prompt("claude-opus-5-5")[1]["text"]  # new chats
-    assert not panels.save_instructions("   ")["saved"] and not (rein_home / "AGENTS.md").exists()
+    assert not panels.save_instructions("   ")["saved"] and not (bosun_home / "AGENTS.md").exists()
     with pytest.raises(ValueError):
         panels.save_instructions("x" * (panels.MAX_INSTRUCTIONS + 1))
 
@@ -206,7 +206,7 @@ async def test_changes_and_artifacts_come_from_what_the_agent_did(project: Path)
         items = {a["path"]: a for a in panels.artifacts(ctl)["items"]}
         assert items["calc.py"]["origin"] == "agent" and items["NOTES.md"]["kind"] == "file"
         assert any(
-            a["kind"] == "report" and a["path"].startswith(".rein/incidents/INC-") for a in items.values()
+            a["kind"] == "report" and a["path"].startswith(".bosun/incidents/INC-") for a in items.values()
         )
         assert panels.incident(ctl)["incident"]["status"] == "resolved"
         audit = panels.audit(ctl)["items"]
@@ -293,7 +293,7 @@ async def test_projects_switch_rebuild_on_pack_change_and_need_confirmation_to_t
 
 
 async def test_project_routes_over_http(project: Path, tmp_path: Path) -> None:
-    from rein.web.server import WebServer
+    from bosun.web.server import WebServer
 
     async def factory(path: Path, pack: str | None = None) -> Runtime:
         over = {"pack": pack} if pack else None
@@ -355,30 +355,30 @@ def _link(link: Path, target: Path) -> None:
 async def test_artifacts_ignore_links_out_of_the_project(
     make_runtime: Any, project: Path, tmp_path: Path
 ) -> None:
-    from rein.web import panels
-    from rein.web.controller import WebController
+    from bosun.web import panels
+    from bosun.web.controller import WebController
 
-    (project / ".rein" / "outputs").mkdir(parents=True)
-    (project / ".rein" / "outputs" / "ok.md").write_text("fine\n")
+    (project / ".bosun" / "outputs").mkdir(parents=True)
+    (project / ".bosun" / "outputs" / "ok.md").write_text("fine\n")
     (tmp_path / "elsewhere.md").write_text("x\n")
-    _link(project / ".rein" / "outputs" / "away.md", tmp_path / "elsewhere.md")
+    _link(project / ".bosun" / "outputs" / "away.md", tmp_path / "elsewhere.md")
     rt = await make_runtime()
     ctl = WebController(rt, None)
     try:
         paths = [a["path"] for a in panels.artifacts(ctl)["items"]]
     finally:
         await ctl.aclose()
-    assert paths == [".rein/outputs/ok.md"]
+    assert paths == [".bosun/outputs/ok.md"]
 
 
 async def test_revoking_trust_fails_closed(
     bench: Any, project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from rein import trust
-    from rein.config import ConfigError
+    from bosun import trust
+    from bosun.config import ConfigError
 
     monkeypatch.setattr(trust, "is_trusted", trust.real_is_trusted)
-    d = project / ".rein" / "packs" / "team"
+    d = project / ".bosun" / "packs" / "team"
     d.mkdir(parents=True)
     (d / "pack.toml").write_text('name = "team"\ntitle = "Team"\n')
     await bench.set_trust(True)
@@ -393,7 +393,7 @@ async def test_revoking_trust_fails_closed(
 
 
 async def test_a_failed_pack_change_changes_nothing(bench: Any, project: Path) -> None:
-    from rein import projects
+    from bosun import projects
 
     async def broken(path: Path, pack: str | None = None) -> Any:
         raise RuntimeError("cannot build")
@@ -434,15 +434,15 @@ async def test_removing_a_project_closes_its_runtime(bench: Any, project: Path, 
     assert opened not in bench.owned and str(other.resolve()) not in bench.controllers
 
 
-def test_a_malformed_registry_is_kept_and_bad_fields_tolerated(rein_home: Path, tmp_path: Path) -> None:
-    from rein import projects
+def test_a_malformed_registry_is_kept_and_bad_fields_tolerated(bosun_home: Path, tmp_path: Path) -> None:
+    from bosun import projects
 
     folder = tmp_path / "f"
     folder.mkdir()
     f = projects.registry_file()
     f.parent.mkdir(parents=True, exist_ok=True)
     f.write_text('{"projects": [{"path": "/x", "added": "yesterday", "opened": null}]}')
-    assert projects.load()[0].added == 0.0  # a bad number doesn't stop rein from starting
+    assert projects.load()[0].added == 0.0  # a bad number doesn't stop bosun from starting
     f.write_text('{"projects": [{"path": "/kept"')  # truncated
     projects.register(folder)
     backups = list(f.parent.glob("projects.json.bad-*"))
@@ -453,9 +453,9 @@ def test_a_malformed_registry_is_kept_and_bad_fields_tolerated(rein_home: Path, 
 async def test_revoking_a_grant_keeps_the_same_rule_from_config(
     make_runtime: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from rein.core.permissions import Rule
-    from rein.web import panels
-    from rein.web.controller import WebController
+    from bosun.core.permissions import Rule
+    from bosun.web import panels
+    from bosun.web.controller import WebController
 
     rt = await make_runtime(overrides={"permissions": {"allow": ["bash(make:*)"]}})
     rt.permissions.allow.append(Rule.parse("bash(make:*)"))  # the same rule, granted with Always allow
@@ -497,20 +497,20 @@ async def test_a_reconciliation_is_an_artifact_and_survives_a_reload(project: Pa
 
 
 def test_only_a_report_in_its_folder_is_shown_as_a_reconciliation(project: Path) -> None:
-    from rein.tools.reconcile import saved_display
+    from bosun.tools.reconcile import saved_display
 
-    reports = project / ".rein" / "reconciliations"
+    reports = project / ".bosun" / "reconciliations"
     reports.mkdir(parents=True)
     (reports / "other.json").write_text('{"schema": "something/1"}')
     (reports / "broken.json").write_text("{")
-    (project / "outside.json").write_text('{"schema": "rein.reconciliation/1"}')
-    assert saved_display(project, ".rein/reconciliations/other.json") is None
-    assert saved_display(project, ".rein/reconciliations/broken.json") is None
-    assert saved_display(project, ".rein/reconciliations/../../outside.json") is None
+    (project / "outside.json").write_text('{"schema": "bosun.reconciliation/1"}')
+    assert saved_display(project, ".bosun/reconciliations/other.json") is None
+    assert saved_display(project, ".bosun/reconciliations/broken.json") is None
+    assert saved_display(project, ".bosun/reconciliations/../../outside.json") is None
     assert saved_display(project, "outside.json") is None
     big = reports / "big.json"
-    big.write_text('{"schema": "rein.reconciliation/1", "pad": "' + "x" * (8 << 20) + '"}')
-    assert saved_display(project, ".rein/reconciliations/big.json") is None  # not parsed on the event loop
+    big.write_text('{"schema": "bosun.reconciliation/1", "pad": "' + "x" * (8 << 20) + '"}')
+    assert saved_display(project, ".bosun/reconciliations/big.json") is None  # not parsed on the event loop
 
 
 async def test_redaction_counts_and_where_the_model_runs(project: Path) -> None:
@@ -593,7 +593,7 @@ async def test_a_match_by_hand_is_audited_as_yours_and_its_reason_redacted(proje
         assert out["display"]["status"] == "differences" and out["display"]["counts"]["by_rule"] == {
             "manual": 1
         }
-        assert "4111" not in json.dumps(out["decision"])  # the reason is redacted like anything rein saves
+        assert "4111" not in json.dumps(out["decision"])  # the reason is redacted like anything bosun saves
         audit = panels.audit(ctl)["items"][0]
         assert audit["tool"] == "reconcile" and audit["decision"] == "by_user"
         assert audit["label"] == "manual match [2] = [2]"

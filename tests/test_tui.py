@@ -1,4 +1,4 @@
-"""End-to-end TUI test: the real `rein` binary in a pseudo-terminal, rendered by a VT100 emulator."""
+"""End-to-end TUI test: the real `bosun` binary in a pseudo-terminal, rendered by a VT100 emulator."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ class Terminal:
 
 
 @pytest.fixture
-def term(tmp_path: Path, rein_home: Path):
+def term(tmp_path: Path, bosun_home: Path):
     proj = tmp_path / "proj"
     (proj / ".git").mkdir(parents=True)
     (proj / "notes.md").write_text("# Notes\n")
@@ -65,7 +65,7 @@ def term(tmp_path: Path, rein_home: Path):
                     "tools": [
                         {
                             "name": "bash",
-                            "input": {"command": "touch made-by-rein.txt", "description": "Create a file"},
+                            "input": {"command": "touch made-by-bosun.txt", "description": "Create a file"},
                         }
                     ]
                 },
@@ -75,12 +75,12 @@ def term(tmp_path: Path, rein_home: Path):
             ]
         )
     )
-    exe = shutil.which("rein") or str(Path(sys.executable).parent / "rein")
+    exe = shutil.which("bosun") or str(Path(sys.executable).parent / "bosun")
     env = {
         **os.environ,
-        "REIN_HOME": str(rein_home),
-        "REIN_FAKE_SCRIPT": str(script),
-        "REIN_FAKE_DELAY": "0.005",
+        "BOSUN_HOME": str(bosun_home),
+        "BOSUN_FAKE_SCRIPT": str(script),
+        "BOSUN_FAKE_DELAY": "0.005",
         "TERM": "xterm-256color",
         "COLUMNS": "110",
         "LINES": "48",
@@ -101,10 +101,10 @@ def test_interactive_session(term):
 
     t.send("create a file\r")
     screen = t.wait_for("don't ask again")
-    assert "Create a file" in screen and "touch made-by-rein.txt" in screen
+    assert "Create a file" in screen and "touch made-by-bosun.txt" in screen
     t.send("1")  # approve once
     t.wait_for("Created it.")
-    assert (proj / "made-by-rein.txt").exists()
+    assert (proj / "made-by-bosun.txt").exists()
 
     t.send("write a lot\r")
     t.wait_for("esc to interrupt")

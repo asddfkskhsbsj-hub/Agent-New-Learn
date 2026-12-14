@@ -3,13 +3,13 @@ requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
 [project]
-name = "rein-agent"
+name = "bosun-agent"
 version = "0.1.0"
 description = "A compact LLM agent harness for Claude, OpenAI, Gemini, DeepSeek and OpenAI-compatible models: streaming TUI, tools, MCP, RAG, SQL, long-term memory and context management."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-authors = [{ name = "rein contributors" }]
+authors = [{ name = "bosun contributors" }]
 keywords = ["agent", "llm", "claude", "anthropic", "openai", "gemini", "deepseek", "mcp", "rag", "tui"]
 classifiers = [
   "Programming Language :: Python :: 3",
@@ -34,18 +34,18 @@ dependencies = [
 pdf = ["pypdf>=5"]
 local-embeddings = ["fastembed>=0.5"]
 ann = ["usearch>=2.26,<3"]  # rag.vector_index = "ann": an HNSW vector index
-all = ["rein-agent[pdf,local-embeddings,ann]"]
+all = ["bosun-agent[pdf,local-embeddings,ann]"]
 dev = [
   "pytest>=8", "pytest-asyncio>=0.24", "pexpect>=4.9", "pyte>=0.8", "ruff>=0.6", "mypy>=1.10",
   "usearch>=2.26,<3",  # (so the ann vector index is tested)
 ]
-browser = ["playwright==1.65.3"]  # tests/test_web_browser.py (REIN_BROWSER_TESTS=1); then `playwright install chromium`
+browser = ["playwright==1.65.3"]  # tests/test_web_browser.py (BOSUN_BROWSER_TESTS=1); then `playwright install chromium`
 
 [project.scripts]
-rein = "rein.cli:main"
+bosun = "bosun.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/rein"]
+packages = ["src/bosun"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -59,7 +59,7 @@ python_version = "3.11"
 check_untyped_defs = true
 ignore_missing_imports = true
 warn_unused_ignores = false
-files = ["src/rein"]
+files = ["src/bosun"]
 
 [tool.ruff]
 line-length = 110

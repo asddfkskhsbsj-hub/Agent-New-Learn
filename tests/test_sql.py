@@ -8,9 +8,9 @@ from typing import Any
 
 import pytest
 
-from rein.config import Settings, SqlConnection
-from rein.core.permissions import Decision, PermissionEngine
-from rein.tools.sql import SqlManager, SqlQuery, SqlQueryInput, SqlSchema, SqlSchemaInput, classify_sql
+from bosun.config import Settings, SqlConnection
+from bosun.core.permissions import Decision, PermissionEngine
+from bosun.tools.sql import SqlManager, SqlQuery, SqlQueryInput, SqlSchema, SqlSchemaInput, classify_sql
 
 from .conftest import (
     tool_ctx,
@@ -131,8 +131,8 @@ def test_sql_writes_never_run_in_parallel():
 
 
 def test_readonly_sqlite_path_with_special_characters(tmp_path: Path) -> None:
-    from rein.config import SqlConnection
-    from rein.tools.sql import SqlManager
+    from bosun.config import SqlConnection
+    from bosun.tools.sql import SqlManager
 
     db = tmp_path / "data #1 100%.db"
     con = sqlite3.connect(db)
@@ -148,7 +148,7 @@ def test_readonly_sqlite_path_with_special_characters(tmp_path: Path) -> None:
 
 
 def test_reads_ask_on_backends_without_database_enforced_read_only(tmp_path: Path) -> None:
-    from rein.tools.sql import SqlManager, SqlQuery, SqlQueryInput
+    from bosun.tools.sql import SqlManager, SqlQuery, SqlQueryInput
 
     s = Settings()
     eng = PermissionEngine(s, tmp_path, persist=False)
@@ -186,8 +186,8 @@ def _sqlite_with_view(tmp_path: Path) -> Path:
 def test_schema_samples_views_only_where_reads_are_database_enforced(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from rein.tools import sql as sqlmod
-    from rein.tools.sql import SqlManager
+    from bosun.tools import sql as sqlmod
+    from bosun.tools.sql import SqlManager
 
     db = _sqlite_with_view(tmp_path)
     mgr = SqlManager({"x": SqlConnection(url=f"sqlite:///{db}")}, tmp_path)
@@ -210,7 +210,7 @@ def test_schema_samples_views_only_where_reads_are_database_enforced(
 
 
 def test_only_backends_that_enforce_read_only_count_as_such() -> None:
-    from rein.tools.sql import read_only_enforced
+    from bosun.tools.sql import read_only_enforced
 
     for b in ("sqlite", "postgresql", "mysql", "mariadb"):
         assert read_only_enforced(b)

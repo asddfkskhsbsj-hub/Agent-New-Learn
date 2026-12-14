@@ -6,8 +6,8 @@ import io
 
 from rich.console import Console
 
-from rein.ui.mdstream import MarkdownStream
-from rein.ui.theme import THEME
+from bosun.ui.mdstream import MarkdownStream
+from bosun.ui.theme import THEME
 
 DOC = (
     "Intro paragraph with **bold**.\n\n"
@@ -69,7 +69,7 @@ def test_only_a_bare_fence_at_least_as_long_closes_it() -> None:
 
 
 def test_fence_after_follows_commonmark() -> None:
-    from rein.ui.mdstream import fence_after
+    from bosun.ui.mdstream import fence_after
 
     assert fence_after(None, "```python") == "```"
     assert fence_after(None, "  ~~~~ text") == "~~~~"

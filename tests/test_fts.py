@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import time
 
-from rein.storage.db import Database
-from rein.storage.fts import index_text, match_query, terms
+from bosun.storage.db import Database
+from bosun.storage.fts import index_text, match_query, terms
 
 
 def test_cjk_runs_are_indexed_as_overlapping_pieces_and_other_text_is_kept() -> None:

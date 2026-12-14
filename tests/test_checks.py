@@ -10,11 +10,11 @@ from typing import Any
 
 import pytest
 
-from rein.config import ConfigError, Settings, load_settings
-from rein.core.hooks import HookManager, HookResult
-from rein.core.permissions import Decision, PermissionEngine
-from rein.tools.checks import RunChecks, RunChecksInput, describe_checks, digest, project_checks
-from rein.tools.families import FAMILIES, tool_families
+from bosun.config import ConfigError, Settings, load_settings
+from bosun.core.hooks import HookManager, HookResult
+from bosun.core.permissions import Decision, PermissionEngine
+from bosun.tools.checks import RunChecks, RunChecksInput, describe_checks, digest, project_checks
+from bosun.tools.families import FAMILIES, tool_families
 
 from .conftest import POSIX, tool_ctx
 
@@ -101,19 +101,19 @@ def test_broken_or_huge_manifests_are_ignored(tmp_path: Path) -> None:
 
 
 def test_check_names_in_the_configuration_are_validated(tmp_path: Path) -> None:
-    (tmp_path / ".rein").mkdir()
-    (tmp_path / ".rein" / "config.toml").write_text('[checks]\n"Bad Name" = "x"\n')
+    (tmp_path / ".bosun").mkdir()
+    (tmp_path / ".bosun" / "config.toml").write_text('[checks]\n"Bad Name" = "x"\n')
     with pytest.raises(ConfigError, match="check name"):
         load_settings(tmp_path, trusted=True)
     with pytest.raises(ConfigError, match="empty command"):
         load_settings(tmp_path, {"checks": {"test": "  "}}, trusted=True, isolated=True)
 
 
-def test_isolated_settings_ignore_config_files_and_rein_variables(
-    tmp_path: Path, rein_home: Path, monkeypatch: pytest.MonkeyPatch
+def test_isolated_settings_ignore_config_files_and_bosun_variables(
+    tmp_path: Path, bosun_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (rein_home / "config.toml").write_text('[permissions]\nmode = "bypass"\nallow = ["bash"]\n')
-    monkeypatch.setenv("REIN_PERMISSION_MODE", "bypass")
+    (bosun_home / "config.toml").write_text('[permissions]\nmode = "bypass"\nallow = ["bash"]\n')
+    monkeypatch.setenv("BOSUN_PERMISSION_MODE", "bypass")
     assert load_settings(tmp_path, trusted=True).permissions.mode == "bypass"
     isolated = load_settings(tmp_path, {"pack": "ops"}, trusted=True, isolated=True)
     assert isolated.permissions.mode == "default" and isolated.permissions.allow == []
@@ -322,14 +322,14 @@ async def test_an_unknown_check_lists_the_available_ones(tmp_path: Path) -> None
     empty = tmp_path / "empty"
     empty.mkdir()
     res = await RunChecks().run(RunChecksInput(check="test"), tool_ctx(empty))
-    assert res.is_error and "no checks rein can detect" in str(res.content)
+    assert res.is_error and "no checks bosun can detect" in str(res.content)
 
 
 # ---------------------------------------------------------------------------- the structured view
 
 
 def _ran(output: str, code: int | None = 0, *, timed_out: bool = False) -> Any:
-    from rein.tools.shell import Execution
+    from bosun.tools.shell import Execution
 
     return Execution(output, code, timed_out, 300.0, 12.34, Path("."))
 
@@ -348,7 +348,7 @@ def _ran(output: str, code: int | None = 0, *, timed_out: bool = False) -> Any:
             "failed",
         ),
         (
-            "[... 9000 bytes of output omitted; full log: .rein/outputs/x.log ...]\nFAILED a\n",
+            "[... 9000 bytes of output omitted; full log: .bosun/outputs/x.log ...]\nFAILED a\n",
             1,
             False,
             "failed",
@@ -359,7 +359,7 @@ def _ran(output: str, code: int | None = 0, *, timed_out: bool = False) -> Any:
 def test_the_view_holds_the_same_values_as_the_text_the_model_got(
     output: str, code: int | None, timed_out: bool, status: str
 ) -> None:
-    from rein.tools.checks import CheckCommand, render
+    from bosun.tools.checks import CheckCommand, render
 
     res = render(
         CheckCommand("test", "pytest -q", "config"), "pytest -q -x", _ran(output, code, timed_out=timed_out)
@@ -379,6 +379,6 @@ def test_the_view_holds_the_same_values_as_the_text_the_model_got(
         assert len(shown["failures"]) == 25 and shown["failures_capped"]  # all the digest has, not 5
         assert shown["summary"] == ["40 failed"]
     if "omitted" in output:
-        assert shown["log"] is not None and ".rein/outputs/x.log" in shown["log"]
+        assert shown["log"] is not None and ".bosun/outputs/x.log" in shown["log"]
     if output.startswith("FAILED t.py::a"):
         assert shown["failures"] == ["FAILED t.py::a - boom"] and "\n\nmore\n\n" in shown["tail"]

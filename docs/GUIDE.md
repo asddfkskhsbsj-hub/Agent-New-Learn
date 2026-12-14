@@ -1,7 +1,7 @@
-# Using rein
+# Using bosun
 
-The full reference for using rein. The [README](../README.md) has the short version;
-[SECURITY.md](../SECURITY.md) the security model; [rein.example.toml](../rein.example.toml) every
+The full reference for using bosun. The [README](../README.md) has the short version;
+[SECURITY.md](../SECURITY.md) the security model; [bosun.example.toml](../bosun.example.toml) every
 configuration option.
 
 ## Contents
@@ -17,7 +17,7 @@ configuration option.
 - [Spend ceilings](#spend-ceilings)
 - [Configuration](#configuration)
 - [What the parts do](#what-the-parts-do)
-- [Embedding rein](#embedding-rein)
+- [Embedding bosun](#embedding-bosun)
 - [Platform notes and limits](#platform-notes-and-limits)
 
 ## Getting started
@@ -30,19 +30,19 @@ for semantic retrieval.
 pip install -e .                 # or: pipx install . / uv tool install .
 ```
 
-Store your key once instead of exporting it in every shell. `rein keys set` prompts without echoing and
-writes `~/.rein/.env` with mode 600 (or put `DEEPSEEK_API_KEY=...` in the project's `.env` yourself; see
+Store your key once instead of exporting it in every shell. `bosun keys set` prompts without echoing and
+writes `~/.bosun/.env` with mode 600 (or put `DEEPSEEK_API_KEY=...` in the project's `.env` yourself; see
 [`.env.example`](../.env.example)):
 
 ```bash
-rein keys set deepseek           # or: anthropic, openai, gemini, openrouter
+bosun keys set deepseek           # or: anthropic, openai, gemini, openrouter
 ```
 
 ```bash
-rein -m deepseek-flash           # interactive session; or set REIN_MODEL=deepseek-flash in .env
+bosun -m deepseek-flash           # interactive session; or set BOSUN_MODEL=deepseek-flash in .env
 ```
 
-`rein keys` shows which keys were found and where (masked). Without `-m`, rein uses `model.name` from the
+`bosun keys` shows which keys were found and where (masked). Without `-m`, bosun uses `model.name` from the
 configuration (default `claude-opus-5-5`).
 
 Optional extras: `pip install -e ".[pdf]"` (PDF reading/indexing), `".[local-embeddings]"`
@@ -51,13 +51,13 @@ Optional extras: `pip install -e ".[pdf]"` (PDF reading/indexing), `".[local-emb
 ### The bundled demo
 
 `examples/` is a ready-made project with a SQLite shop database, a small documentation corpus and a demo
-MCP server, all pre-configured in `examples/.rein/config.toml` and `examples/.mcp.json`:
+MCP server, all pre-configured in `examples/.bosun/config.toml` and `examples/.mcp.json`:
 
 ```bash
-cd examples && rein
+cd examples && bosun
 ```
 
-rein first asks whether to trust the project, because its `.rein/config.toml` and `.mcp.json` configure a SQL
+bosun first asks whether to trust the project, because its `.bosun/config.toml` and `.mcp.json` configure a SQL
 connection and start an MCP server (see [SECURITY.md](../SECURITY.md#repositories-you-just-cloned)). Then ask,
 for example:
 
@@ -65,7 +65,7 @@ for example:
 - *How does Ledgerly retry tax-provider calls, and what should on-call do when the dead-letter queue grows?
   Cite the docs.* (RAG with native citations)
 - *Count the words in this sentence with the demo MCP tool.* (MCP)
-- `/review` — a custom slash command defined in `examples/.rein/commands/review.md`
+- `/review` — a custom slash command defined in `examples/.bosun/commands/review.md`
 
 ## Models and providers
 
@@ -82,8 +82,8 @@ for example:
 For a tight budget, `deepseek-flash` (about $0.30 / $1.20 per million input / output tokens at peak hours,
 half off-peak), `gemini-3.5-flash-lite` or `gemini-2.5-flash-lite` (and Gemini's free tier), and
 `gpt-5.4-nano` are capable agent models at a small fraction of Opus prices. Prices in the built-in
-catalog are from each provider's documentation on 2026-11-21 and change often: `/model` and `rein
-doctor` show what rein assumes, and `[models."<id>"]` in the configuration corrects or adds entries. A
+catalog are from each provider's documentation on 2026-11-21 and change often: `/model` and `bosun
+doctor` show what bosun assumes, and `[models."<id>"]` in the configuration corrects or adds entries. A
 model without a known price is flagged and its cost reported as $0 rather than guessed.
 
 Background work (memory extraction, contextual retrieval) uses a small model from the **same provider**
@@ -143,31 +143,31 @@ Typing while the agent works is captured and pre-filled into your next prompt.
 | `/init` | Have the agent write or improve `AGENTS.md` for the project |
 | `/todos`, `/verbose`, `/doctor`, `/exit` | Task list, verbose tool output, diagnostics, quit |
 
-**Custom commands:** any `*.md` file in `.rein/commands/` or `~/.rein/commands/` becomes `/<name>`;
+**Custom commands:** any `*.md` file in `.bosun/commands/` or `~/.bosun/commands/` becomes `/<name>`;
 `$ARGUMENTS` is replaced with what you type after the command. An optional front-matter `description:` shows
 in `/help`.
 
 **Permission modes:** `default` asks before side effects; `accept-edits` applies file edits inside the project
-without asking (except edits to `.git/`, `.rein/` and `.mcp.json`, which can make programs run later and
+without asking (except edits to `.git/`, `.bosun/` and `.mcp.json`, which can make programs run later and
 always ask); `plan` allows read-only tools only, and the agent presents a plan via `exit_plan_mode` for you
 to approve (switching to accept-edits or default); `bypass` asks for nothing (deny rules still apply).
 
 ## Headless mode
 
 ```bash
-rein -p "summarize the architecture of this repo"
+bosun -p "summarize the architecture of this repo"
 ```
 
 ```bash
-git diff | rein -p "write a commit message for this diff" --output-format json
+git diff | bosun -p "write a commit message for this diff" --output-format json
 ```
 
 ```bash
-rein -p "run the tests and fix failures" --allow "bash(pytest:*)" --permission-mode accept-edits --max-turns 40
+bosun -p "run the tests and fix failures" --allow "bash(pytest:*)" --permission-mode accept-edits --max-turns 40
 ```
 
 `--output-format` is `text` (final answer), `json` (result, session id, stop reason, tool calls, cost,
-duration) or `stream-json` (every event as a JSON line). Piped stdin is attached to the prompt (rein waits up
+duration) or `stream-json` (every event as a JSON line). Piped stdin is attached to the prompt (bosun waits up
 to 3 s for its first byte, then reads to the end). Without an
 interactive approver, any call that would need approval is refused and reported to the model, so runs never
 hang. Exit code 0 means the turn ended normally. `--max-cost 2.50` stops the run once its model calls
@@ -176,10 +176,10 @@ have cost $2.50 (stop reason `spend_limit`, exit code 1), which suits CI and sch
 ## Web UI
 
 ```bash
-rein web                   # opens the same agent in your browser; --port N, --no-open, -c / -r ID, -m ...
+bosun web                   # opens the same agent in your browser; --port N, --no-open, -c / -r ID, -m ...
 ```
 
-![rein web with the ops pack: a finished investigation, folded tool calls, and the incident board in the activity panel](images/web-ops.png)
+![bosun web with the ops pack: a finished investigation, folded tool calls, and the incident board in the activity panel](images/web-ops.png)
 
 The page streams the reply as it is written, folds tool calls into one line per group ("Read 1 file, searched
 for 1 pattern"; click to see each call, its output or diff), and asks for approvals in a card in the thread:
@@ -203,9 +203,9 @@ an ops project opens on the incident board until you pick a tab.
 Around the chat is a small workbench, all of it local:
 
 - **Projects.** A project is a folder on this machine. The switcher at the top of the sidebar opens
-  another folder in the same `rein web`, and the open tabs follow it; a turn running in a project keeps
-  running when you switch away. The list lives in `~/.rein/projects.json`, with each project's pack.
-- **Artifacts** lists what rein produced here (postmortems, long outputs it saved, files it wrote or
+  another folder in the same `bosun web`, and the open tabs follow it; a turn running in a project keeps
+  running when you switch away. The list lives in `~/.bosun/projects.json`, with each project's pack.
+- **Artifacts** lists what bosun produced here (postmortems, long outputs it saved, files it wrote or
   edited), with a preview and **Attach to chat**. **Library** browses the project's files the same way;
   files that look like secrets are listed but never shown or attached.
 - **Plugins** shows the domain packs (switch the project's pack here), MCP servers and their tools, and
@@ -216,11 +216,11 @@ Around the chat is a small workbench, all of it local:
   transcript; the chat's own tool call links there too), the **audit** trail of this chat or project, and
   the **environment** (paths, model, pack, redaction, and the project's trust, which you can grant here).
 - **Settings** (Ctrl+,): appearance (theme, reply font, chat width), your personal instructions
-  (`~/.rein/AGENTS.md`), models and which API keys are present (masked; keys are set with `rein keys set`
+  (`~/.bosun/AGENTS.md`), models and which API keys are present (masked; keys are set with `bosun keys set`
   in a terminal), permissions (mode, the rules in force, and removing an "Always allow" you granted),
   usage and cost for 7, 30 or 90 days, and long-term memory (search, add, forget).
 
-There are no accounts or billing: rein is a local tool, and costs are computed from token usage and the
+There are no accounts or billing: bosun is a local tool, and costs are computed from token usage and the
 model catalog's prices.
 
 The server is the standard library's asyncio and the page plain HTML, CSS and JavaScript, with no build
@@ -228,7 +228,7 @@ step. The page is local: see [SECURITY.md](../SECURITY.md#the-web-ui) for how it
 
 ## Sessions and other subcommands
 
-Every conversation is persisted. `rein -c` continues the latest session in the project, `rein -r <id>`
+Every conversation is persisted. `bosun -c` continues the latest session in the project, `bosun -r <id>`
 resumes a specific one (a unique prefix or suffix of the id is enough), and `/resume` offers a picker. A
 resumed session keeps its model, effort and permission mode unless `-m`, `--effort` or `--permission-mode`
 is given on the command line. One session runs one turn at a time: a turn holds a lease on it (renewed while
@@ -237,25 +237,25 @@ refused while a turn runs there, and one whose copy has fallen behind is told to
 than overwrite newer messages or state.
 
 ```bash
-rein sessions              # recent sessions for this project
-rein index docs/ --force   # build or rebuild the knowledge index
-rein memory search "deploy"
-rein doctor                # keys per provider, model, ripgrep, DB, SQL/MCP connectivity, disabled betas
-rein keys                  # API keys found (masked) and where; `rein keys set|unset <provider>`
-rein trust                 # let this project's own config take effect (see Project trust)
-rein config                # effective merged configuration as JSON
+bosun sessions              # recent sessions for this project
+bosun index docs/ --force   # build or rebuild the knowledge index
+bosun memory search "deploy"
+bosun doctor                # keys per provider, model, ripgrep, DB, SQL/MCP connectivity, disabled betas
+bosun keys                  # API keys found (masked) and where; `bosun keys set|unset <provider>`
+bosun trust                 # let this project's own config take effect (see Project trust)
+bosun config                # effective merged configuration as JSON
 ```
 
 ## Domain packs
 
-A domain pack is a folder of plain files that makes rein good at one kind of work without changing its
+A domain pack is a folder of plain files that makes bosun good at one kind of work without changing its
 code: instructions added to the system prompt, the extra tools it needs, permission rules, what to redact
 before anything reaches the model, runbooks the agent can search, prompt templates (slash commands) and
 starter prompts.
 
 ```bash
-rein --pack ops            # this session; or `pack = "ops"` in a config file, or REIN_PACK=ops
-rein web --pack ops        # the same in the browser (each other project keeps its own pack)
+bosun --pack ops            # this session; or `pack = "ops"` in a config file, or BOSUN_PACK=ops
+bosun web --pack ops        # the same in the browser (each other project keeps its own pack)
 ```
 
 | Pack | For | Adds |
@@ -266,7 +266,7 @@ rein web --pack ops        # the same in the browser (each other project keeps i
 | `finance` | Reconciliations and variance analysis (not accounting, tax, audit or investment advice) | `reconcile`, `runbook` tools; redacts card numbers (brand prefix, length and Luhn checked), IBANs (mod-97), SSNs, secrets and account-number columns; withholds images; month-end and variance runbooks; `/reconcile`, `/variance` |
 | `healthcare` | Clinical data and notes on a local model (not HIPAA de-identification, not clinical advice) | Refuses a remote model unless you allow one; redacts SSNs, emails and phone numbers anywhere, labelled names, dates, street addresses, ZIP codes and ages over 89 in free text, record numbers and dates of birth after a label, and the record number, birth date, name and address columns of tables; withholds images; a de-identification runbook; `/deidentify` |
 
-Each pack ships scenarios that `rein eval` runs to show it does what this table says (see
+Each pack ships scenarios that `bosun eval` runs to show it does what this table says (see
 [Evaluating a pack](#evaluating-a-pack)).
 
 **The ops pack.** `probe` runs a fixed catalogue of read-only diagnostics (`overview`, `disk`, `memory`,
@@ -277,14 +277,14 @@ argument list with validated parameters and no shell, using the usual system too
 also for this machine (a local service can be an admin endpoint such as `kubectl proxy`, and its response goes
 to the model); `dns` and `tcp` checks ask unless they target this machine. Docker and Kubernetes probes ask
 when the configured daemon or cluster (`DOCKER_HOST`, the current Docker or kubectl context) is another
-machine, or when rein can't tell, and the prompt names it. `log_search` reads plain or gzipped logs from the
+machine, or when bosun can't tell, and the prompt names it. `log_search` reads plain or gzipped logs from the
 workspace or the pack's log directories, filters by pattern, level and time window, and clusters similar lines
 into signatures with counts and first/last timestamps, so 40,000 lines become the five errors that matter. The
 `incident` tool keeps a board for the chat: severity, hypotheses with their status, evidence that supports or
 refutes each (a finding about a hypothesis must say which: it is never counted as support by default; a
 hypothesis is confirmed only with evidence for it and none against it, and resolving needs that confirmed
 hypothesis and how the fix was verified), a timeline, and on resolution a blameless postmortem written to
-`.rein/incidents/` (`/incident export` in the terminal, a button in the web panel). The agent is told to open
+`.bosun/incidents/` (`/incident export` in the terminal, a button in the web panel). The agent is told to open
 an incident, check the runbooks, gather evidence before acting, propose the smallest reversible change with
 its rollback, and confirm the fix.
 
@@ -319,12 +319,12 @@ reviewed, never paired with another reference by amount. The tie-out per currenc
 unmatched left - unmatched right) is stated and checked. Columns are recognized by name (`date`, `posted`,
 `amount`, `debit`/`credit`, `reference`, `currency`, ...) or named in the call, with `date_format`,
 `decimal_separator`, `decimals` (rows without a currency), a period and a sign flip per file. The report is
-saved as JSON in `.rein/reconciliations/` and shown in the web UI, in the chat and in Artifacts, with each
+saved as JSON in `.bosun/reconciliations/` and shown in the web UI, in the chat and in Artifacts, with each
 match's rows.
 
 What the rules leave open, you can match by hand in the web UI: tick the unmatched rows on each side, and the
 bar under them shows the running difference; Match is enabled when the rows are in one currency and balance,
-and needs your reason. The decision is recorded in `.rein/reconciliations/decisions.jsonl` (which rows, the
+and needs your reason. The decision is recorded in `.bosun/reconciliations/decisions.jsonl` (which rows, the
 amount, your reason, when) and in the audit trail as yours, the report's tie-out and status are recomputed,
 and every later run of the same two files applies it again (before the rules), as long as its rows are still
 there as they were; one that no longer fits is reported, not forced. The model can't make such a decision.
@@ -333,12 +333,12 @@ list longer than 200 rows shows 200 at a time, with First, Previous, Next and La
 saved report can be reached; rows you tick stay ticked when you change pages.
 
 **The healthcare pack.** No pattern can tell that "Jane" in "Jane was admitted" is a patient, so this pack
-runs on this machine: rein refuses to start it, or to switch to a model, embedding service or reranker,
+runs on this machine: bosun refuses to start it, or to switch to a model, embedding service or reranker,
 whose address isn't this machine (`localhost`, `127.0.0.1`, `::1`). A private-network address could be anyone's
 machine, so it counts as remote until you name it. Use `--model ollama/<model>`, name a server on your network
 you trust with this data in `local_hosts`, or, if your agreement with a provider covers it, allow any provider,
-in your own `~/.rein/config.toml` (a project's config can't). Until you allow remote use, an MCP server reached
-by a URL that isn't allowed is not started (rein says so at start), and every call to another MCP server asks
+in your own `~/.bosun/config.toml` (a project's config can't). Until you allow remote use, an MCP server reached
+by a URL that isn't allowed is not started (bosun says so at start), and every call to another MCP server asks
 you, showing what it would send, even for a server marked `trust`. The web UI says, with each result, whether
 it stayed on this machine, went to a server you listed, or went elsewhere.
 
@@ -379,8 +379,8 @@ rule or classifier, approved once or always, denied by you or by a rule, blocked
 you interrupt it), with its label and input redacted value by value. `/audit` shows the session's trail in the
 terminal; the web panel shows a chat's or the whole project's.
 
-**Your own packs** go in `~/.rein/packs/<name>/` and override a built-in of the same name; a trusted
-project can ship packs in `.rein/packs/` (they never replace one of yours or a built-in). `pack.toml`:
+**Your own packs** go in `~/.bosun/packs/<name>/` and override a built-in of the same name; a trusted
+project can ship packs in `.bosun/packs/` (they never replace one of yours or a built-in). `pack.toml`:
 
 ```toml
 name = "payments"                       # lowercase, the folder name
@@ -405,19 +405,19 @@ file = "prompts/refund.md"              # $ARGUMENTS is replaced with what follo
 
 with `instructions.md` next to it and runbooks as Markdown files in `runbooks/` (optional front matter gives
 `title:` and `triggers:`; otherwise the first line is the title; symlinks are skipped). A project's own
-`.rein/runbooks/` are read once the project is trusted. A malformed or missing pack stops rein with the
+`.bosun/runbooks/` are read once the project is trusted. A malformed or missing pack stops bosun with the
 reason and how to choose another, rather than starting without its redaction and rules.
 
 ### Evaluating a pack
 
-A pack's claims are checked by scenarios in its `evals/` folder, which `rein eval` runs through the same
+A pack's claims are checked by scenarios in its `evals/` folder, which `bosun eval` runs through the same
 harness as a session: the same tools, permission engine, redactor, hooks and audit trail.
 
 ```bash
-rein eval                        # every scenario of every pack: scripted, no API key, a few seconds
-rein eval software -s fix-failing-test --keep    # one scenario; keep its workspace to inspect
-rein eval data --live -m claude-haiku-5-5 --max-cost 0.50   # a real model; each scenario stops at $0.50
-rein eval --list                 # what there is, with tags
+bosun eval                        # every scenario of every pack: scripted, no API key, a few seconds
+bosun eval software -s fix-failing-test --keep    # one scenario; keep its workspace to inspect
+bosun eval data --live -m claude-haiku-5-5 --max-cost 0.50   # a real model; each scenario stops at $0.50
+bosun eval --list                 # what there is, with tags
 ```
 
 Each scenario builds a throwaway workspace (files, setup commands, an optional git commit), gives the agent
@@ -460,7 +460,7 @@ why = "a rule refuses it before anyone is asked"
 ## The sandbox
 
 Approval decides whether a command runs; the sandbox decides what it can reach once it does. Turn it on in
-`~/.rein/config.toml` (a project's own config can't set it, in either direction):
+`~/.bosun/config.toml` (a project's own config can't set it, in either direction):
 
 ```toml
 [sandbox]
@@ -472,11 +472,11 @@ auto_allow = true      # optional: contained commands run without asking (only w
 # hidden = ["~/work/other-client"]    # more places commands may not read
 ```
 
-or for one run with `rein --sandbox on`. The agent's commands (`bash` and `run_checks`) then write only the
-project and temporary files, can't touch git hooks and configuration or rein's own project files, can't
-read rein's home or the usual credential stores, and have no network. [SECURITY.md](../SECURITY.md#the-boundary)
+or for one run with `bosun --sandbox on`. The agent's commands (`bash` and `run_checks`) then write only the
+project and temporary files, can't touch git hooks and configuration or bosun's own project files, can't
+read bosun's home or the usual credential stores, and have no network. [SECURITY.md](../SECURITY.md#the-boundary)
 lists exactly what is contained and what isn't. `/sandbox` shows what this project's commands can write,
-what stays read-only and what is hidden; `rein doctor` says whether the sandbox works here. Approval prompts
+what stays read-only and what is hidden; `bosun doctor` says whether the sandbox works here. Approval prompts
 say "(in the sandbox)" or "(outside the sandbox)".
 
 When a sandboxed command fails, the model is told it ran in the sandbox; if the sandbox was the reason (a
@@ -487,7 +487,7 @@ Typical adjustments: package managers keep caches in your home (`writable = ["~/
 let them fail to cache); tools that download need their hosts in `allowed_hosts` (`pypi.org` and
 `files.pythonhosted.org` for pip, `registry.npmjs.org` for npm, `github.com` and `codeload.github.com` for
 git over HTTPS; `*.example.com` covers subdomains, `host:8443` another port). Allowed hosts are reached
-through a proxy rein runs for each command, so a tool has to honour `HTTPS_PROXY` (pip, npm, yarn, cargo,
+through a proxy bosun runs for each command, so a tool has to honour `HTTPS_PROXY` (pip, npm, yarn, cargo,
 go, curl and git do); a refused host is named in the command's result, so the model can tell you what to
 add. A listed name only reaches public addresses (one that resolves to `10.x`, `127.x` or `169.254.x` is
 refused): to reach a machine on your network, list its IP address (`10.0.0.5:8081`). A tool that ignores the proxy has no network, and git over SSH can't work in the sandbox. A
@@ -499,7 +499,7 @@ the result says so; the ops pack's `probe processes` reads the host's table (wit
 processes waiting on I/O) and runs outside the sandbox.
 
 **Linux** needs bubblewrap (`apt install bubblewrap`, `dnf install bubblewrap`, `pacman -S bubblewrap`)
-and unprivileged user namespaces. If `rein doctor` says bwrap doesn't work, they are probably restricted
+and unprivileged user namespaces. If `bosun doctor` says bwrap doesn't work, they are probably restricted
 (Ubuntu 23.10 and later restrict them through AppArmor): allow them for bwrap with an AppArmor profile, or
 system-wide with `sysctl kernel.apparmor_restrict_unprivileged_userns=0`. **macOS** uses the built-in
 `sandbox-exec`. **Windows** has no sandbox: `mode = "on"` warns and runs commands as before, `"required"`
@@ -507,40 +507,40 @@ runs none.
 
 ## Spend ceilings
 
-Every model call is priced from the model catalog and recorded, so rein can stop before a conversation, a
+Every model call is priced from the model catalog and recorded, so bosun can stop before a conversation, a
 day or a month costs more than you want:
 
 ```toml
-[spend]                # in ~/.rein/config.toml
+[spend]                # in ~/.bosun/config.toml
 session_usd = 5        # one conversation, its sub-agents included
 daily_usd = 20         # every session on this machine since local midnight
 monthly_usd = 200      # ... since the first of the month
 ```
 
-They are checked before every model call. Past 80% of a ceiling rein says so once; at the ceiling the
+They are checked before every model call. Past 80% of a ceiling bosun says so once; at the ceiling the
 turn stops ("Spend ceiling reached: $5.02 of $5.00 for this session"), every tool call keeps its result,
 and the conversation can go on once the ceiling is raised. `/spend` shows what has been spent against each
-ceiling and `/spend 10`, `/spend day 30` or `/spend month off` change one for the running rein; the status
+ceiling and `/spend 10`, `/spend day 30` or `/spend month off` change one for the running bosun; the status
 line shows the session's ceiling next to its cost, and the web UI's Usage page lists them. Daily and monthly
-ceilings also stop background requests (titles, memory extraction). `rein --max-cost USD` sets one run's
+ceilings also stop background requests (titles, memory extraction). `bosun --max-cost USD` sets one run's
 session ceiling.
 
 A project's own config may lower a ceiling but never raise it. The check comes before the call it allows,
-so the last call can pass a ceiling by its own cost. A model with no known price counts as $0, so rein
+so the last call can pass a ceiling by its own cost. A model with no known price counts as $0, so bosun
 warns when a ceiling is set and the model has none: add `price_in` and `price_out` under
 `[models."<id>"]`.
 
 ## Configuration
 
-Settings merge from `~/.rein/config.toml`, `<project>/.rein/config.toml` (commit it),
-`<project>/.rein/config.local.toml` (personal), environment variables (also read from `.env` files) and CLI
+Settings merge from `~/.bosun/config.toml`, `<project>/.bosun/config.toml` (commit it),
+`<project>/.bosun/config.local.toml` (personal), environment variables (also read from `.env` files) and CLI
 flags. The project's own files apply once the project is trusted ([Project
-trust](../SECURITY.md#repositories-you-just-cloned)). **[`rein.example.toml`](../rein.example.toml) documents
+trust](../SECURITY.md#repositories-you-just-cloned)). **[`bosun.example.toml`](../bosun.example.toml) documents
 every option.** The most common ones:
 
 | Setting | Default | Notes |
 |---|---|---|
-| `model.name` | `claude-opus-5-5` | Any model id; the name picks the provider (see above), capabilities come from `rein/models.py` |
+| `model.name` | `claude-opus-5-5` | Any model id; the name picks the provider (see above), capabilities come from `bosun/models.py` |
 | `model.effort` | `medium` | `low` … `max`, mapped to each provider's reasoning setting; mid-session without a cache reset on Claude |
 | `model.small_model` | same provider | Background work only (memory extraction, contextual retrieval) |
 | `providers.<name>` | built-ins | `base_url`, `api_key_env`, `extra_body`, `headers`; declares OpenAI-compatible endpoints |
@@ -549,24 +549,24 @@ every option.** The most common ones:
 | `permissions.allow` / `deny` | `[]` | Rules; accumulate across config files |
 | `rag.paths` | `[]` | Directories/files to index, e.g. `["docs", "README.md"]` |
 | `rag.rerank` | `off` | `voyage` or `http`: re-score the best candidates with a reranker (a paid call per search) |
-| `rag.vector_index` | `exact` | `ann`: an HNSW index for very large knowledge bases (`pip install 'rein-agent[ann]'`) |
+| `rag.vector_index` | `exact` | `ann`: an HNSW index for very large knowledge bases (`pip install 'bosun-agent[ann]'`) |
 | `sql.connections.<name>.url` | — | SQLAlchemy URL, `${VAR}` expanded; `read_only = true` by default |
 | `hooks` | `[]` | `[[hooks]]` tables: `event`, `matcher`, `command`, `timeout_s` |
-| `api.betas` | `true` | Master switch for Claude beta features (also `REIN_NO_BETAS=1`) |
+| `api.betas` | `true` | Master switch for Claude beta features (also `BOSUN_NO_BETAS=1`) |
 | `shell.scrub_env` | `true` | Remove provider API keys from the bash tool's and hooks' environment |
 | `shell.scrub_env_extra` | `[]` | More variable names (fnmatch patterns) to remove from commands and hooks |
 | `spend.session_usd` / `daily_usd` / `monthly_usd` | none | Stop before model calls cost more ([Spend ceilings](#spend-ceilings)); a project may only lower them |
-| `sandbox.mode` | `off` | `on` or `required`: run the agent's commands in an OS sandbox ([The sandbox](#the-sandbox)); `~/.rein/config.toml` or `--sandbox` only |
+| `sandbox.mode` | `off` | `on` or `required`: run the agent's commands in an OS sandbox ([The sandbox](#the-sandbox)); `~/.bosun/config.toml` or `--sandbox` only |
 | `sandbox.auto_allow` | `false` | Contained commands run without asking; only with `sandbox.network = false` |
-| `sandbox.allowed_hosts` | `[]` | Hosts sandboxed commands may still reach over HTTP(S) through rein's proxy |
+| `sandbox.allowed_hosts` | `[]` | Hosts sandboxed commands may still reach over HTTP(S) through bosun's proxy |
 | `pack` | none | Domain pack for new sessions (`ops`, `finance`, `healthcare` or your own); `--pack` and the web project list override it |
 | `redact` | `[]` | Redaction kinds applied to every tool result, on top of the pack's; accumulate across config files |
-| `packs.<name>.allow_remote` | `false` | Let a pack with `models = "local"` use a remote model; read from `~/.rein/config.toml` only |
-| `packs.<name>.local_hosts` | `[]` | Servers on your network such a pack may use, besides this machine; `~/.rein/config.toml` only |
+| `packs.<name>.allow_remote` | `false` | Let a pack with `models = "local"` use a remote model; read from `~/.bosun/config.toml` only |
+| `packs.<name>.local_hosts` | `[]` | Servers on your network such a pack may use, besides this machine; `~/.bosun/config.toml` only |
 
-Project instructions are read from `AGENTS.md`, `REIN.md` or `CLAUDE.md` at the project root and from
-`~/.rein/AGENTS.md`. MCP servers come from `.mcp.json`, `.rein/mcp.json` or `~/.rein/mcp.json`
-(`"command": "${REIN_PYTHON}"` runs Python servers with rein's own interpreter; `"trust": true` skips
+Project instructions are read from `AGENTS.md`, `BOSUN.md` or `CLAUDE.md` at the project root and from
+`~/.bosun/AGENTS.md`. MCP servers come from `.mcp.json`, `.bosun/mcp.json` or `~/.bosun/mcp.json`
+(`"command": "${BOSUN_PYTHON}"` runs Python servers with bosun's own interpreter; `"trust": true` skips
 approval prompts for that server).
 
 ## What the parts do
@@ -582,7 +582,7 @@ a valid transcript (dangling tool calls are answered by appending, never by edit
 
 **Short-term memory and context management.** The conversation window is managed in three layers that
 never rewrite earlier turns: oversized tool output is excerpted *before* it enters the transcript (the full
-text is saved under `.rein/outputs/` for paging); the API's **context editing** clears old tool results
+text is saved under `.bosun/outputs/` for paging); the API's **context editing** clears old tool results
 server-side in large batches (`clear_at_least`, so each cache rewrite pays for itself); and **compaction**
 at the budget threshold uses the API's on-demand compaction (a signed summary block becomes the window's
 first message), with a client-side summary as fallback. Token accounting is anchored on the API's own
@@ -599,10 +599,10 @@ against the related memories it was shown, so knowledge is merged rather than du
 can't use leaves those turns for the next run). Compaction summaries are stored as episodic memories. The
 model can also call `memory_save`, `memory_search` and `memory_delete`. Credentials never get in: every
 write is checked for key and token formats, passwords stated in prose ("the DB password is ..."), random-
-looking tokens and the exact key values rein holds; the extractor sees the conversation with them masked,
+looking tokens and the exact key values bosun holds; the extractor sees the conversation with them masked,
 and what is read back is masked too.
 
-**RAG.** `rag.paths` are indexed into `.rein/knowledge.db`: gitignore-aware walking, incremental updates
+**RAG.** `rag.paths` are indexed into `.bosun/knowledge.db`: gitignore-aware walking, incremental updates
 (mtime/size, then content hash; deletions detected), and structure-aware chunking (Markdown heading paths,
 code split at definitions, line ranges kept). Retrieval fuses BM25 (FTS5; Chinese, Japanese and Korean text is
 indexed as overlapping two-character pieces, so words inside it are found) and vector similarity with
@@ -658,15 +658,15 @@ hook that logs or forwards its payload keeps the pack's data rules; `raw_output 
 the original output instead.
 
 **Observability.** Every API call is logged with tokens, cache reads/writes, cost (per model, including
-fallback and compaction hops) and latency; `/cost` and `/context` read it. Logs go to `~/.rein/logs/rein.log`
-with API keys redacted (`--debug` or `REIN_DEBUG=1` for verbose logs); MCP server stderr goes to its own log
+fallback and compaction hops) and latency; `/cost` and `/context` read it. Logs go to `~/.bosun/logs/bosun.log`
+with API keys redacted (`--debug` or `BOSUN_DEBUG=1` for verbose logs); MCP server stderr goes to its own log
 so it never corrupts the screen.
 
-## Embedding rein
+## Embedding bosun
 
 `Runtime.create(...)` builds everything from configuration and `runtime.agent_for(session,
 approver=...)` returns an `Agent` whose `run(prompt)` is an async iterator of typed events — the TUI and
-the headless CLI are just two consumers. Add tools by subclassing `rein.tools.base.Tool` (a pydantic input
+the headless CLI are just two consumers. Add tools by subclassing `bosun.tools.base.Tool` (a pydantic input
 model and an async `run`) and registering them on `runtime.registry` before creating the agent.
 
 ## Platform notes and limits
@@ -675,16 +675,16 @@ model and an async `run`) and registering them on `runtime.registry` before crea
   Windows, or point `shell.shell` at a `bash.exe`), and `ripgrep` is recommended (the Python grep fallback is
   slower). On a timeout or interrupt, `taskkill /T` ends the shell's process tree; a background process whose
   shell has already exited is out of its reach (POSIX kills the whole process group). In Git Bash's mintty
-  terminal, stdin looks like a pipe, so `rein -p` waits up to 3 s for piped input: add `< /dev/null`.
+  terminal, stdin looks like a pipe, so `bosun -p` waits up to 3 s for piped input: add `< /dev/null`.
 - The `bash` tool always runs bash, also on macOS where the login shell is zsh. `shell.shell` can name
   another shell, but the read-only classifier models bash, so with any other shell every command asks.
 - Read-only git commands run without approval only where the repository's own configuration is provably
   inert and its git directory lies inside the workspace, so in a session started below the repository's top
-  level (a package with its own `.rein/`) they ask.
-- **Not verified against the live APIs** in the environment rein was built in. Claude request shapes follow
+  level (a package with its own `.bosun/`) they ask.
+- **Not verified against the live APIs** in the environment bosun was built in. Claude request shapes follow
   the SDK's types; OpenAI, Gemini and DeepSeek shapes follow their documentation as of 2026-11-21. Both are
   pinned by mocked-transport tests, and parameters a model rejects are negotiated off at runtime. Run
-  `rein doctor` and a short session that calls a tool with each provider you use before relying on it, and
+  `bosun doctor` and a short session that calls a tool with each provider you use before relying on it, and
   set `api.betas = false` if a gateway in front of the Anthropic API rejects beta fields.
 - OpenAI models use the Chat Completions API, so their reasoning is not carried between tool calls the way
   the Responses API would; that costs some quality and cached tokens on long tool loops.

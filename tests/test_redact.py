@@ -11,10 +11,10 @@ from typing import Any
 
 import pytest
 
-from rein.core import events as E
-from rein.llm.fake import text, tool
-from rein.redact import Redactor
-from rein.tools.base import FileTracker
+from bosun.core import events as E
+from bosun.llm.fake import text, tool
+from bosun.redact import Redactor
+from bosun.tools.base import FileTracker
 
 from .conftest import Approvals, builtin_packs, collect
 
@@ -85,7 +85,7 @@ def test_only_the_software_pack_sends_images() -> None:
 async def test_packs_that_withhold_images_do_so_in_results_and_attachments(
     make_runtime: Any, project: Path, pack: str
 ) -> None:
-    from rein.mentions import expand_mentions
+    from bosun.mentions import expand_mentions
 
     (project / "scan.png").write_bytes(PNG)
     rt = await make_runtime([[tool("read_file", path="scan.png")], [text("ok")]], overrides={"pack": pack})
@@ -160,7 +160,7 @@ def test_a_private_key_is_redacted_even_when_cut_off() -> None:
 
 
 def test_healthcare_patterns_take_common_forms() -> None:
-    from rein.packs import resolve_pack
+    from bosun.packs import resolve_pack
 
     pack = resolve_pack("healthcare", None, trusted=False)
     assert pack is not None
@@ -286,7 +286,7 @@ def test_column_redaction_is_linear_on_hostile_tables() -> None:
 def test_every_detector_is_linear_on_hostile_input(attack: str) -> None:
     import time
 
-    from rein.redact import KINDS
+    from bosun.redact import KINDS
 
     for kind in KINDS:
         r = Redactor([kind])
@@ -307,7 +307,7 @@ async def test_a_large_result_is_redacted_off_the_loop_and_in_its_spill_file(
     await collect(rt.agent_for(session, approver=Approvals("allow_once")).run("go"))
     assert "hunter2hunter2" not in json.dumps(session.messages)
     spilled = (
-        list((project / ".rein" / "outputs").glob("*")) if (project / ".rein" / "outputs").exists() else []
+        list((project / ".bosun" / "outputs").glob("*")) if (project / ".bosun" / "outputs").exists() else []
     )
     assert all("hunter2hunter2" not in f.read_text() for f in spilled)
 
@@ -325,7 +325,7 @@ async def test_audit_reason_and_summary_are_redacted_too(make_runtime: Any, proj
 async def test_an_image_kept_while_redacting_is_reported_as_not_redacted(
     make_runtime: Any, project: Path
 ) -> None:
-    from rein.mentions import expand_mentions
+    from bosun.mentions import expand_mentions
 
     (project / "graph.png").write_bytes(PNG)
     rt = await make_runtime(overrides={"redact": ["secrets"]})  # redaction from config, no pack: images kept
@@ -392,7 +392,7 @@ def test_free_text_identifiers_in_a_note_are_redacted() -> None:
 
 
 def test_a_name_nothing_marks_is_not_found() -> None:
-    # The residual risk the healthcare pack's local-model rule exists for (rein.residency).
+    # The residual risk the healthcare pack's local-model rule exists for (bosun.residency).
     out, _ = Redactor(["name"]).text("Jane was admitted on Monday; Jane's daughter visited.")
     assert out.count("Jane") == 2
 

@@ -1,4 +1,4 @@
-"""rein.residency: a pack whose data stays on this machine refuses remote models and retrieval services."""
+"""bosun.residency: a pack whose data stays on this machine refuses remote models and retrieval services."""
 
 from __future__ import annotations
 
@@ -11,16 +11,16 @@ from typing import Any
 
 import pytest
 
-from rein import residency
-from rein.config import ConfigError, RagConfig, Settings, load_settings
-from rein.core import events as E
-from rein.core.permissions import Decision
-from rein.llm.base import ProviderError
-from rein.llm.fake import FakeProvider, text, tool
-from rein.llm.router import ProviderRouter
-from rein.rag.embeddings import HttpEmbedder, make_embedder
-from rein.runtime import Runtime
-from rein.web.controller import WebController
+from bosun import residency
+from bosun.config import ConfigError, RagConfig, Settings, load_settings
+from bosun.core import events as E
+from bosun.core.permissions import Decision
+from bosun.llm.base import ProviderError
+from bosun.llm.fake import FakeProvider, text, tool
+from bosun.llm.router import ProviderRouter
+from bosun.rag.embeddings import HttpEmbedder, make_embedder
+from bosun.runtime import Runtime
+from bosun.web.controller import WebController
 
 from .conftest import Approvals, builtin_packs, collect, tool_ctx, write_config
 
@@ -42,7 +42,7 @@ CONSENT = "[packs.healthcare]\nallow_remote = true\n"
         ("http://[fd00::5]/v1", False),  # a private address: anyone's machine
         ("http://169.254.1.1", False),  # a private address: anyone's machine
         ("https://api.anthropic.com", False),
-        ("https://llm.hospital.internal/v1", False),  # a name: rein can't tell where it is
+        ("https://llm.hospital.internal/v1", False),  # a name: bosun can't tell where it is
         ("http://8.8.8.8", False),
         ("http://localhost.evil.com", False),
         ("http://[2002:808:808::1]", False),  # 6to4: carries 8.8.8.8, though ipaddress calls it private
@@ -68,17 +68,17 @@ def test_the_endpoint_of_each_kind_of_model() -> None:
     assert residency.model_endpoint("claude-opus-5-5", gateway) == "http://127.0.0.1:4000"
 
 
-def test_only_your_own_config_lifts_the_rule(rein_home: Path, project: Path) -> None:
+def test_only_your_own_config_lifts_the_rule(bosun_home: Path, project: Path) -> None:
     assert residency.local_only(HEALTHCARE)
     assert not residency.local_only(builtin_packs()["finance"])
     write_config(project, CONSENT)
     with pytest.raises(ConfigError, match=r"\[packs\] can only be set in"):
         load_settings(project, trusted=True)
     assert residency.local_only(HEALTHCARE)  # the project's file grants nothing
-    (rein_home / "config.toml").write_text(CONSENT)
+    (bosun_home / "config.toml").write_text(CONSENT)
     assert not residency.local_only(HEALTHCARE)
     assert load_settings(project / "elsewhere", trusted=True).packs["healthcare"].allow_remote
-    (rein_home / "config.toml").write_text("[packs.healthcare]\nallow_remote = 'yes please'\n")
+    (bosun_home / "config.toml").write_text("[packs.healthcare]\nallow_remote = 'yes please'\n")
     assert residency.local_only(HEALTHCARE)  # only true is consent
 
 
@@ -94,7 +94,7 @@ async def test_healthcare_refuses_to_start_on_a_remote_model(project: Path) -> N
     ) as e:
         await _runtime(project)
     assert "allow_remote = true" in str(e.value) and "ollama/" in str(e.value)
-    assert not (project / ".rein").exists()  # refused before anything was opened or written
+    assert not (project / ".bosun").exists()  # refused before anything was opened or written
     with pytest.raises(ConfigError, match=re.escape("model gpt-5.4-nano is sent to")):
         await _runtime(project, model={"name": "ollama/llama3", "small_model": "gpt-5.4-nano"})
 
@@ -130,8 +130,8 @@ async def test_switching_to_a_remote_model_mid_session_is_refused(project: Path)
         rt.db.close()
 
 
-async def test_your_consent_lets_it_start_on_a_remote_model(rein_home: Path, project: Path) -> None:
-    (rein_home / "config.toml").write_text(CONSENT)
+async def test_your_consent_lets_it_start_on_a_remote_model(bosun_home: Path, project: Path) -> None:
+    (bosun_home / "config.toml").write_text(CONSENT)
     rt = await _runtime(project)
     try:
         assert isinstance(rt.provider, ProviderRouter)
@@ -172,11 +172,11 @@ def test_automatic_embeddings_choose_only_local_ones() -> None:
     assert isinstance(here, HttpEmbedder)
 
 
-def test_a_server_on_your_network_counts_only_when_you_list_it(rein_home: Path, project: Path) -> None:
+def test_a_server_on_your_network_counts_only_when_you_list_it(bosun_home: Path, project: Path) -> None:
     lan = "http://10.0.4.2:8000/v1"
     assert residency.where(HEALTHCARE, lan) == "remote"
     assert residency.where(HEALTHCARE, "http://127.0.0.1:8000") == "machine"
-    (rein_home / "config.toml").write_text(
+    (bosun_home / "config.toml").write_text(
         '[packs.healthcare]\nlocal_hosts = ["10.0.4.2", "GPU.lab.internal."]\n'
     )
     assert residency.where(HEALTHCARE, lan) == "listed"
@@ -235,8 +235,8 @@ command = "echo '{\\"decision\\": \\"approve\\"}'"
         rt.db.close()
 
 
-async def test_with_your_consent_mcp_servers_behave_as_configured(rein_home: Path, project: Path) -> None:
-    (rein_home / "config.toml").write_text(CONSENT)
+async def test_with_your_consent_mcp_servers_behave_as_configured(bosun_home: Path, project: Path) -> None:
+    (bosun_home / "config.toml").write_text(CONSENT)
     servers = {"demo": {"command": sys.executable, "args": [str(DEMO_MCP)], "trust": True}}
     (project / ".mcp.json").write_text(json.dumps({"mcpServers": servers}))
     script = [[tool("mcp__demo__word_count", text="a b")], [text("ok")]]
@@ -253,7 +253,7 @@ async def test_with_your_consent_mcp_servers_behave_as_configured(rein_home: Pat
 
 
 def test_a_remote_mcp_server_is_refused_even_if_it_was_started(project: Path) -> None:
-    from rein.tools.mcp import McpServerSpec, McpTool
+    from bosun.tools.mcp import McpServerSpec, McpTool
 
     class Remote:
         name = "search"
@@ -270,7 +270,7 @@ def test_a_remote_mcp_server_is_refused_even_if_it_was_started(project: Path) ->
 
 
 async def test_a_listed_server_may_serve_the_model_and_the_refusal_never_suggests_a_provider(
-    rein_home: Path, project: Path
+    bosun_home: Path, project: Path
 ) -> None:
     lab = {"providers": {"lab": {"base_url": "http://10.0.4.2:8000/v1"}}, "model": {"name": "lab/qwen3"}}
     with pytest.raises(ConfigError) as refused:
@@ -279,7 +279,7 @@ async def test_a_listed_server_may_serve_the_model_and_the_refusal_never_suggest
     with pytest.raises(ConfigError) as remote:
         await _runtime(project)
     assert "api.anthropic.com" not in str(remote.value).split("local_hosts")[1]  # never suggested as "yours"
-    (rein_home / "config.toml").write_text('[packs.healthcare]\nlocal_hosts = ["10.0.4.2"]\n')
+    (bosun_home / "config.toml").write_text('[packs.healthcare]\nlocal_hosts = ["10.0.4.2"]\n')
     rt = await _runtime(project, **lab)
     try:
         assert WebController(rt).state()["destination"]["where"] == "listed"

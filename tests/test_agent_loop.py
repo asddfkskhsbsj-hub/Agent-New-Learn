@@ -13,14 +13,14 @@ from typing import Any, ClassVar
 import pytest
 from pydantic import BaseModel
 
-from rein.core import events as E
-from rein.core.agent import CONTINUE_AFTER_LIMIT, INTERRUPTED_CALL, TRUNCATED_CALL
-from rein.core.hooks import HookResult
-from rein.core.messages import blocks, validate_history
-from rein.llm.base import ContextOverflowError, ModelRequest, ProviderError
-from rein.llm.fake import FakeProvider, FakeTurn, text, tool
-from rein.tools.base import Tool, ToolResult
-from rein.tools.fs import (
+from bosun.core import events as E
+from bosun.core.agent import CONTINUE_AFTER_LIMIT, INTERRUPTED_CALL, TRUNCATED_CALL
+from bosun.core.hooks import HookResult
+from bosun.core.messages import blocks, validate_history
+from bosun.llm.base import ContextOverflowError, ModelRequest, ProviderError
+from bosun.llm.fake import FakeProvider, FakeTurn, text, tool
+from bosun.tools.base import Tool, ToolResult
+from bosun.tools.fs import (
     ReadFileInput,
 )
 
@@ -243,7 +243,7 @@ async def test_plan_mode_blocks_writes_and_exit_plan_switches_mode(make_runtime,
 
 
 async def test_denied_tool_gets_feedback(make_runtime, project):
-    from rein.core.permissions import ApprovalResponse
+    from bosun.core.permissions import ApprovalResponse
 
     async def deny(req):
         return ApprovalResponse("deny", feedback="use pytest -x instead")
@@ -343,11 +343,11 @@ async def test_memory_recall_is_injected_into_user_turn(make_runtime):
 
 
 async def test_effort_change_uses_per_message_system_message(make_runtime):
-    from rein.llm.anthropic_provider import AnthropicProvider
+    from bosun.llm.anthropic_provider import AnthropicProvider
 
     rt = await make_runtime(
         provider=AnthropicProvider(
-            __import__("rein.config", fromlist=["Settings"]).Settings(), client=object()
+            __import__("bosun.config", fromlist=["Settings"]).Settings(), client=object()
         )
     )
     agent = rt.agent_for(rt.new_session())
@@ -385,7 +385,7 @@ async def test_subagent_is_read_only_and_reports_back(make_runtime, project):
 
 
 async def test_context_overflow_compacts_and_retries(make_runtime):
-    from rein.llm.base import ContextOverflowError
+    from bosun.llm.base import ContextOverflowError
 
     script = [
         [text("long answer " * 50)],
@@ -477,10 +477,10 @@ async def test_large_multi_block_results_are_bounded(make_runtime: Any):
 
 
 async def test_a_replaced_agent_no_longer_saves_mode_changes(make_runtime: Any) -> None:
-    from rein.ui.app import ReinApp
+    from bosun.ui.app import BosunApp
 
     rt = await make_runtime([])
-    app = ReinApp.__new__(ReinApp)  # the session-switching part of the TUI, without a terminal
+    app = BosunApp.__new__(BosunApp)  # the session-switching part of the TUI, without a terminal
     app.rt = rt
     app.use_session(rt.new_session())
     a = app.agent
@@ -603,8 +603,8 @@ async def test_mode_note_after_mid_turn_compaction_is_sent_in_the_same_turn(make
 
 
 async def test_model_switch_updates_server_tools(make_runtime: Any) -> None:
-    from rein.llm.anthropic_provider import server_tool_definitions
-    from rein.models import get_model
+    from bosun.llm.anthropic_provider import server_tool_definitions
+    from bosun.models import get_model
 
     rt = await make_runtime([], overrides={"model": {"name": "deepseek-flash"}})
     agent = rt.agent_for(rt.new_session())
@@ -657,7 +657,7 @@ async def test_summary_request_never_ends_in_user_system_user(make_runtime: Any)
 
 
 async def test_an_interrupt_after_a_complete_answer_quotes_nothing(make_runtime: Any) -> None:
-    from rein.llm.fake import text, tool
+    from bosun.llm.fake import text, tool
 
     rt = await make_runtime(
         [[text("I'll run the slow suite now."), tool("bash", command="sleep 30")], [text("ok")]],
@@ -687,7 +687,7 @@ async def test_an_interrupt_after_a_complete_answer_quotes_nothing(make_runtime:
 
 
 def test_summary_shrinking_clips_large_tool_inputs_too() -> None:
-    from rein.core.context import shrink_for_summary
+    from bosun.core.context import shrink_for_summary
 
     big = "x" * 50_000
     call = {"type": "tool_use", "id": "t1", "name": "write_file", "input": {"path": "a.py", "content": big}}

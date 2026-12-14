@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from rein.core.messages import (
+from bosun.core.messages import (
     estimate_tokens,
     runnable_tool_uses,
     sanitize_assistant_content,

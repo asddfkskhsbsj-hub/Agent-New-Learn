@@ -16,12 +16,12 @@ htmlcov/
 .env.*
 !.env.example
 
-# rein runtime state (per project)
-.rein/knowledge.db*
-.rein/outputs/
-.rein/config.local.toml
-.rein/permissions.local.json
-rein-session-*.md
+# bosun runtime state (per project)
+.bosun/knowledge.db*
+.bosun/outputs/
+.bosun/config.local.toml
+.bosun/permissions.local.json
+bosun-session-*.md
 
 # CI test report
 junit.xml

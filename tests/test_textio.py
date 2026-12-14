@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from rein import textio
+from bosun import textio
 
 
 def test_decode_helpers(monkeypatch: pytest.MonkeyPatch) -> None:

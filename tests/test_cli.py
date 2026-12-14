@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import io
 import os
+from pathlib import Path
 
 import pytest
 
 
 def test_piped_stdin_is_read_without_select() -> None:
-    from rein.cli import _read_pipe_windows
+    from bosun.cli import _read_pipe_windows
 
     r, w = os.pipe()
     os.write(w, "diff --git ✓\n".encode())
@@ -28,7 +29,7 @@ def test_abandoned_stdin_reader_does_not_abort_the_interpreter() -> None:
     import subprocess
     import sys
 
-    code = "import sys\nfrom rein.cli import _read_pipe_windows\nprint(_read_pipe_windows(sys.stdin.fileno(), 0.2))\n"
+    code = "import sys\nfrom bosun.cli import _read_pipe_windows\nprint(_read_pipe_windows(sys.stdin.fileno(), 0.2))\n"
     proc = subprocess.Popen(
         [sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
@@ -43,7 +44,7 @@ def test_abandoned_stdin_reader_does_not_abort_the_interpreter() -> None:
 
 
 def test_redirected_output_never_raises_on_unencodable_text(monkeypatch: pytest.MonkeyPatch) -> None:
-    from rein.cli import _configure_stdio
+    from bosun.cli import _configure_stdio
 
     buf = io.BytesIO()
     stream = io.TextIOWrapper(buf, encoding="cp932")
@@ -53,3 +54,29 @@ def test_redirected_output_never_raises_on_unencodable_text(monkeypatch: pytest.
     stream.flush()
     assert stream.encoding == "cp932"  # what PowerShell/cmd decode piped output with: left alone
     assert buf.getvalue().decode("cp932").startswith("日本 ?")
+
+
+def test_settings_from_before_the_rename_move_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bosun.paths import migrate_legacy_home
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.delenv("BOSUN_HOME", raising=False)
+    old = tmp_path / ".rein"
+    old.mkdir()
+    (old / "trusted.json").write_text("{}")
+    note = migrate_legacy_home()
+    assert note and "moved" in note
+    assert (tmp_path / ".bosun" / "trusted.json").read_text() == "{}" and not old.exists()
+    assert migrate_legacy_home() is None  # once
+    old.mkdir()  # both exist: the new one wins, nothing is touched
+    assert migrate_legacy_home() is None and old.is_dir()
+
+
+def test_a_custom_home_is_never_moved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bosun.paths import migrate_legacy_home
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv("BOSUN_HOME", str(tmp_path / "elsewhere"))
+    (tmp_path / ".rein").mkdir()
+    assert migrate_legacy_home() is None and (tmp_path / ".rein").is_dir()

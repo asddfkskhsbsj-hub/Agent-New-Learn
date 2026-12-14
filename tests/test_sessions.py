@@ -12,11 +12,11 @@ from typing import Any
 import pytest
 from pydantic import BaseModel
 
-from rein.core.messages import user_message
-from rein.core.session import SessionConflict, SessionStore, transcript_markdown
-from rein.llm.fake import text, tool
-from rein.storage.db import Database
-from rein.tools.base import Tool, ToolResult
+from bosun.core.messages import user_message
+from bosun.core.session import SessionConflict, SessionStore, transcript_markdown
+from bosun.llm.fake import text, tool
+from bosun.storage.db import Database
+from bosun.tools.base import Tool, ToolResult
 
 from .conftest import collect
 
@@ -53,8 +53,8 @@ async def test_resume_reuses_frozen_system_prompt(make_runtime, project):
 
 
 def test_colliding_session_ids_are_redrawn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import rein.core.session as session_mod
-    from rein.storage.db import Database
+    import bosun.core.session as session_mod
+    from bosun.storage.db import Database
 
     store = SessionStore(Database(tmp_path / "s.db"))
     ids = iter(["20261121-000000-abcd", "20261121-000000-abcd", "20261121-000000-ef01"])
@@ -66,7 +66,7 @@ def test_colliding_session_ids_are_redrawn(tmp_path: Path, monkeypatch: pytest.M
 async def test_explicit_flags_win_over_a_resumed_sessions_state(make_runtime: Any) -> None:
     import argparse
 
-    from rein.cli import _apply_flags_on_resume
+    from bosun.cli import _apply_flags_on_resume
 
     rt = await make_runtime([])
     session = rt.new_session()
@@ -89,7 +89,7 @@ def test_second_writer_to_a_session_gets_a_clear_conflict(tmp_path: Path) -> Non
         a.append(s, user_message("first"))
         s_other = b.load(s.id)  # another terminal resumes the same session
         b.append(s_other, user_message("from the other process"))
-        with pytest.raises(SessionConflict, match="another rein process"):
+        with pytest.raises(SessionConflict, match="another bosun process"):
             a.append(s, user_message("stale writer"))
         assert len(s.messages) == 1  # the in-memory transcript is not ahead of the database
         assert "from the other process" in json.dumps(b.load(s.id).messages[-1])
@@ -104,7 +104,7 @@ def _two_stores(tmp_path: Path) -> tuple[Database, Database, SessionStore, Sessi
 
 
 def test_lease_excludes_a_second_writer_and_state_is_compare_and_swap(tmp_path: Path) -> None:
-    from rein.core.session import SessionBusy
+    from bosun.core.session import SessionBusy
 
     d1, d2, a, b = _two_stores(tmp_path)
     try:
@@ -164,8 +164,8 @@ def test_lapsed_or_dead_owner_lease_can_be_taken_over(tmp_path: Path) -> None:
 
 _HOLDER = """
 import sys
-from rein.core.session import SessionStore
-from rein.storage.db import Database
+from bosun.core.session import SessionStore
+from bosun.storage.db import Database
 
 db = Database(sys.argv[1])
 store = SessionStore(db)
@@ -181,7 +181,7 @@ print("released", flush=True)
 def test_lease_across_two_real_processes(tmp_path: Path) -> None:
     import subprocess
 
-    from rein.core.session import SessionBusy
+    from bosun.core.session import SessionBusy
 
     db = Database(tmp_path / "state.db")
     try:
@@ -215,8 +215,8 @@ async def collect_events(gen: Any) -> list[Any]:
 
 async def test_second_process_runs_no_tool_while_a_turn_is_in_progress(make_runtime: Any) -> None:
 
-    from rein.core.session import SessionBusy
-    from rein.tools.base import ToolResult
+    from bosun.core.session import SessionBusy
+    from bosun.tools.base import ToolResult
 
     class _In(BaseModel):
         pass

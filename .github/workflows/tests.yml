@@ -91,7 +91,7 @@ jobs:
         run: '"$RUNNER_TEMP/venv/bin/python" "$GITHUB_WORKSPACE/.github/scripts/check_package.py"'
 
   browser:
-    # rein web in Chromium: the chat (approvals, a dropped stream, paged replay, streamed Markdown) and the
+    # bosun web in Chromium: the chat (approvals, a dropped stream, paged replay, streamed Markdown) and the
     # workbench around it (views, activity panel, settings, slash palette, projects).
     name: browser / Chromium
     runs-on: ubuntu-latest
@@ -107,7 +107,7 @@ jobs:
           python -m playwright install --with-deps chromium
       - name: Browser tests
         env:
-          REIN_BROWSER_TESTS: "1"
+          BOSUN_BROWSER_TESTS: "1"
         run: python -m pytest -q -p no:cacheprovider tests/test_web_browser.py --junitxml=junit.xml
       - name: Report failures as annotations
         if: failure()

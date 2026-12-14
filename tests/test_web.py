@@ -10,13 +10,13 @@ from typing import Any
 
 import pytest
 
-from rein.core.messages import validate_history
-from rein.core.permissions import describe_rule
-from rein.core.session import SessionNotFound
-from rein.llm.fake import FakeProvider, FakeTurn, text, tool
-from rein.web import controller as web_controller
-from rein.web.controller import Tab, WebController, transcript_events
-from rein.web.server import WebServer, _merge_text, _sse
+from bosun.core.messages import validate_history
+from bosun.core.permissions import describe_rule
+from bosun.core.session import SessionNotFound
+from bosun.llm.fake import FakeProvider, FakeTurn, text, tool
+from bosun.web import controller as web_controller
+from bosun.web.controller import Tab, WebController, transcript_events
+from bosun.web.server import WebServer, _merge_text, _sse
 
 
 class Client:
@@ -244,7 +244,7 @@ async def test_effort_mode_and_model_changes_reach_every_tab(web: Any) -> None:
 # ---------------------------------------------------------------------------- pieces
 
 
-def test_transcript_replay_hides_rein_wrappers_but_not_user_text(make_runtime: Any) -> None:
+def test_transcript_replay_hides_bosun_wrappers_but_not_user_text(make_runtime: Any) -> None:
     rt: Any = type("Rt", (), {"registry": type("R", (), {"get": staticmethod(lambda n: None)})()})()
     session: Any = type("S", (), {})()
     session.messages = [
@@ -291,8 +291,8 @@ def test_always_allow_wording_names_the_scope_once() -> None:
     assert describe_rule("mode:accept-edits", persist=False) == "edits for the rest of this session"
 
 
-def test_rein_web_rejects_headless_flags() -> None:
-    from rein.cli import main
+def test_bosun_web_rejects_headless_flags() -> None:
+    from bosun.cli import main
 
     assert main(["web", "-p", "hi"]) == 2
     assert main(["web", "--port", "70000"]) == 2
@@ -379,7 +379,7 @@ async def test_the_running_turns_log_keeps_one_event_per_run_of_text(make_runtim
 
 
 async def test_the_page_ships_its_fonts(web: Any) -> None:
-    """Every face the stylesheet names is served from rein itself (font-src 'self'), with its license."""
+    """Every face the stylesheet names is served from bosun itself (font-src 'self'), with its license."""
     import re
     from importlib import resources
 
@@ -394,7 +394,7 @@ async def test_the_page_ships_its_fonts(web: Any) -> None:
         assert "font-src 'self'" in head
     assert (await c.raw("GET", "/fonts/../app.js", {}))[0] == 404  # an allowlist, not a directory
     assert (await c.raw("GET", "/fonts/OFL.txt", {}))[0] == 404  # packaged, not served
-    static = resources.files("rein.web").joinpath("static", "fonts")
+    static = resources.files("bosun.web").joinpath("static", "fonts")
     assert "SIL OPEN FONT LICENSE" in static.joinpath("OFL.txt").read_text()
     # Plex has no CJK glyphs: each stack names CJK faces before its generic family
     for var in ("--sans", "--serif", "--mono"):
@@ -404,7 +404,7 @@ async def test_the_page_ships_its_fonts(web: Any) -> None:
 
 
 async def test_the_state_carries_what_the_domain_lens_shows(make_runtime: Any) -> None:
-    from rein.web.controller import WebController
+    from bosun.web.controller import WebController
 
     rt = await make_runtime(overrides={"pack": "finance"})
     st = WebController(rt).state()

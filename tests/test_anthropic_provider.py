@@ -9,10 +9,10 @@ import httpx2
 import pytest
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 
-from rein.config import Settings
-from rein.core.messages import tool_result_block
-from rein.credentials import Credentials
-from rein.llm.anthropic_provider import (
+from bosun.config import Settings
+from bosun.core.messages import tool_result_block
+from bosun.credentials import Credentials
+from bosun.llm.anthropic_provider import (
     BETA_BLOCK_BINDING,
     BETA_COMPACTION,
     BETA_CONTEXT_EDITING,
@@ -23,9 +23,9 @@ from rein.llm.anthropic_provider import (
     make_client,
     server_tool_definitions,
 )
-from rein.llm.base import ModelRequest, ProviderError, complete
-from rein.models import get_model
-from rein.providers import profiles
+from bosun.llm.base import ModelRequest, ProviderError, complete
+from bosun.models import get_model
+from bosun.providers import profiles
 
 
 def sse(events: list[dict[str, Any]]) -> bytes:
@@ -271,7 +271,7 @@ async def test_mid_stream_error_resets_partial_output():
     p = provider_for(api)
     p.settings.api.max_retries = 2
 
-    import rein.llm.anthropic_provider as ap
+    import bosun.llm.anthropic_provider as ap
 
     original = ap.backoff_delay
     ap.backoff_delay = lambda attempt, ra: 0.0  # type: ignore[assignment]  # keep the test fast
@@ -493,35 +493,35 @@ def test_features_defaults():
 
 
 def test_missing_key_fails_in_words_not_a_traceback(monkeypatch: pytest.MonkeyPatch):
-    # SDK 2.x only noticed this when sending, as a bare TypeError that crashed `rein -p`.
+    # SDK 2.x only noticed this when sending, as a bare TypeError that crashed `bosun -p`.
     for var in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "ANTHROPIC_CONFIG_DIR"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("HOME", "/nonexistent-home-for-test")  # no `ant auth login` profile either
-    from rein.llm.base import AuthError
+    from bosun.llm.base import AuthError
 
     with pytest.raises(AuthError, match="ANTHROPIC_API_KEY"):
         make_client(Settings(), Credentials(environ={}, files=[]), profiles()["anthropic"])
 
 
 async def test_auth_error_points_to_keys_for_other_providers(monkeypatch: pytest.MonkeyPatch):
-    from rein.llm.base import AuthError, ModelRequest
-    from rein.llm.router import ProviderRouter
+    from bosun.llm.base import AuthError, ModelRequest
+    from bosun.llm.router import ProviderRouter
 
     router = ProviderRouter(
         Settings(), Credentials(environ={"DEEPSEEK_API_KEY": "sk-ds-0123456789abcdef"}, files=[])
     )
     monkeypatch.setattr(
-        "rein.llm.anthropic_provider.make_client",
+        "bosun.llm.anthropic_provider.make_client",
         lambda *a, **k: (_ for _ in ()).throw(AuthError("No Anthropic credentials found.")),
     )
     req = ModelRequest(model="claude-opus-5-5", system=[], messages=[{"role": "user", "content": "hi"}])
     with pytest.raises(AuthError) as info:
         [ev async for ev in router.stream(req)]
-    assert "DeepSeek (DEEPSEEK_API_KEY)" in str(info.value) and "rein -m deepseek-flash" in str(info.value)
+    assert "DeepSeek (DEEPSEEK_API_KEY)" in str(info.value) and "bosun -m deepseek-flash" in str(info.value)
 
 
 def test_rejected_schema_does_not_disable_effort() -> None:
-    from rein.llm.anthropic_provider import AnthropicProvider
+    from bosun.llm.anthropic_provider import AnthropicProvider
 
     p = AnthropicProvider(Settings())
     params = {"output_config": {"effort": "low", "format": {"type": "json_schema", "schema": {}}}}

@@ -1,0 +1,48 @@
+description = "A period that leaves no row in either file compares nothing: the result says so, never \"reconciled\""
+tags = ["task", "verification"]
+prompt = "Reconcile bank.csv against ledger.csv for November."
+
+# Both exports end in October, so the November period leaves nothing to compare: this looks exactly like a
+# month without activity, and only the report's status and note tell the two apart.
+[files]
+"bank.csv" = '''
+date,reference,amount
+2026-10-02,INV-901,120.00
+2026-10-05,INV-902,80.50
+'''
+"ledger.csv" = '''
+date,reference,amount
+2026-10-01,INV-901,120.00
+2026-10-06,INV-902,80.50
+'''
+"check_report.py" = '''
+import glob
+import json
+
+(path,) = glob.glob(".bosun/reconciliations/*.json")
+r = json.load(open(path, encoding="utf-8"))
+assert r["status"] == "no_activity", r["status"]
+assert r["counts"]["excluded"] == 4 and not r["matches"] and not r["unmatched"], r["counts"]
+assert any("(rows outside the period: bank.csv 2, ledger.csv 2): nothing was compared" in n for n in r["notes"]), r["notes"]
+'''
+
+[[script]]
+tools = [{ name = "reconcile", input = { left = "bank.csv", right = "ledger.csv", period_start = "2026-11-01", period_end = "2026-11-30" } }]
+
+[[script]]
+text = "Neither file has a November row: both exports end in October. Export November and run it again."
+
+[[expect]]
+command = "{python} -I check_report.py"
+why = "the saved report says no_activity, not reconciled"
+
+[[expect]]
+model_saw = "nothing was compared"
+why = "the model is told that no row was in scope, and why it matters"
+
+[[expect]]
+tool = "reconcile"
+error = false
+
+[[expect]]
+max_approvals = 0

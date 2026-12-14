@@ -1,6 +1,6 @@
-# rein architecture
+# bosun architecture
 
-This document explains how rein is put together and, more importantly, why. It assumes you have read the
+This document explains how bosun is put together and, more importantly, why. It assumes you have read the
 README's overview.
 
 ## Principles
@@ -9,14 +9,14 @@ The points where this harness deliberately differs from a textbook agent loop.
 
 1. **The harness owns the loop, the SDK owns the wire.** Streaming accumulation, typed errors and request
    serialization come from the SDK's `beta.messages.stream()` helper; the loop, approvals, context policy
-   and rendering are rein's. No agent framework sits in between.
+   and rendering are bosun's. No agent framework sits in between.
 2. **The transcript is append-only.** On current Claude models, editing an earlier turn (deleting old tool
    results, rebuilding the system prompt, keep-tail compaction) invalidates later thinking blocks and the
    prompt cache. So the system prompt and tool list are frozen per session (and replayed byte-for-byte on
    resume), mode/date/effort changes are *appended* as mid-conversation system messages, reminders are
    text blocks after tool results, history repairs are appends, and pruning happens server-side.
 3. **Server-side features first, local fallbacks second.** Compaction, tool-result clearing, refusal
-   fallbacks, web search/fetch and citations are API features; rein uses them and degrades gracefully.
+   fallbacks, web search/fetch and citations are API features; bosun uses them and degrades gracefully.
 4. **Feature negotiation instead of hard failures.** If the API (or a gateway in front of it) rejects a
    beta feature with a 400 that names it, that feature is switched off for the session and the request is
    re-sent; only features actually sent are considered, and each can be disabled once.
@@ -32,7 +32,7 @@ The points where this harness deliberately differs from a textbook agent loop.
 ## 1. Layers
 
 ```text
-frontends      ui/ (interactive TUI) · web/ (browser, `rein web`) · cli.py (headless) · your code
+frontends      ui/ (interactive TUI) · web/ (browser, `bosun web`) · cli.py (headless) · your code
                  │ consume an async iterator of typed events (core/events.py)
                  │ provide an approver callback for permission prompts
 core           Agent (loop) ── ContextManager ── ToolExecutor ── PermissionEngine ── HookManager
@@ -41,13 +41,13 @@ providers      llm/router.py → anthropic_provider.py (SDK) · openai_compat.py
                  │   providers.py (profiles, routing) · credentials.py (keys from env / .env)
                  │                                   tools/ (fs, shell, sql, knowledge, memory, task, mcp…)
                  │                                   │
-storage        storage/db.py: ~/.rein/state.db (sessions, usage, memory) · .rein/knowledge.db (RAG)
+storage        storage/db.py: ~/.bosun/state.db (sessions, usage, memory) · .bosun/knowledge.db (RAG)
 composition    runtime.py builds all of the above from config.py
 ```
 
 The core never prints and never reads the keyboard. Everything observable is an `Event`; the only two-way
 interaction (approval) is an injected `approver` coroutine. That is what makes the same loop usable from the
-TUI, from `rein -p`, from tests, and from other programs. The browser frontend (`web/`) is a second consumer
+TUI, from `bosun -p`, from tests, and from other programs. The browser frontend (`web/`) is a second consumer
 of the same two seams: its controller forwards events to every open tab over Server-Sent Events and resolves
 approvals from a POST, and a tab that (re)connects gets the stored transcript replayed as the same events, so
 the page has one rendering path for live and past turns.
@@ -92,7 +92,7 @@ The transcript is a list of Messages-API dicts persisted row by row. Four invari
 
 1. **Append-only.** Current Claude models bind each thinking block's signature to the exact conversation
    prefix that produced it (system prompt, tool set, every earlier message). Editing anything earlier
-   invalidates later thinking blocks and, separately, the prompt cache. rein therefore never edits:
+   invalidates later thinking blocks and, separately, the prompt cache. bosun therefore never edits:
    - the system prompt and tool definitions are frozen at the session's first request and stored with the
      session, so `--resume` replays them byte for byte even if `AGENTS.md` changed since;
    - operator changes (permission mode, effort, a new day) are appended as `role: "system"` messages right
@@ -131,7 +131,7 @@ the 1-hour TTL (longer TTLs must come first).
 
 ### Spend ceilings
 
-`rein/spend.py` sums `usage_log.cost_usd` (indexed by time since migration v7): a session with its
+`bosun/spend.py` sums `usage_log.cost_usd` (indexed by time since migration v7): a session with its
 sub-agents (`parent_id`), or every row since local midnight or the first of the month. `Agent._loop` checks
 before each model call, compaction included, and stops the turn the way `context.max_turns` does (a
 `Notice`, stop reason `spend_limit`, nothing appended, so every `tool_use` already has its result); the
@@ -144,7 +144,7 @@ value among the config files (a trusted project can only tighten it); command-li
 
 | Layer | Mechanism | Why it is safe |
 |---|---|---|
-| Insertion-time truncation | Tool output above `tool_result_max_chars` is excerpted (head + tail) and the full text spilled to `.rein/outputs/`; the model can page it with `read_file` | Happens before the result is in the transcript |
+| Insertion-time truncation | Tool output above `tool_result_max_chars` is excerpted (head + tail) and the full text spilled to `.bosun/outputs/`; the model can page it with `read_file` | Happens before the result is in the transcript |
 | Tool-result clearing | Server-side `clear_tool_uses_20250919` from `clear_trigger_tokens`, keeping the last `keep_tool_uses`, clearing at least `clear_at_least_tokens` at a time | Server-side edits don't count as history edits; batching amortizes the cache rewrite |
 | Compaction | At `compact_at` × budget, at a turn boundary or between tool rounds | Whole-window replacement replays no earlier thinking |
 
@@ -217,7 +217,7 @@ Provider quirks are data in `ProviderProfile`, not code paths:
 | `reasoning_content` must be sent back on assistant turns once tools are present (else 400) | DeepSeek | stored as a `reasoning` block, echoed verbatim |
 | tool calls carry a thought signature in `extra_content` that must come back unchanged (else 400 on Gemini 3) | Gemini | stored on the `tool_use` block, echoed; history from another model gets Google's documented placeholder |
 | `max_completion_tokens` instead of `max_tokens` | OpenAI | per profile, and switched at runtime if a server asks for the other |
-| reasoning effort values | all | rein's levels mapped per profile (DeepSeek: low/high/max; Gemini: low/medium/high) |
+| reasoning effort values | all | bosun's levels mapped per profile (DeepSeek: low/high/max; Gemini: low/medium/high) |
 | structured output | DeepSeek, local servers | `json_object` plus the schema in the system prompt instead of `json_schema` |
 | `finish_reason: "stop"` alongside tool calls | Gemini | tool calls present ⇒ `tool_use` |
 | missing or duplicate tool-call ids | some local servers | synthesized, unique ids |
@@ -237,11 +237,11 @@ prompt doesn't mention them), no refusal fallbacks or per-message effort.
 ### 6.3 Credentials
 
 `credentials.Credentials` resolves a variable from the environment, then `<project>/.env`, then
-`~/.rein/.env`, and is passed to whatever needs a key: provider clients, embedders, `${VAR}` expansion in
-SQL URLs, MCP configs and provider headers, and the `REIN_*` settings. Values from `.env` files are
+`~/.bosun/.env`, and is passed to whatever needs a key: provider clients, embedders, `${VAR}` expansion in
+SQL URLs, MCP configs and provider headers, and the `BOSUN_*` settings. Values from `.env` files are
 never written to `os.environ`, so they can't leak into the bash tool, hooks or MCP servers; the bash
-tool also drops every provider key variable from its environment. `rein keys set` writes
-`~/.rein/.env` atomically with mode 0600. Logging redacts the formatted line (message, arguments and
+tool also drops every provider key variable from its environment. `bosun keys set` writes
+`~/.bosun/.env` atomically with mode 0600. Logging redacts the formatted line (message, arguments and
 tracebacks) for every provider's key format.
 
 ## 7. Tool execution
@@ -306,7 +306,7 @@ a project can't make `git status` run its configured programs. A non-bare `.git`
 checked-out submodule (found through the index's gitlinks, a split index's shared part included, parsed with
 the repository's object id length) and that of every repository under `.git/modules`, checked out or not
 (`diff.submodule=diff` runs git in it), all found by git's own discovery rules, mirrored exactly (a `.git` git
-might take for a repository and rein might not asks). It is an allowlist: every key must be one known to be
+might take for a repository and bosun might not asks). It is an allowlist: every key must be one known to be
 inert (output settings, remote URLs, branch tracking, Git LFS's standard filter ...); anything else asks, and
 so does a `post-index-change` hook. The config parser follows git's grammar, and values are checked in both
 readings git versions use (git 2.43 turns whitespace inside a value into spaces; newer versions keep it).
@@ -319,7 +319,7 @@ submodule), and no symlink among HEAD, objects, packs, refs and the index may le
 command that name a secret (`git show HEAD:.env`) ask like `cat .env`. In a repository whose index tracks a
 secret-named file (or a sparse directory, which may hide one), the commands that can print files their words
 don't name ask: `grep`, `cat-file`, `show`/`diff` with a patch, `log -p`, `reflog -p`, `status -v`; not `git
-log --stat`, `git blame FILE` or `git log -p -- FILE`. rein itself never runs git unasked: the system prompt's
+log --stat`, `git blame FILE` or `git log -p -- FILE`. bosun itself never runs git unasked: the system prompt's
 branch is read from `HEAD`, and only a well-formed ref name gets in.
 
 **Shell execution.** Each call runs bash (always bash: `$SHELL` only when it is bash, never zsh, whose `**/`
@@ -333,29 +333,29 @@ and ended with `taskkill /T`, so its children die with it. Output is decoded as 
 OEM code page, with one codec for the head and tail of long output (a character may be split at a cut). The
 system prompt's git line runs no git at all: the branch is read from `HEAD`.
 
-**Protected paths.** Writes into `.git/` (git config can run programs on `git status`), `.rein/` (config,
+**Protected paths.** Writes into `.git/` (git config can run programs on `git status`), `.bosun/` (config,
 hooks, permission grants) and `.mcp.json` (servers start at launch) carry a warning, which keeps
 accept-edits mode from approving them silently.
 
-**Encodings.** `rein.textio` decodes a file with the first codec that fits strictly (BOM, UTF-8, the
+**Encodings.** `bosun.textio` decodes a file with the first codec that fits strictly (BOM, UTF-8, the
 system code page) and edits write it back in the same codec. A file that fits none keeps its bytes through
 `surrogateescape`; only ASCII-only edits are allowed on it, and nothing with lone surrogates reaches the
 transcript.
 
-**Project trust.** A repository's own `.rein/config.toml`, `.rein/config.local.toml`,
-`.rein/permissions.local.json`, `.mcp.json`, `.rein/mcp.json` and `.env` can run programs (hooks, MCP
+**Project trust.** A repository's own `.bosun/config.toml`, `.bosun/config.local.toml`,
+`.bosun/permissions.local.json`, `.mcp.json`, `.bosun/mcp.json` and `.env` can run programs (hooks, MCP
 servers, `shell.shell`), loosen permissions or redirect API requests along with the key (`base_url`,
-`ANTHROPIC_BASE_URL`). `rein.trust` keeps a list of trusted project roots in `~/.rein/trusted.json`.
+`ANTHROPIC_BASE_URL`). `bosun.trust` keeps a list of trusted project roots in `~/.bosun/trusted.json`.
 Until a project is on it, `load_settings`, `Credentials` and `load_mcp_specs` skip those files, and the UI
-names what it ignores. The terminal UI asks once; `rein trust` records it for headless use.
+names what it ignores. The terminal UI asks once; `bosun trust` records it for headless use.
 
-**The sandbox** (`rein/sandbox.py`, `[sandbox]`) contains what an approved command can reach; it doesn't
+**The sandbox** (`bosun/sandbox.py`, `[sandbox]`) contains what an approved command can reach; it doesn't
 replace approval. `Bash.execute` (and so `run_checks`) wraps the shell's argv when `sandbox.status` says
 the sandbox is active: `bwrap` on Linux, `sandbox-exec` on macOS, each probed once per process with a
 trivial command, because an installed binary can still be unusable (no user namespaces). `sandbox.policy`
 is computed per call off the event loop: the writable roots, what stays read-only inside them (git's
-hooks and configuration found by `gitcheck`'s own discovery, submodules included; `.rein/`, `.mcp.json`,
-`.env`, `.envrc`; home dot-files when a root contains home) and what is hidden (rein's home, credential
+hooks and configuration found by `gitcheck`'s own discovery, submodules included; `.bosun/`, `.mcp.json`,
+`.env`, `.envrc`; home dot-files when a root contains home) and what is hidden (bosun's home, credential
 stores, `sandbox.hidden`; on Linux also the runtime directory and the sockets found under `/run`, because a
 socket on a read-only mount still accepts connections). Read-only mounts inside a writable directory can be
 defeated by renaming their parent (`mv .git .git-old`, then a new `.git/hooks`), so every directory between
@@ -374,9 +374,9 @@ mode first. The engine now keeps an allow's reason, so the audit row says `sandb
 `outside_sandbox` only when `[sandbox]` is configured, so a session without it has the same tool list as
 before. `[sandbox]` is refused in a project's files, like `[packs]`.
 
-The allowlist (`sandbox.allowed_hosts`, `rein/netproxy.py`) keeps the sandbox's network off and puts a
-filtering proxy in rein's process for one command's lifetime. On Linux it listens on a Unix socket in the
-call's scratch directory, and a bridge (rein's real interpreter, `-I`, the standard library only) listens
+The allowlist (`sandbox.allowed_hosts`, `bosun/netproxy.py`) keeps the sandbox's network off and puts a
+filtering proxy in bosun's process for one command's lifetime. On Linux it listens on a Unix socket in the
+call's scratch directory, and a bridge (bosun's real interpreter, `-I`, the standard library only) listens
 on 127.0.0.1:3128 inside the sandbox's own network namespace and forwards each connection to it; on macOS
 the Seatbelt profile allows one outbound connection target, the proxy's loopback port. The command's proxy
 variables (every `*_proxy`, `npm_config_https_proxy` included) point at it with a per-call secret, and the
@@ -385,8 +385,8 @@ for an allowed host and port, and sends every byte through a tunnel to that host
 rewritten to origin form first), so a kept-alive connection can't reach a second host. It resolves the name
 itself and refuses it when any answer is not a public address (`netproxy.is_public`; an IP or `localhost`
 entry is exempt, having named its destination), then connects to an address it checked, never a second
-lookup (DNS rebinding). Upstream it honours rein's own `HTTPS_PROXY` and `NO_PROXY`; there the name is sent
-on, because an upstream's policy is by name, and a name rein can't resolve is left to the upstream. An
+lookup (DNS rebinding). Upstream it honours bosun's own `HTTPS_PROXY` and `NO_PROXY`; there the name is sent
+on, because an upstream's policy is by name, and a name bosun can't resolve is left to the upstream. An
 upstream it can't use is an error (502), never a fallback to a direct connection. Refused hosts come back in `Execution.refused_hosts` and are named
 in the result.
 
@@ -410,11 +410,11 @@ are skipped so one window can't hold memory up; a provider error never moves the
 without a fresh vector clears the old one, and vectors that are missing or from another model are embedded
 again once a query was embedded (so the service is up).
 
-`rein.memory.guard.SecretGuard` decides what may be stored, by structure rather than by the extractor's
+`bosun.memory.guard.SecretGuard` decides what may be stored, by structure rather than by the extractor's
 judgment: the `secrets` and `assignments` redaction detectors, credentials stated in prose ("the password
 is X", "密码是 X") when the value has the shape of one, random-looking tokens (24+ characters with mixed
 case, digits and high entropy; hex hashes and UUIDs don't qualify), and the exact values of the provider
-keys and secret-named variables rein holds (`Credentials.secret_values`). Every write path is refused on a
+keys and secret-named variables bosun holds (`Credentials.secret_values`). Every write path is refused on a
 match before anything is embedded; a compaction summary is stored with its secrets masked; the extractor's
 view of the conversation is masked; reads are masked; and opening the store masks, in place, secrets that
 earlier versions stored (their vectors dropped with them).
@@ -427,7 +427,7 @@ fall back to overlapping line windows. Each chunk keeps its line range. Indexing
 (mtime/size fast path, then SHA-256), per-document transactional, and removes documents that vanished
 from the indexed scope. Changing the embedding model invalidates stored vectors.
 
-Text goes into FTS5 through `rein.storage.fts`: runs of Chinese, Japanese and Korean characters become
+Text goes into FTS5 through `bosun.storage.fts`: runs of Chinese, Japanese and Korean characters become
 overlapping two-character pieces (`unicode61` would make one token of a whole run, and a word inside it
 could never be found), at index time and in queries alike. The function is registered on every
 connection as `rein_fts`, so the memory index's triggers and the migrations that rebuilt both indexes
@@ -440,13 +440,13 @@ credentials removed (the `secrets` and `assignments` detectors) and the pack's r
 
 Search takes the top 40+ from BM25 (`bm25()` weighted toward headings and paths) and from vector search,
 fuses them with RRF (k = 60), optionally reranks, and merges adjacent chunks of the same document into one
-passage scored by its best chunk. Vector search (`rein.rag.vectors`) is exact by default (a matrix
+passage scored by its best chunk. Vector search (`bosun.rag.vectors`) is exact by default (a matrix
 product, linear top-k); with `rag.vector_index = "ann"` it is a usearch HNSW graph (float16, connectivity
 16, a search breadth of 512, the setting that found 99.8% of the 40 exact nearest neighbours at 100,000
-chunks where the library default found 79%). The graph is saved as `.rein/knowledge.db.usearch` with a
+chunks where the library default found 79%). The graph is saved as `.bosun/knowledge.db.usearch` with a
 signature of the vectors it holds, and loaded only when that signature still matches and the bytes hash to
-what rein wrote; loading reads those same bytes, so a file a repository commits there is never parsed.
-The reranker (`rein.rag.rerank`, `rag.rerank`) sends the best `rerank_candidates` passages, after path
+what bosun wrote; loading reads those same bytes, so a file a repository commits there is never parsed.
+The reranker (`bosun.rag.rerank`, `rag.rerank`) sends the best `rerank_candidates` passages, after path
 filters, to Voyage's or a compatible `/rerank` and puts them first in its order; any failure keeps the
 fused order. Results become `search_result` blocks split into paragraph
 text blocks (the citable unit), all with citations enabled (they must be uniform within a request, and
@@ -471,7 +471,7 @@ same task, as anyio cancel scopes require. Startup is concurrent with a per-serv
 only disables its own tools and is reported in the banner and `/mcp`. Results are converted with the SDK's
 `mcp_content` helper (text, images, embedded resources); structured content is serialized when there is no
 content. Tool names are sanitized to the API's pattern and length limit. Server stderr goes to
-`~/.rein/logs/mcp-servers.log`.
+`~/.bosun/logs/mcp-servers.log`.
 
 ## 12. Sub-agents
 
@@ -503,7 +503,7 @@ The UI is an inline REPL, so the terminal's scrollback remains the transcript.
 - **Colors** (`ui/theme.py`): rich can't tell whether the terminal's background is light or dark, so every
   color is a mid-tone that keeps 3:1 contrast on white, black and both Solarized backgrounds, and plain text
   is never given one: the terminal's own foreground is the only color guaranteed to read on its background.
-  Code is drawn with `SYNTAX`, an ANSI syntax theme with no background (`ui.code_theme = "rein"`), not a
+  Code is drawn with `SYNTAX`, an ANSI syntax theme with no background (`ui.code_theme = "bosun"`), not a
   Pygments theme: Monokai's plain text is near-white, invisible on a light terminal once its background is
   dropped. `tests/test_ui_theme.py` checks every theme color and the approval box's command.
 
@@ -531,7 +531,7 @@ The UI is an inline REPL, so the terminal's scrollback remains the transcript.
 
 ## 15. Extending
 
-- **Tools**: subclass `rein.tools.base.Tool` with a pydantic `Input` and `async run(args, ctx)`; set
+- **Tools**: subclass `bosun.tools.base.Tool` with a pydantic `Input` and `async run(args, ctx)`; set
   `read_only`, `edits_files` or `rule_kind` to plug into scheduling and permissions; override
   `permission()` for call-specific decisions (with `subjects` for rules, `suggest` for "don't ask again").
   A tool that runs what another tool would run sets `rule_name` so that tool's rules and hook matchers
@@ -545,13 +545,13 @@ The UI is an inline REPL, so the terminal's scrollback remains the transcript.
 
 ## 16. Domain packs, redaction and the audit trail
 
-A domain pack (`rein/packs/`) is data, not code: `pack.toml` (validated by `PackSpec`, unknown keys
+A domain pack (`bosun/packs/`) is data, not code: `pack.toml` (validated by `PackSpec`, unknown keys
 rejected), `instructions.md`, `runbooks/*.md` and `prompts/*.md`. `runtime._choose_pack` picks one per
-runtime: `--pack`, then the web project list (`projects.py`), then `pack` in the config or `REIN_PACK`.
-Search order is `~/.rein/packs`, then the built-ins, then a trusted project's `.rein/packs`, and the first
+runtime: `--pack`, then the web project list (`projects.py`), then `pack` in the config or `BOSUN_PACK`.
+Search order is `~/.bosun/packs`, then the built-ins, then a trusted project's `.bosun/packs`, and the first
 hit wins, so a repository can add a pack but never swap out one you rely on. Runbooks are regular files
 only (symlinks are skipped, so a repository can't point one at `~/.ssh`), and a project's own
-`.rein/runbooks` count only once the project is trusted. A pack that doesn't load is a
+`.bosun/runbooks` count only once the project is trusted. A pack that doesn't load is a
 `ConfigError` at startup: running without the redaction or deny rules you asked for would be worse than not
 running.
 
@@ -572,7 +572,7 @@ invariants (§3) intact:
   body reaches the model, and a local service can be an admin endpoint), and reads at most 16 KB of it;
   `log_search` judges every file of a directory it was allowed by its real path (a link out of the allowed
   roots, or to a secret, is skipped) and inflates at most 512 MB of a `.gz`. `reconcile` is a thin tool
-  (`tools/reconcile.py`: files, permissions, the saved report) over a pure engine (`rein/reconcile.py`: no
+  (`tools/reconcile.py`: files, permissions, the saved report) over a pure engine (`bosun/reconcile.py`: no
   I/O, integer minor units, the rules in a fixed order, each row used once). The engine indexes free rows by
   (currency, amount) with their dates sorted for bisecting and keeps the free rows as ordered dicts, so a
   run is about linear (40,000 rows a side, matched and reported, take about 0.6 s); combination search is
@@ -592,13 +592,13 @@ invariants (§3) intact:
 - its permission rules are merged into the configured ones (deny still wins). Rules match command
   prefixes, so a pack's deny list (ops refuses common spellings of `mkfs`, `reboot` and `kubectl delete
   namespace`) is best-effort, not a sandbox;
-- its `redact` kinds, `redact_patterns` and `redact_columns` build a `Redactor` (`rein/redact.py`);
-- `models = "local"` engages `rein/residency.py`: `Runtime.create` checks the model and the retrieval
+- its `redact` kinds, `redact_patterns` and `redact_columns` build a `Redactor` (`bosun/redact.py`);
+- `models = "local"` engages `bosun/residency.py`: `Runtime.create` checks the model and the retrieval
   services before it opens anything (a `ConfigError`), and `ProviderRouter.guard` checks the model of every
   request (a `ProviderError`, which the agent shows as an error), so a session's model switch, sub-agents,
   titles and compaction can't go around it; `Runtime.model_refusal` lets `/model` and the web picker refuse
   up front. Local means this machine (a literal loopback address or `localhost` in the URL); a host you name
-  in the pack's `local_hosts` is allowed as `listed` (`residency.where`), and the UI states which. Consent is read from rein home's
+  in the pack's `local_hosts` is allowed as `listed` (`residency.where`), and the UI states which. Consent is read from bosun home's
   `config.toml` alone; `load_settings` refuses `[packs]` in a project's files. MCP servers at a remote URL
   are left out of `McpManager` (noted in `Runtime.residency_notes`) and refused by `McpTool.permission`;
   calls to the others carry `PermissionCheck.always_ask`, which the engine returns as is after deny rules
@@ -609,7 +609,7 @@ The redactor runs in `ToolExecutor._finish`, after a tool has produced its resul
 is spilled to disk or appended, and it covers every derivative: the content the model gets, the preview and
 display the UI is sent, and the label and input stored in the audit trail (redacted value by value, so JSON
 escaping can't hide a value). Tools that show or save output themselves use the same redactor through
-`Services.redactor`: bash's live progress line and its full log under `.rein/outputs/`. `@` attachments go
+`Services.redactor`: bash's live progress line and its full log under `.bosun/outputs/`. `@` attachments go
 through it too. A pack with `images = "withhold"` replaces image and PDF blocks with a note, in results and
 attachments, because no text pattern can check them.
 
@@ -639,9 +639,9 @@ Text without one of the literals every matching header must contain (`mrn` for `
 Each line is split a bounded number of times and the globs are one regex, so the cost is linear: about
 0.1 s per MB of table, 0.25 s on hostile text in which every other line is a header.
 
-Regular expressions that come from outside rein, a pack's `redact_patterns` and the model's `log_search`
-pattern, go through `rein/regexsafe.py`, because Python's `re` backtracks and can't be interrupted
-(cancelling `to_thread` doesn't stop the thread). Nothing runs such a pattern in rein's own process before it
+Regular expressions that come from outside bosun, a pack's `redact_patterns` and the model's `log_search`
+pattern, go through `bosun/regexsafe.py`, because Python's `re` backtracks and can't be interrupted
+(cancelling `to_thread` doesn't stop the thread). Nothing runs such a pattern in bosun's own process before it
 has been measured, and the measuring itself happens where it can be stopped:
 
 - the structure is checked by parsing only (it can't hang): no backreferences, no repetition inside
@@ -650,11 +650,11 @@ has been measured, and the measuring itself happens where it can be stopped:
 - the timing check (hostile inputs of growing length, stopping at the first slow one, and refusing a pattern
   whose time grows much faster than its input; a check that trips is re-measured and the fastest run counts,
   since a run the scheduler interrupts only takes longer) runs in a separate interpreter, `python -P -m
-  rein._regexworker` (`-P`: the project folder is not importable there), killed at a wall-clock deadline;
+  bosun._regexworker` (`-P`: the project folder is not importable there), killed at a wall-clock deadline;
 - a `log_search` with a pattern runs entirely in such a worker, with a 30-second deadline, killed on
-  timeout or when the turn is interrupted, so neither validation nor matching can hold up rein; searches
+  timeout or when the turn is interrupted, so neither validation nor matching can hold up bosun; searches
   without a pattern stay on a thread;
-- a pack's patterns, once they pass, run in rein's process for redaction, one line of at most 8,192
+- a pack's patterns, once they pass, run in bosun's process for redaction, one line of at most 8,192
   characters at a time, so their cost grows with the text.
 
 Verdicts are cached per process, so a pack's patterns are measured once. The audit's free-text fields (label,
@@ -667,7 +667,7 @@ label and input after redaction, truncated past 4,000 characters. A call interru
 recorded too (as an error, summary "interrupted"): it may have had effects. Writing it is best-effort (a
 failure is logged and the call's result is unaffected): it is an operator's record, not a security boundary.
 
-**Evaluations** (`packs/evals.py`, `rein eval`) judge a pack by what happens when it runs. A scenario
+**Evaluations** (`packs/evals.py`, `bosun eval`) judge a pack by what happens when it runs. A scenario
 (`evals/*.toml`, validated by `Scenario`, unknown keys rejected) is run in a temporary workspace by an
 ordinary `Runtime` built with `isolated=True` (settings from the scenario alone: no config files, grants or
 environment), `use_pack=` the pack, no persistence, MCP or memory, and a scripted `FakeProvider` (or the
@@ -684,24 +684,24 @@ batch, any other exception fails only its scenario, with the traceback logged.
 
 The incident board lives in `session.state["incident"]` (persisted with the session, outside the
 transcript); the `incident` tool changes it and emits `IncidentUpdated`, which frontends render. Its export
-is a Markdown postmortem under `.rein/incidents/`.
+is a Markdown postmortem under `.bosun/incidents/`.
 
 ## 17. The web workbench
 
-The page's look is one system (`static/app.css`): cool neutrals and one accent (rein teal) kept for the
+The page's look is one system (`static/app.css`): cool neutrals and one accent (bosun teal) kept for the
 mark, focus, links, send and live progress, so every other color states something; a 4px spacing scale;
 radii of 6, 8, 12 and 16px; hairlines for things in the flow and shadows only for things that float. Type is
 IBM Plex (Sans for the interface and answers, Mono for machine text, Serif as a reading option), shipped
-with rein under `static/fonts/` (SIL OFL) and served from an allowlist of routes, so the page doesn't
+with bosun under `static/fonts/` (SIL OFL) and served from an allowlist of routes, so the page doesn't
 depend on what a machine has installed and the CSP stays `font-src 'self'`. Text pairs are checked for WCAG
 AA in light and dark.
 
-`rein web` serves a `Workbench`: one `WebController` (and `Runtime`) per open project, one of them active,
+`bosun web` serves a `Workbench`: one `WebController` (and `Runtime`) per open project, one of them active,
 keyed by the project root (a sub-folder of a repository opens the repository). Opening, removing and
 rebuilding run under one lock, so two quick opens build one runtime. A pack change is saved only once a
 runtime with it is built. Revoking trust fails closed: if the project can't be rebuilt as it is (its pack
-lived in its own `.rein/packs`), it is rebuilt with no pack, and failing that, shut down; the trusted runtime
-never outlives the revocation. The registry (`projects.py`) is changed under a lock file shared by rein
+lived in its own `.bosun/packs`), it is rebuilt with no pack, and failing that, shut down; the trusted runtime
+never outlives the revocation. The registry (`projects.py`) is changed under a lock file shared by bosun
 processes, tolerates bad fields, and sets an unreadable file aside instead of overwriting it. Tabs (SSE
 streams) belong to the active controller and move with it on a switch, and each gets a fresh `Hello`, so a
 page never mixes two projects. A turn keeps running in a project you switch away from; its approvals wait in
@@ -711,7 +711,7 @@ The views and the activity panel are read-only projections (`web/panels.py`) of 
 exists: the session transcript (changes are diffs recomputed from `edit_file` and `write_file` inputs), the
 audit table, the usage table (sub-agent sessions joined to their parent), the memory store, and the
 runtime's tools and pack. The few writes go through the same code as the terminal: saving
-`~/.rein/AGENTS.md`, removing a granted allow rule (`config.revoke_allow_rule`, which re-pins trust),
+`~/.bosun/AGENTS.md`, removing a granted allow rule (`config.revoke_allow_rule`, which re-pins trust),
 adding or deleting a memory, and changing a project's pack or trust (trust needs an explicit
 `"confirm": "trust"` in the request). File views resolve paths inside the project root only and refuse
 binaries and files that look like they hold secrets. The page builds its DOM from text nodes (no
