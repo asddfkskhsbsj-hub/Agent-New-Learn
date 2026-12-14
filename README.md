@@ -38,7 +38,8 @@ secrets redacted before the model sees them and every tool call in an audit trai
   DeepSeek, OpenRouter, Ollama, vLLM and LM Studio. The model name picks the provider.
 - **Asks before it acts.** Edits, writes and commands need approval unless a rule you wrote allows them;
   only commands a strict allowlist proves read-only skip the prompt. A repository you clone can't change
-  Bosun's behavior until you trust it, and API keys are kept out of the commands it runs. An optional OS sandbox
+  Bosun's behavior until you trust it, API keys are kept out of the commands it runs, and credentials in what
+  it reads (logs, command output, config files) are redacted before the model sees them. An optional OS sandbox
   (bubblewrap on Linux, Seatbelt on macOS) keeps approved commands to the project, away from your
   credentials and off the network. See [SECURITY.md](SECURITY.md).
 - **Domain packs, evaluated.** `ops` (probes, `log_search`, incident board, postmortems), `software` and

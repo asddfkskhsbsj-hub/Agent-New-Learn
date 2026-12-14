@@ -131,10 +131,12 @@ sites). Writes are JSON-only POSTs; trusting a project needs an explicit confirm
 DOM from text (no `innerHTML`) under a Content-Security-Policy that allows only its own scripts and styles.
 Treat the link like a password; restarting Bosun revokes it.
 
-## Domain packs: redaction and the audit trail
+## Redaction and the audit trail
 
-A pack (`ops`, `software`, `data`, `finance`, `healthcare` or your own) can redact values before they reach
-the model: tool results, what the UI shows of them, the audit trail, bash's saved output and `@`
+Credentials in recognizable formats (private keys, AWS, GitHub, GitLab, Slack, OpenAI, Anthropic, Stripe,
+Google, npm, Hugging Face and SendGrid tokens, JWTs, passwords in URLs, bearer tokens) are redacted from what
+the model reads by default, with or without a pack (`redact_credentials = false` turns it off). A pack (`ops`,
+`software`, `data`, `finance`, `healthcare` or your own) can redact more values before they reach the model: tool results, what the UI shows of them, the audit trail, bash's saved output and `@`
 attachments. Values are found by pattern (with a checksum where one exists) and, for tables, by column
 header. The built-in packs except `software` also withhold images and PDFs, which text patterns can't check. Redaction is pattern matching: it
 lowers what leaves the machine and is not a guarantee. Values it doesn't recognize get through, and the

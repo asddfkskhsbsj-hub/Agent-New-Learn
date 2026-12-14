@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 from bosun import textio
-from bosun.config import Settings
+from bosun.config import DEFAULT_REDACT, Settings
 from bosun.core.messages import Block, text_block
 from bosun.paths import display_path, expand_user, is_within
 from bosun.redact import Redactor, describe
@@ -66,8 +66,14 @@ def expand_mentions(
                 block = {**block, "text": cleaned}
                 if note is not None:
                     note = Note(note.level, f"{note.text} · redacted {describe(counts)}")
-        elif block is not None and redactor and block.get("type") in ("image", "document"):
-            # sent as is (the pack keeps images): say so rather than imply redaction covered it
+        elif (
+            block is not None
+            and redactor
+            and block.get("type") in ("image", "document")
+            and set(redactor.names) - set(DEFAULT_REDACT)
+        ):
+            # sent as is (the pack keeps images): say so rather than imply the pack's redaction covered it.
+            # (Not for the default credential patterns alone: every image would carry the note.)
             note = Note(
                 "warn", f"{note.text if note else raw} · not redacted: images and PDFs can't be checked"
             )
