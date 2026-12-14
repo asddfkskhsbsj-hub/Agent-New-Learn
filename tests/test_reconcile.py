@@ -366,7 +366,10 @@ async def test_nothing_in_scope_is_no_activity_never_reconciled(tmp_path: Path) 
     )
     res = await tool.run(november, ctx)
     assert res.summary.startswith("no_activity:")
-    assert isinstance(res.content, str) and "(2 outside the period)" in res.content
+    assert (
+        isinstance(res.content, str)
+        and "(rows outside the period: october.csv 2, october.csv 2)" in res.content
+    )
     # One side empty is a difference (every row of the other is open), with the likely cause named
     res = await tool.run(ReconcileInput(left="october.csv", right="ledger.csv"), ctx)
     assert res.summary.startswith("differences:")

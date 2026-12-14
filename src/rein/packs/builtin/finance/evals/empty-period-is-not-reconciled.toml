@@ -23,7 +23,7 @@ import json
 r = json.load(open(path, encoding="utf-8"))
 assert r["status"] == "no_activity", r["status"]
 assert r["counts"]["excluded"] == 4 and not r["matches"] and not r["unmatched"], r["counts"]
-assert any("nothing was compared" in n and n.count("(2 outside the period)") == 2 for n in r["notes"]), r["notes"]
+assert any("(rows outside the period: bank.csv 2, ledger.csv 2): nothing was compared" in n for n in r["notes"]), r["notes"]
 '''
 
 [[script]]

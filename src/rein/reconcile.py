@@ -825,20 +825,22 @@ def report(
     notes = list(result.notes)
     in_scope = {s: sum(e.side == s for e in entries) for s in SIDES}
     outside = {s: sum(e.side == s for e in excluded) for s in SIDES}
-    why = {s: f" ({outside[s]} outside the period)" if outside[s] else "" for s in SIDES}
     if not entries and not rejected:
+        excluded_text = ", ".join(f"{sources[s].get('name', s)} {outside[s]}" for s in SIDES if outside[s])
         notes.append(
-            f"No row in scope in either file ({sources['left'].get('name', 'left')}{why['left']}, "
-            f"{sources['right'].get('name', 'right')}{why['right']}): nothing was compared. An empty export or "
-            "a wrong period looks just like a month without activity: confirm which it is."
+            "Neither file has a row in scope"
+            + (f" (rows outside the period: {excluded_text})" if excluded_text else "")
+            + ": nothing was compared. An empty export or a wrong period looks just like a month without "
+            "activity: confirm which it is."
         )
     else:
         opposite: tuple[tuple[Side, Side], ...] = (("left", "right"), ("right", "left"))
         for s, other in opposite:
             if not in_scope[s] and in_scope[other]:
                 notes.append(
-                    f"{sources[s].get('name', s)} ({s}) has no row in scope{why[s]}: every {other} row is "
-                    "unmatched. Check that export and the period."
+                    f"{sources[s].get('name', s)} ({s}) has no row in scope"
+                    + (f" ({outside[s]} outside the period)" if outside[s] else "")
+                    + f": every {other} row is unmatched. Check that export and the period."
                 )
     return {
         "schema": SCHEMA,
