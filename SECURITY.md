@@ -96,6 +96,9 @@ not belong on a production host.
   web UI lists them without ever showing or attaching them.
 - Bosun's log redacts keys; `bosun keys` and the startup banner warn when a `.env` is readable by others or
   not git-ignored.
+- Bosun's own folder (`~/.bosun`, or `BOSUN_HOME`), with your transcripts, memory and the audit trail, is
+  private to you on Linux and macOS (mode 700); one left open by an earlier version is closed at the next
+  start. On Windows it relies on your profile folder's permissions.
 
 What a child process inherits from Bosun's environment:
 

@@ -80,3 +80,19 @@ def test_a_custom_home_is_never_moved(tmp_path: Path, monkeypatch: pytest.Monkey
     monkeypatch.setenv("BOSUN_HOME", str(tmp_path / "elsewhere"))
     (tmp_path / ".rein").mkdir()
     assert migrate_legacy_home() is None and (tmp_path / ".rein").is_dir()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+def test_bosuns_folder_is_private_to_you(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Transcripts, memory and the audit trail live there: with the usual umask (022) a new folder would be
+    # readable by everyone on the machine.
+    from bosun.paths import bosun_home
+
+    old = os.umask(0o022)
+    try:
+        monkeypatch.setenv("BOSUN_HOME", str(tmp_path / "home"))
+        assert bosun_home().stat().st_mode & 0o777 == 0o700
+        (tmp_path / "home").chmod(0o755)  # one made by an earlier version is closed on the next start
+        assert bosun_home().stat().st_mode & 0o777 == 0o700
+    finally:
+        os.umask(old)

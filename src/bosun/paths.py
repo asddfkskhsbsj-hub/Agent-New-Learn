@@ -33,8 +33,17 @@ def migrate_legacy_home() -> str | None:
 
 
 def bosun_home() -> Path:
+    """Bosun's own folder: keys, transcripts, memory, the audit trail. Private to you (0700 on POSIX): with
+    the usual umask a new folder would let anyone on the machine read every conversation, and a folder that
+    is already open to others is closed the next time Bosun starts. Files inside need nothing more, since
+    no one else can enter the folder."""
     home = Path(os.environ.get("BOSUN_HOME", Path.home() / ".bosun")).expanduser()
-    home.mkdir(parents=True, exist_ok=True)
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            st = home.stat()
+            if st.st_mode & 0o077 and st.st_uid == os.getuid():
+                home.chmod(0o700)
     return home
 
 
