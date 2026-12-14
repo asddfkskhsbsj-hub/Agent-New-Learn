@@ -485,7 +485,9 @@ add. A tool that ignores the proxy has no network, and git over SSH can't work i
 git worktree whose git directory is outside the project can't commit from inside it (add that directory to
 `writable`). On Linux a background process (`npm run dev &`) ends with the command that started it,
 because each command gets its own process namespace: run long-lived servers yourself, or outside the
-sandbox.
+sandbox. For the same reason `ps`, `pgrep` or `top` in the sandbox see only the command's own processes, and
+the result says so; the ops pack's `probe processes` reads the host's table (with `state = "D"` for
+processes waiting on I/O) and runs outside the sandbox.
 
 **Linux** needs bubblewrap (`apt install bubblewrap`, `dnf install bubblewrap`, `pacman -S bubblewrap`)
 and unprivileged user namespaces. If `rein doctor` says bwrap doesn't work, they are probably restricted

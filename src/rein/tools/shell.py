@@ -91,6 +91,7 @@ class Execution:
     seconds: float
     cwd: Path  # the working directory it started in
     sandboxed: bool = False  # it ran in the OS sandbox (rein.sandbox)
+    own_pids: bool = False  # ...with a process table of its own (bubblewrap): ps sees only its processes
     refused_hosts: list[str] = dataclasses.field(default_factory=list)  # the allowlist kept it from these
 
 
@@ -202,6 +203,8 @@ class Bash(Tool):
             parts.append(f"[Working directory is now {ctx.cwd}]")
         if ran.refused_hosts:
             parts.append(refused_note(ran.refused_hosts))
+        if ran.own_pids and _lists_processes(args.command):
+            parts.append(_own_pids_note(ctx))
         if ran.sandboxed and (ran.timed_out or code not in (0, None)):
             parts.append(sandbox_note(ctx))
         last = [ln for ln in output.strip().splitlines() if ln.strip()]
@@ -348,8 +351,44 @@ class Bash(Tool):
             time.monotonic() - t0,
             cwd,
             sandboxed=boxed,
+            own_pids=boxed and box is not None and box.backend == "bwrap",
             refused_hosts=list(proxy.refused) if proxy is not None else [],
         )
+
+
+# Programs whose answer depends on which processes they can see: in a bubblewrap sandbox that is only the
+# command's own, so their result must not pass for the host's.
+_PROCESS_PROGRAMS = {
+    "ps",
+    "pgrep",
+    "pidof",
+    "pstree",
+    "top",
+    "htop",
+    "lsof",
+    "fuser",
+    "pkill",
+    "kill",
+    "killall",
+}
+
+
+def _lists_processes(command: str) -> bool:
+    parts = lex(command.strip())
+    if parts is None:  # (opaque: say it if one of the names appears at all)
+        return any(re.search(rf"(^|[\s;&|/(]){re.escape(p)}(\s|$)", command) for p in _PROCESS_PROGRAMS)
+    return any(p.texts and os.path.basename(p.texts[0]) in _PROCESS_PROGRAMS for p in parts)
+
+
+def _own_pids_note(ctx: ToolContext) -> str:
+    pack = ctx.services.pack
+    if pack is not None and "probe" in pack.spec.tools:
+        how = "use the probe tool (processes; state D for processes waiting on I/O) for the host's"
+    elif ctx.settings.sandbox.mode == "required":
+        how = "the sandbox is required here, so ask the user to check the host"
+    else:
+        how = "run it again with outside_sandbox: true for the host's, which asks the user"
+    return f"[In the sandbox this command saw only its own processes, not the host's: {how}.]"
 
 
 def refused_note(hosts: list[str]) -> str:

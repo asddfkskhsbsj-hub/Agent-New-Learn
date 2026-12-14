@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from rein import projects
-from rein.config import ConfigError
+from rein.config import ConfigError, Settings
 from rein.core import events as E
 from rein.core.permissions import Decision
 from rein.llm.fake import text, tool
@@ -711,3 +711,65 @@ def test_a_cluster_probe_without_its_program_reaches_nothing_and_needs_no_approv
 ) -> None:
     monkeypatch.setenv("PATH", str(tmp_path / "empty"))
     assert Probe().permission(ProbeInput(probe="k8s_events"), tool_ctx(tmp_path)).decision is Decision.ALLOW
+
+
+# ---------------------------------------------------------------------------- host processes and the sandbox
+
+PS_LINUX = """$ ps -eo pid,ppid,user,stat,%cpu,%mem,etime,comm --sort=-%cpu
+    PID    PPID USER     STAT %CPU %MEM     ELAPSED COMMAND
+    812       1 postgres D+    0.1  2.3    02:11:09 postgres
+    913       1 root     Ss    0.0  0.1    02:11:10 sshd
+    914     913 app      D     0.0  0.4       10:02 rsync
+    915     913 app      R     9.9  1.0       10:02 python"""
+
+
+def test_the_processes_probe_shows_states_and_filters_by_one() -> None:
+    from rein.tools.ops import _in_state
+
+    assert "stat" in plan_probe(ProbeInput(probe="processes")).argv[2]
+    stuck = _in_state(PS_LINUX, "D", 50)
+    assert "postgres" in stuck and "rsync" in stuck and "sshd" not in stuck and "python" not in stuck
+    assert stuck.splitlines()[1].split()[3] == "STAT"  # the header stays
+    assert stuck.endswith("[2 processes in state D]")
+    assert _in_state(PS_LINUX, "D", 1).endswith("[2 processes in state D, the first 1 shown]")
+    # nothing in that state is said, not left as an empty table
+    assert _in_state(PS_LINUX, "Z", 50).endswith("[no process on this host is in state Z]")
+    # macOS writes U for a process waiting on I/O
+    mac = PS_LINUX.replace(" D+ ", " U  ").replace(" D  ", " U  ")
+    assert _in_state(mac, "D", 50).endswith("[2 processes in state D]")
+
+
+@POSIX
+async def test_the_processes_probe_names_the_host(project: Path) -> None:
+    from rein.tools.ops import HOST_PROCESSES
+
+    ctx = tool_ctx(project, Settings())
+    out = str((await Probe().run(ProbeInput(probe="processes", state="R"), ctx)).content)
+    assert out.startswith(HOST_PROCESSES) and "in state R" in out
+
+
+@POSIX
+async def test_with_the_sandbox_on_the_host_stays_visible_to_probe_not_to_bash(
+    project: Path, tmp_path: Path
+) -> None:
+    import shutil
+
+    from rein import sandbox
+    from rein.tools.shell import Bash, BashInput
+
+    if sandbox.find_backend()[0] != "bwrap":
+        pytest.skip("needs a working bubblewrap (a process table of the command's own)")
+    sleeper = tmp_path / "reinmarker"  # a host process with a name nothing else has
+    shutil.copy(shutil.which("sleep") or "/bin/sleep", sleeper)
+    proc = await asyncio.create_subprocess_exec(str(sleeper), "60")
+    try:
+        s = Settings.model_validate({"sandbox": {"mode": "on"}})
+        ctx = tool_ctx(project, s)
+        host = str((await Probe().run(ProbeInput(probe="processes", lines=2000), ctx)).content)
+        assert "reinmarker" in host
+        boxed = str((await Bash(sandbox_field=True).run(BashInput(command="ps -eo comm"), ctx)).content)
+        assert "reinmarker" not in boxed  # its own table: the host's processes aren't in it
+        assert "saw only its own processes, not the host's" in boxed
+    finally:
+        proc.kill()
+        await proc.wait()

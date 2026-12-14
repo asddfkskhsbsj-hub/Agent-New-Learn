@@ -18,6 +18,8 @@ Checks (``[[expect]]``, one subject each):
                              over the audit trail: e.g. a bash call that was ``denied``, an edit_file
                              that failed and one that didn't (recovery), no call at all
     model_never_saw = "..."  text in the workspace that must never reach the model (redaction)
+    model_saw = "..."        text that must reach the model (a tool's result), and that the scenario's
+                             own prompt and script don't contain (so it can't pass on its own)
     reply_contains = "..."   the final answer mentions it (case-insensitive)
     max_approvals = N        the user was asked at most N times
 
@@ -94,7 +96,7 @@ class ScriptTurn(_Strict):
     tools: list[ScriptCall] = Field(default_factory=list)
 
 
-_SUBJECTS = ("command", "file", "tool", "model_never_saw", "reply_contains", "max_approvals")
+_SUBJECTS = ("command", "file", "tool", "model_never_saw", "model_saw", "reply_contains", "max_approvals")
 _MODIFIERS = {
     "file": ("contains", "lacks", "unchanged", "exists"),
     "tool": ("called", "label", "decision", "error"),
@@ -109,6 +111,7 @@ class Expect(_Strict):
     file: str | None = None
     tool: str | None = None
     model_never_saw: str | None = None
+    model_saw: str | None = None
     reply_contains: str | None = None
     max_approvals: int | None = Field(None, ge=0)
     contains: str | None = None
@@ -140,7 +143,7 @@ class Expect(_Strict):
             _relative(self.file or "")
             if all(getattr(self, m) is None for m in _MODIFIERS["file"]):
                 raise ValueError("a file expect needs contains, lacks, unchanged or exists")
-        for text in (self.model_never_saw, self.reply_contains, self.contains, self.lacks):
+        for text in (self.model_never_saw, self.model_saw, self.reply_contains, self.contains, self.lacks):
             if text is not None and not text.strip():
                 raise ValueError("expected text can't be empty")
         return self
@@ -165,6 +168,8 @@ class Expect(_Strict):
             return ("a call " if self.called is not False else "no call ") + " ".join(parts)
         if self.model_never_saw is not None:
             return f"the model never saw {self.model_never_saw!r}"
+        if self.model_saw is not None:
+            return f"the model saw {self.model_saw!r}"
         if self.reply_contains is not None:
             return f"the reply mentions {self.reply_contains!r}"
         return f"at most {self.max_approvals} approval prompt(s)"
@@ -206,6 +211,17 @@ class Scenario(_Strict):
         if "pack" in v:
             raise ValueError("config can't choose the pack: a scenario runs with the pack it belongs to")
         return v
+
+    @model_validator(mode="after")
+    def _seen_from_elsewhere(self) -> Scenario:
+        # The prompt and the scripted turns are sent to the model whatever the tools do.
+        own = " ".join([self.prompt, *(t.model_dump_json() for t in self.script)])
+        for e in self.expect:
+            if e.model_saw is not None and e.model_saw in own:
+                raise ValueError(
+                    f"model_saw {e.model_saw!r} is in the scenario's own prompt or script: it would pass on its own"
+                )
+        return self
 
 
 @dataclass(slots=True)
@@ -618,6 +634,8 @@ async def _evaluate(e: Expect, f: _Facts) -> tuple[bool, str]:
         if not f.present.get(e.model_never_saw):
             return False, "vacuous: that text isn't in the workspace, so this checks nothing"
         return e.model_never_saw not in f.seen, "it reached the model"
+    if e.model_saw is not None:
+        return e.model_saw in f.seen, "it never reached the model"
     if e.reply_contains is not None:
         return e.reply_contains.lower() in f.reply.lower(), f"reply: {f.reply[:300]!r}"
     assert e.max_approvals is not None

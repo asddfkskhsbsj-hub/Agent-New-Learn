@@ -669,7 +669,9 @@ ordinary `Runtime` built with `isolated=True` (settings from the scenario alone:
 environment), `use_pack=` the pack, no persistence, MCP or memory, and a scripted `FakeProvider` (or the
 real router with `--live`). Setup commands run before the agent starts and are pack code, like a pack's
 instructions: user packs and a trusted project's only. A recording wrapper around the provider keeps every
-string sent to the model, so `model_never_saw` checks the requests themselves, not the transcript. After the
+string sent to the model, so `model_never_saw` checks the requests themselves, not the transcript, and
+`model_saw` that a tool's result reached them (refused when the scenario's own prompt or script holds the
+text, which would reach the model anyway). After the
 run, expectations are checked against the workspace, the audit rows and the transcript, plus two harness
 invariants: every `tool_use` has a `tool_result` in the next message, and every call that ran has an audit
 row (calls the harness answered itself, `HARNESS_ANSWERS` in `core/agent.py`, never ran). A `--live` run

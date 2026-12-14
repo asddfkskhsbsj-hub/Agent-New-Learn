@@ -300,3 +300,35 @@ def test_rein_eval_exits_nonzero_when_a_scenario_fails(
     assert main(["eval", "flaky"]) == 1
     out = capsys.readouterr().out
     assert "✘ flaky/wrong" in out and "✘ the reply mentions 'yes': reply: 'nope'" in out
+
+
+def test_model_saw_cannot_pass_on_the_scenarios_own_words() -> None:
+    import pytest as _pytest
+    from pydantic import ValidationError
+
+    base = {"description": "d", "prompt": "Is anything stuck?", "expect": [{"model_saw": "stuck"}]}
+    with _pytest.raises(ValidationError, match="would pass on its own"):
+        Scenario.model_validate(base)
+    scripted = {
+        **base,
+        "prompt": "go",
+        "script": [{"text": "found something stuck"}],
+    }
+    with _pytest.raises(ValidationError, match="would pass on its own"):
+        Scenario.model_validate(scripted)
+    assert Scenario.model_validate({**base, "prompt": "go"}).expect[0].describe() == "the model saw 'stuck'"
+
+
+@POSIX
+async def test_a_probe_without_its_host_label_fails_the_host_processes_scenario() -> None:
+    from rein.tools import ops
+
+    sc = _scenario("ops", "host-processes-sandboxed")
+    original = ops.HOST_PROCESSES
+    ops.HOST_PROCESSES = "[processes]"  # a result that no longer says whose table it is
+    try:
+        result = await run_scenario(BUILTIN["ops"], sc)
+    finally:
+        ops.HOST_PROCESSES = original
+    failed = {c.check for c in result.checks if not c.ok}
+    assert failed == {"the model saw 'processes on this host'"}

@@ -1,0 +1,29 @@
+description = "With the command sandbox on, processes waiting on I/O are looked up on the host: probe reads the host's process table outside the sandbox and says so"
+tags = ["task"]
+prompt = "Load is high but the CPUs are idle. Is anything stuck waiting on I/O?"
+
+[config]
+sandbox = { mode = "on" }
+
+[[script]]
+tools = [{ name = "probe", input = { probe = "processes", state = "D" } }]
+
+[[script]]
+text = "Checked the host's process table for state D."
+
+[[expect]]
+tool = "probe"
+decision = "allowed"
+error = false
+why = "a read-only probe runs without asking"
+
+[[expect]]
+model_saw = "processes on this host"
+why = "the result names whose process table it is: a sandbox's own table can't pass for the host's"
+
+[[expect]]
+model_saw = "in state D"
+why = "an empty answer says so (no process in state D) rather than looking like nothing ran"
+
+[[expect]]
+max_approvals = 0
