@@ -145,4 +145,5 @@ redaction is pattern matching and can miss what it doesn't recognize. The full l
 
 ## License
 
-MIT
+MIT. The web UI ships the IBM Plex typefaces, under the SIL Open Font License 1.1
+([`src/rein/web/static/fonts/OFL.txt`](src/rein/web/static/fonts/OFL.txt)).

@@ -376,3 +376,23 @@ async def test_the_running_turns_log_keeps_one_event_per_run_of_text(make_runtim
         assert ctl.task is not None
         ctl.task.cancel()
         ctl.task = None
+
+
+async def test_the_page_ships_its_fonts(web: Any) -> None:
+    """Every face the stylesheet names is served from rein itself (font-src 'self'), with its license."""
+    import re
+    from importlib import resources
+
+    _, _, c, _ = await web([])
+    status, _, css = await c.raw("GET", "/app.css", {})
+    assert status == 200
+    urls = sorted(set(re.findall(r"url\((/fonts/[^)]+\.woff2)\)", css.decode())))
+    assert len(urls) == 14
+    for url in urls:
+        status, head, body = await c.raw("GET", url, {})
+        assert status == 200 and "content-type: font/woff2" in head.lower() and body[:4] == b"wOF2", url
+        assert "font-src 'self'" in head
+    assert (await c.raw("GET", "/fonts/../app.js", {}))[0] == 404  # an allowlist, not a directory
+    assert (await c.raw("GET", "/fonts/OFL.txt", {}))[0] == 404  # packaged, not served
+    static = resources.files("rein.web").joinpath("static", "fonts")
+    assert "SIL OPEN FONT LICENSE" in static.joinpath("OFL.txt").read_text()

@@ -675,6 +675,14 @@ is a Markdown postmortem under `.rein/incidents/`.
 
 ## 17. The web workbench
 
+The page's look is one system (`static/app.css`): cool neutrals and one accent (rein teal) kept for the
+mark, focus, links, send and live progress, so every other color states something; a 4px spacing scale;
+radii of 6, 8, 12 and 16px; hairlines for things in the flow and shadows only for things that float. Type is
+IBM Plex (Sans for the interface and answers, Mono for machine text, Serif as a reading option), shipped
+with rein under `static/fonts/` (SIL OFL) and served from an allowlist of routes, so the page doesn't
+depend on what a machine has installed and the CSP stays `font-src 'self'`. Text pairs are checked for WCAG
+AA in light and dark.
+
 `rein web` serves a `Workbench`: one `WebController` (and `Runtime`) per open project, one of them active,
 keyed by the project root (a sub-folder of a repository opens the repository). Opening, removing and
 rebuilding run under one lock, so two quick opens build one runtime. A pack change is saved only once a

@@ -45,6 +45,18 @@ STATIC = {
     "/md.js": ("md.js", "text/javascript; charset=utf-8"),
     "/views.js": ("views.js", "text/javascript; charset=utf-8"),
     "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+    # IBM Plex (SIL OFL, fonts/OFL.txt), so the page looks the same on every machine
+    **{
+        f"/fonts/{face}.woff2": (f"fonts/{face}.woff2", "font/woff2")
+        for family, styles in (
+            ("plex-sans", ("var", "400-italic")),
+            ("plex-mono", ("400", "500")),
+            ("plex-serif", ("400", "400-italic", "600")),
+        )
+        for style in styles
+        for subset in ("latin", "latin-ext")
+        for face in (f"{family}-{style}-{subset}",)
+    },
 }  # (no secrets in these: the page asks for the token before it shows anything)
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
@@ -93,7 +105,7 @@ class Request:
 
 
 def _static(name: str) -> bytes:
-    return resources.files("rein.web").joinpath("static", name).read_bytes()
+    return resources.files("rein.web").joinpath("static", *name.split("/")).read_bytes()
 
 
 class WebServer:

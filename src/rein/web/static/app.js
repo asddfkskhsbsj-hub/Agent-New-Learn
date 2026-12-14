@@ -143,7 +143,7 @@
   function setEmpty(empty) {
     main.classList.toggle("empty", empty);
     $("welcome").hidden = !empty;
-    if (!S.pending) input.placeholder = empty ? "How can I help you today?" : "Reply to rein…";
+    if (!S.pending) input.placeholder = empty ? "Describe a task, or type / for commands" : "Reply to rein…";
     $("starters").hidden = !empty || !$("starters").childElementCount;
   }
 
@@ -265,8 +265,15 @@
     if (ev.name === "bash" && inp.command) return `$ ${inp.command}`;
     if (["read_file", "write_file", "edit_file"].includes(ev.name)) return null;
     if (ev.name === "todo_write" || ev.name === "exit_plan_mode") return null;
-    const s = JSON.stringify(inp, null, 2);
-    return s && s !== "{}" ? (s.length > 2400 ? s.slice(0, 2400) + "\n…" : s) : null;
+    const entries = Object.entries(inp).filter(([, v]) => v !== null && v !== undefined && v !== "");
+    if (!entries.length) return null;
+    const flat = (v) => (typeof v === "string" ? v : JSON.stringify(v));
+    // One short argument is already the row's label (glob **/*.py): nothing to add.
+    const { arg } = splitLabel(ev.label || "", ev.name);
+    const shown = arg.replace(/…$/, "").trim();
+    if (entries.length === 1 && shown && flat(entries[0][1]).replace(/\s+/g, " ").startsWith(shown)) return null;
+    const s = entries.map(([k, v]) => `${k}: ${flat(v)}`).join("\n");
+    return s.length > 2400 ? s.slice(0, 2400) + "\n…" : s;
   }
 
   function toolFinished(ev) {
@@ -671,9 +678,17 @@
   function approval(ev) {
     closeProse();
     hideWorking();
-    const card = el("div", "ask");
+    const card = el("div", `ask${ev.kind === "plan" ? " plan" : ev.warning ? " warn" : ""}`);
     const head = el("div", "ask-head");
-    head.append(icon(ev.kind === "plan" ? "plan" : "shield"), el("span", null, ev.kind === "plan" ? "Ready to start on this plan?" : ev.title));
+    // The tool's title says where it would run; that is a badge here, not part of the sentence.
+    let title = ev.kind === "plan" ? "Ready to start on this plan?" : ev.title || ev.label;
+    const where = / \((in|outside) the sandbox\)$/.exec(title);
+    if (where) title = title.slice(0, where.index);
+    const kind = ev.kind === "plan" ? "Plan" : ["bash", "run_checks"].includes(ev.tool) ? "Command" : ev.diff ? "File change" : "Tool call";
+    const titles = el("div", "ask-titles");
+    titles.append(el("span", "ask-kind", kind), el("span", "ask-title", title));
+    head.append(icon(ev.kind === "plan" ? "plan" : "shield"), titles);
+    if (where) head.append(el("span", `badge ${where[1] === "in" ? "ok" : "warn"}`, where[1] === "in" ? "Sandboxed" : "Outside the sandbox"));
     const body = el("div", "ask-body");
     if (ev.kind === "plan") {
       const p = el("div", "prose");
@@ -700,8 +715,8 @@
       if (ev.always) btn("outline", ev.always.replace(/`/g, ""), "always");
       btn("ghost", "Deny", "deny");
     }
-    const hint = el("p", "ask-hint", ev.kind === "plan" ? "Or type what should change, and press Enter." : "Or type what rein should do instead, and press Enter to deny with it.");
-    card.append(head, body, actions, hint);
+    actions.append(el("span", "ask-hint", ev.kind === "plan" ? "Or type what should change, and press Enter." : "Or reply below to deny it."));
+    card.append(head, body, actions);
     put(card);
     S.asks.set(ev.id, card);
     S.pending = ev.id;
@@ -765,11 +780,8 @@
       renderEffort(st);
       renderSessions(st);
       renderStarters(st);
-      const meta = $("meta");
-      const pct = Math.round(st.context * 100);
-      const ctx = el("span", pct >= 80 ? "hot" : "", `${pct}% context`);
-      meta.replaceChildren(ctx);
-      if (st.priced) meta.append(el("span", null, `$${st.cost.toFixed(2)}`));
+      renderStatus(st);
+      renderWelcome(st);
       if (!st.busy) { hideWorking(); S.activity = ""; }
       updateSend();
       emit("state", st);
@@ -998,6 +1010,43 @@
   }
 
   // ------------------------------------------------------------------ chrome
+
+  // The header's status: where commands run (the sandbox) and what the chat has used (context, spend).
+  function renderStatus(st) {
+    const items = [];
+    if (st.sandbox) {
+      const s = el("span", `stat ${st.sandbox.active ? "ok" : "warn"}`);
+      s.append(icon("shield"), el("span", "wide", st.sandbox.active ? "Sandboxed" : "No sandbox"));
+      s.title = `Sandbox: ${st.sandbox.summary}`;
+      items.push(s);
+    }
+    const pct = Math.round(st.context * 100);
+    const capped = st.priced && st.ceiling != null;
+    const hot = pct >= 80 || (capped && st.cost >= 0.8 * st.ceiling);
+    const use = el("button", `stat${hot ? " hot" : ""}`);
+    use.type = "button";
+    use.title = "Context and cost: open the Context panel";
+    use.append(el("span", st.priced ? "wide" : null, `${pct}% context`));
+    if (st.priced) {
+      use.append(el("span", "soft wide", "·"), el("span", null, capped ? `$${st.cost.toFixed(2)} of $${st.ceiling.toFixed(2)}` : `$${st.cost.toFixed(2)}`));
+    }
+    use.addEventListener("click", () => window.reinViews?.openPanelTab("context"));
+    items.push(use);
+    $("status").replaceChildren(...items);
+  }
+
+  const MODE_LINE = {
+    default: "You approve its edits and commands as it works.",
+    "accept-edits": "File edits apply without asking; commands still ask.",
+    plan: "Plan mode: rein looks around and proposes a plan before it changes anything.",
+    bypass: "Bypass mode: nothing asks for approval.",
+  };
+  function renderWelcome(st) {
+    const name = (st.project || "").split(/[\\/]/).filter(Boolean).pop() || "this project";
+    $("welcome-sub").replaceChildren(
+      "rein works in ", el("strong", null, name), st.pack ? ` with the ${st.pack.title} pack` : "", ". ", MODE_LINE[st.mode] || "",
+    );
+  }
 
   function renderSessions(st) {
     const nav = $("sessions");

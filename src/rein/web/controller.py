@@ -158,6 +158,8 @@ class WebController:
             "context": round(ctx.estimated_tokens() / max(1, ctx.budget()), 3),
             "cost": round(self.session.totals().cost_usd, 4),
             "priced": spec.priced,
+            "ceiling": self.rt.settings.spend.session_usd,  # (rein.spend: this chat's spend ceiling, if set)
+            "sandbox": self._sandbox(),
             "busy": self.busy,
             "project": str(self.rt.root),
             "sessions": [
@@ -190,6 +192,13 @@ class WebController:
             "local": where == "machine",
             "local_only": residency.local_only(self.rt.pack),
         }
+
+    def _sandbox(self) -> dict[str, Any] | None:
+        """Where the agent's commands run, for the header (None: the sandbox is off)."""
+        box = self.rt.sandbox_status()
+        if box.mode == "off":
+            return None
+        return {"active": box.active, "required": box.mode == "required", "summary": box.describe()}
 
     def push_state(self) -> None:
         self.broadcast(self.state())

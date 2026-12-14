@@ -44,9 +44,18 @@
 
   // ------------------------------------------------------------------ appearance (this browser only)
 
-  const PREFS = { theme: "system", font: "serif", width: "standard" };
+  const PREFS = { theme: "system", font: "sans", width: "standard" };
+  // Only what you chose is stored. Before v2 every save wrote the then-default font (serif) as well, so
+  // a stored font from then is no choice: it is dropped once.
+  function stored() {
+    try {
+      const s = JSON.parse(localStorage.getItem("rein-appearance") || "{}");
+      if (s.v !== 2) delete s.font;
+      return s;
+    } catch { return {}; }
+  }
   function prefs() {
-    try { return { ...PREFS, ...JSON.parse(localStorage.getItem("rein-appearance") || "{}") }; } catch { return { ...PREFS }; }
+    return { ...PREFS, ...stored() };
   }
   function applyPrefs(p = prefs()) {
     const root = document.documentElement;
@@ -56,9 +65,8 @@
     root.dataset.width = p.width;
   }
   function setPref(key, value) {
-    const p = { ...prefs(), [key]: value };
-    localStorage.setItem("rein-appearance", JSON.stringify(p));
-    applyPrefs(p);
+    localStorage.setItem("rein-appearance", JSON.stringify({ ...stored(), [key]: value, v: 2 }));
+    applyPrefs(prefs());
   }
   applyPrefs();
 
@@ -267,7 +275,7 @@
       const packCard = (p) =>
         h("article", { class: `card pack-card${p.name === active ? " on" : ""}` },
           h("div", { class: "card-top" },
-            h("div", { class: "card-text" }, h("p", { class: "card-title" }, p.title), h("p", { class: "card-sub" }, p.description))),
+            h("div", { class: "card-text" }, h("p", { class: "card-title" }, p.title), h("p", { class: "card-sub", title: p.description }, p.description))),
           h("div", { class: "card-meta" },
             badge(p.origin === "builtin" ? "built in" : p.origin, "muted"),
             ...p.tools.map((t) => badge(t)),
@@ -338,6 +346,13 @@
     if (open) renderPanel();
   }
   $("panel-toggle").addEventListener("click", () => panelOpen(panel.hidden));
+  function openPanelTab(name) {
+    tab = name;
+    subagentOpen = null;
+    localStorage.setItem("rein-panel-tab", name);
+    if (panel.hidden) panelOpen(true);
+    else renderPanel();
+  }
   document.addEventListener("keydown", (e) => {
     if (e.key === "/" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); panelOpen(panel.hidden); }
     if (e.key === "," && (e.ctrlKey || e.metaKey)) { e.preventDefault(); openSettings(); }
@@ -608,7 +623,7 @@
       const redraw = () => renderSettings();
       return h("div", { class: "set-list" },
         setting("Theme", "Follows the system unless you pick one.", seg([["system", "System"], ["light", "Light"], ["dark", "Dark"]], p.theme, (v) => { setPref("theme", v); redraw(); })),
-        setting("Reply font", "How rein's answers are set.", seg([["serif", "Serif"], ["sans", "Sans"]], p.font, (v) => { setPref("font", v); redraw(); })),
+        setting("Reply font", "How rein's answers are set.", seg([["sans", "Sans"], ["serif", "Serif"]], p.font, (v) => { setPref("font", v); redraw(); })),
         setting("Chat width", null, seg([["standard", "Standard"], ["wide", "Wide"]], p.width, (v) => { setPref("width", v); redraw(); })),
         h("p", { class: "set-foot" }, "Appearance is saved in this browser only."));
     },
@@ -731,5 +746,5 @@
     },
   };
 
-  window.reinViews = Object.freeze({ showView, openSettings, panelOpen });
+  window.reinViews = Object.freeze({ showView, openSettings, panelOpen, openPanelTab });
 }
