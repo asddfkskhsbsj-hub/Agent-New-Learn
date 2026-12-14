@@ -369,6 +369,10 @@ def decision_problem(left: Sequence[tuple[str, Decimal]], right: Sequence[tuple[
     return None
 
 
+def _days_between(a: Entry, b: Entry) -> int | None:
+    return abs((a.date - b.date).days) if a.date is not None and b.date is not None else None
+
+
 def _order(e: Entry) -> tuple[dt.date, int]:
     return (e.date or dt.date.min, e.row)
 
@@ -499,14 +503,14 @@ class _Matcher:
                 self._take("reference+amount", [a], [b])
 
     def reversals(self) -> None:
-        """An entry and its negative under one reference, on one side, cancel out. With as many rows of the
-        amount as of its negative, all of them cancel whichever reverses which, and they are taken as one group.
-        With more of one than the other some are left, and which ones can't be told from the file (a posting,
-        its reversal and a new posting: was the first or the last one reversed?): none is taken by position. A
-        split can still settle the reference against the other side; reviews() lists what stays."""
+        """An entry and its negative under one reference, on one side, dated within the window: a posting and
+        its reversal. Nothing else is taken, because the reference and amount alone don't make two rows one
+        transaction: several rows of either sign (which reverses which?), a pair further apart than the window
+        (a reversal, or a refund and a new charge?) or an undated one stay free. A split can still settle the
+        reference against the other side, and reviews() lists what stays."""
         for s in SIDES:
             for rows in self._reversible(s).values():
-                if sum(e.amount > 0 for e in rows) * 2 == len(rows):
+                if len(rows) == 2 and (days := _days_between(*rows)) is not None and days <= self.window:
                     self._take("reversal", rows if s == "left" else [], rows if s == "right" else [])
 
     def _reversible(self, side: Side) -> dict[tuple[str, str, int], list[Entry]]:
@@ -518,11 +522,15 @@ class _Matcher:
         return {k: rows for k, rows in groups.items() if len({e.amount > 0 for e in rows}) == 2}
 
     def splits(self) -> None:
+        """One row on one side equal to all of its reference's rows on the other (an invoice paid in parts, a
+        payment of several lines). Many rows on both sides with equal totals prove only that the sums agree,
+        not which rows belong together, so they go to review."""
         for g in self._by_key(with_amount=False).values():
             lt, rt = g["left"], g["right"]
             if len({e.amount for e in lt + rt}) == 1:
                 continue  # rows of one amount are no split: that is rule 1's group, which it left for review
-            if lt and rt and len(lt) + len(rt) > 2 and sum(e.amount for e in lt) == sum(e.amount for e in rt):
+            one_to_many = (len(lt) == 1 and len(rt) > 1) or (len(rt) == 1 and len(lt) > 1)
+            if one_to_many and sum(e.amount for e in lt) == sum(e.amount for e in rt):
                 self._take("split", lt, rt)
 
     def by_amount_and_date(self) -> None:
@@ -677,6 +685,16 @@ class _Matcher:
             lt, rt = by_side["left"], by_side["right"]
             if lt and rt:
                 delta = sum(e.amount for e in lt) - sum(e.amount for e in rt)
+                if (
+                    delta == 0
+                ):  # equal totals over several rows on each side (splits() takes one-to-many only)
+                    add(
+                        "ambiguous",
+                        lt + rt,
+                        f"reference {(lt + rt)[0].reference}: {len(lt)} left and {len(rt)} right rows with equal "
+                        "totals, but which rows belong together can't be told from the files: match them by hand",
+                    )
+                    continue
                 add(
                     "partial",
                     lt + rt,
@@ -691,18 +709,19 @@ class _Matcher:
                         f"reference {e.reference} {format_minor(e.amount, self.places(e.currency))} is already matched once: "
                         "a duplicate posting or payment?",
                     )
-        # An amount and its negative under one reference on one side, in unequal numbers (reversals took the
-        # equal ones): they cancel in part, but which rows are left can't be told.
+        # An amount and its negative under one reference on one side that reversals() didn't take.
         for s in SIDES:
             for (currency, _key, size), rows in self._reversible(s).items():
                 pos = sum(e.amount > 0 for e in rows)
                 amount = format_minor(size, self.places(currency)) + (f" {currency}" if currency else "")
+                days = _days_between(*rows) if len(rows) == 2 else None
+                apart = f" dated {days} days apart" if days is not None else ""
                 add(
                     "ambiguous",
                     rows,
                     f"reference {rows[0].reference} on the {s}: {pos} row{'s' if pos != 1 else ''} of {amount} "
-                    f"and {len(rows) - pos} of -{amount}: they cancel in part, but which rows are left can't be told "
-                    "from the file: match them by hand",
+                    f"and {len(rows) - pos} of -{amount}{apart}: reversals, or separate transactions? That can't "
+                    "be told from the file: match them by hand",
                 )
         by_key_amount: dict[tuple[str, int], list[Entry]] = defaultdict(list)
         for s in SIDES:

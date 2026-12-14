@@ -307,11 +307,11 @@ period (an empty export, a wrong period, or a month without activity: they look 
 "no_activity", never "reconciled", and a note says so. Rows match, each at most once, by reference and amount
 (when one reference and amount is on several rows of a side, as with a duplicate payment or a reference reused
 every month, only rows whose dates make them each other's one counterpart within the window are paired, never
-rows in file order); as a reversal (an entry and its negative with one reference, on one side; with more of
-one than the other, which rows are left can't be told, so none is paired and they go to review); as a split
-(one reference's rows of different amounts summing to the same total on both sides); by amount within
-`date_window_days` (default 3) when each row is the other's only candidate; and as a combination (one row
-equal to the sum of 2 to 4 others in the window, when only one set adds up). A row with more than one
+rows in file order); as a reversal (an entry and its negative with one reference, on one side, dated within
+the window; several of either sign, or a pair further apart, go to review); as a split (one row equal to the
+sum of its reference's rows on the other side; equal totals over several rows on both sides go to review); by
+amount within `date_window_days` (default 3) when each row is the other's only candidate; and as a combination
+(one row equal to the sum of 2 to 4 others in the window, when only one set adds up). A row with more than one
 candidate is never matched: it is listed for review as ambiguous, with partial payments, duplicates and
 currency mismatches. Rows whose reference appears on both sides are settled by the reference rules or
 reviewed, never paired with another reference by amount. The tie-out per currency (left total - right total =
