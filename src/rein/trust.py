@@ -10,7 +10,9 @@ Some files a repository can ship change what rein does on its own, before any ap
 * ``.env``: ``REIN_*`` settings (``REIN_PERMISSION_MODE=bypass``) and endpoint overrides such as
   ``ANTHROPIC_BASE_URL``, next to keys;
 * ``.rein/knowledge.db``: a knowledge index whose passages the model would be given as search results
-  (rein writes it there itself; it is git-ignored, so one that comes with a repository was put there).
+  (rein writes it there itself; it is git-ignored, so one that comes with a repository was put there);
+* ``.rein/packs/<name>/pack.toml``: a project's own domain pack, with its permission rules (commands
+  allowed without asking) and ``log_dirs`` (folders read without asking).
 
 A cloned repository could use any of them to run code or send your API key elsewhere, so they take
 effect only in projects you trust: the terminal UI asks once per project, and ``rein trust`` records
@@ -53,6 +55,18 @@ PROJECT_FILES = (
 FINGERPRINTED = tuple(f for f in PROJECT_FILES if f != ".rein/knowledge.db")
 
 
+def _pack_manifests(root: Path) -> list[str]:
+    """The project's own packs' manifests (``.rein/packs/<name>/pack.toml``), in a fixed order. Their
+    instructions, prompts and runbooks are text the model reads, like AGENTS.md; the manifest holds what
+    acts without asking (allow rules, log_dirs)."""
+    base = root / ".rein" / "packs"
+    try:
+        names = sorted(d.name for d in base.iterdir() if (d / "pack.toml").is_file())
+    except OSError:
+        return []
+    return [f".rein/packs/{n}/pack.toml" for n in names]
+
+
 def _store() -> Path:
     return rein_home() / "trusted.json"
 
@@ -64,7 +78,7 @@ def _key(root: Path) -> str:
 def fingerprint(root: Path) -> str:
     """SHA-256 over the trust-sensitive files that exist (names and contents)."""
     h = hashlib.sha256(b"rein-trust-v2\0")
-    for name in FINGERPRINTED:
+    for name in (*FINGERPRINTED, *_pack_manifests(root)):
         f = root / name
         try:
             data = f.read_bytes() if f.is_file() else None
@@ -141,7 +155,9 @@ def repin(root: Path) -> None:
 
 def project_files(root: Path) -> list[Path]:
     """The project's configuration files that need trust (those that exist)."""
-    return [root / f for f in PROJECT_FILES if (root / f).is_file()]
+    return [root / f for f in PROJECT_FILES if (root / f).is_file()] + [
+        root / f for f in _pack_manifests(root)
+    ]
 
 
 def untrusted_files(root: Path) -> list[Path]:
