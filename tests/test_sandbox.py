@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
@@ -242,6 +243,25 @@ def test_leaving_the_sandbox_asks_even_when_a_rule_or_mode_would_allow_the_comma
     assert (
         eng.evaluate(bash, _bash_args("npm run build", outside_sandbox=True), ctx).decision is Decision.DENY
     )
+
+
+async def test_a_failure_preparing_the_sandbox_leaves_nothing_behind(
+    tmp_path: Path, fake_backend: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    temp = tmp_path / "tmp"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+
+    def broken(*a: Any, **kw: Any) -> Any:
+        raise RuntimeError("wrap failed")
+
+    monkeypatch.setattr(sandbox, "wrap", broken)
+    root = tmp_path / "proj"
+    root.mkdir()
+    ctx = tool_ctx(root, _settings(allowed_hosts=["pypi.org"]))
+    with pytest.raises(RuntimeError):
+        await Bash(sandbox_field=True).execute(_bash_args("true"), ctx)
+    assert list(temp.iterdir()) == []  # no scratch directory, marker or proxy socket left
 
 
 def test_auto_allow_needs_the_network_off(tmp_path: Path, fake_backend: None) -> None:

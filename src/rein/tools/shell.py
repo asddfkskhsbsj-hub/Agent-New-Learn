@@ -312,13 +312,15 @@ class Bash(Tool):
                 stderr=asyncio.subprocess.STDOUT,
                 **group_kwargs(),
             )
-        except (OSError, ValueError) as e:  # ValueError: a NUL byte or an unencodable character
+        except BaseException as e:  # nothing it set up may outlive it: the marker, a listening proxy, scratch
             _read_marker(marker)  # removes it
             _remove(script_file)
             if proxy is not None:
                 await proxy.close()
             if scratch is not None:
                 shutil.rmtree(scratch, ignore_errors=True)
+            if not isinstance(e, OSError | ValueError):  # ValueError: a NUL byte or an unencodable character
+                raise
             return error(f"Could not start {shell}: {e}. {NO_BASH_HELP}", summary="shell failed to start")
         capture = _Capture(ctx, args)
         timed_out = False
