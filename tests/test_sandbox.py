@@ -258,7 +258,9 @@ async def test_a_failure_preparing_the_sandbox_leaves_nothing_behind(
     monkeypatch.setattr(sandbox, "wrap", broken)
     root = tmp_path / "proj"
     root.mkdir()
-    ctx = tool_ctx(root, _settings(allowed_hosts=["pypi.org"]))
+    # (no allowlist: its proxy listens on a Unix socket, which the pretended bubblewrap would need from a
+    # platform that has short Unix socket paths; the same cleanup closes it)
+    ctx = tool_ctx(root, _settings())
     with pytest.raises(RuntimeError):
         await Bash(sandbox_field=True).execute(_bash_args("true"), ctx)
     assert list(temp.iterdir()) == []  # no scratch directory, marker or proxy socket left
