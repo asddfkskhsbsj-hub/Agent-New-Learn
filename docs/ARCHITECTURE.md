@@ -382,8 +382,12 @@ the Seatbelt profile allows one outbound connection target, the proxy's loopback
 variables (every `*_proxy`, `npm_config_https_proxy` included) point at it with a per-call secret, and the
 bypass lists are dropped. The proxy answers `CONNECT host:port` and absolute-form `http://` requests only
 for an allowed host and port, and sends every byte through a tunnel to that host (a plain HTTP request is
-rewritten to origin form first), so a kept-alive connection can't reach a second host. Upstream it honours
-rein's own `HTTPS_PROXY` and `NO_PROXY`. Refused hosts come back in `Execution.refused_hosts` and are named
+rewritten to origin form first), so a kept-alive connection can't reach a second host. It resolves the name
+itself and refuses it when any answer is not a public address (`netproxy.is_public`; an IP or `localhost`
+entry is exempt, having named its destination), then connects to an address it checked, never a second
+lookup (DNS rebinding). Upstream it honours rein's own `HTTPS_PROXY` and `NO_PROXY`; there the name is sent
+on, because an upstream's policy is by name, and a name rein can't resolve is left to the upstream. An
+upstream it can't use is an error (502), never a fallback to a direct connection. Refused hosts come back in `Execution.refused_hosts` and are named
 in the result.
 
 ## 8. Long-term memory

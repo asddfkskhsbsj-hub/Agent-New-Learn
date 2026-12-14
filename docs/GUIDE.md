@@ -488,7 +488,8 @@ let them fail to cache); tools that download need their hosts in `allowed_hosts`
 git over HTTPS; `*.example.com` covers subdomains, `host:8443` another port). Allowed hosts are reached
 through a proxy rein runs for each command, so a tool has to honour `HTTPS_PROXY` (pip, npm, yarn, cargo,
 go, curl and git do); a refused host is named in the command's result, so the model can tell you what to
-add. A tool that ignores the proxy has no network, and git over SSH can't work in the sandbox. A
+add. A listed name only reaches public addresses (one that resolves to `10.x`, `127.x` or `169.254.x` is
+refused): to reach a machine on your network, list its IP address (`10.0.0.5:8081`). A tool that ignores the proxy has no network, and git over SSH can't work in the sandbox. A
 git worktree whose git directory is outside the project can't commit from inside it (add that directory to
 `writable`). On Linux a background process (`npm run dev &`) ends with the command that started it,
 because each command gets its own process namespace: run long-lived servers yourself, or outside the

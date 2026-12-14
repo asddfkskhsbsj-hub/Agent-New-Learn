@@ -246,6 +246,121 @@ async def test_chains_through_reins_own_proxy(proxy_for: Any, monkeypatch: pytes
         server.close()
 
 
+def test_which_addresses_are_public() -> None:
+    for private in ("127.0.0.1", "10.1.2.3", "192.168.0.9", "169.254.169.254", "100.64.0.1", "0.0.0.0"):
+        assert not netproxy.is_public(private), private
+    for private in ("::1", "fe80::1%eth0", "fd00::5", "::ffff:10.0.0.1", "224.0.0.1", "ff02::1"):
+        assert not netproxy.is_public(private), private
+    for public in ("151.101.0.223", "2606:4700::6810:84e5", "::ffff:151.101.0.223"):
+        assert netproxy.is_public(public), public
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [["127.0.0.1"], ["10.0.0.7"], ["169.254.169.254"], ["::1"], ["151.101.0.223", "192.168.1.20"]],
+    ids=["loopback", "private", "link-local", "loopback-v6", "one-of-several"],
+)
+async def test_an_allowed_name_that_resolves_to_a_private_address_is_refused(
+    proxy_for: Any, monkeypatch: pytest.MonkeyPatch, answer: list[str]
+) -> None:
+    async def resolve(host: str, port: int) -> list[str]:
+        return answer
+
+    monkeypatch.setattr(netproxy, "resolve", resolve)
+    async with Origin() as origin:
+        p, port = await proxy_for(f"pypi.org:{origin.port}")
+        head = f"CONNECT pypi.org:{origin.port} HTTP/1.1\r\n".encode() + _auth(p) + b"\r\n"
+        reply, r, w = await _exchange(port, head)
+        reply += await asyncio.wait_for(r.read(), 5)
+        w.close()
+        assert reply.startswith(b"HTTP/1.1 403") and b"not a public address" in reply
+        assert p.refused == [f"pypi.org:{origin.port}"] and origin.received == b""
+
+
+async def test_the_connection_goes_to_the_address_checked_not_a_second_lookup(
+    proxy_for: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A rebinding name: public when checked, private when looked up again. Only one lookup happens, and the
+    # connection goes to the address that lookup returned (here the test's origin, counted as public).
+    answers = [["127.0.0.1"], ["10.9.9.9"]]
+    asked: list[str] = []
+
+    async def resolve(host: str, port: int) -> list[str]:
+        asked.append(host)
+        return answers[len(asked) - 1]
+
+    monkeypatch.setattr(netproxy, "resolve", resolve)
+    monkeypatch.setattr(netproxy, "is_public", lambda a: a == "127.0.0.1")
+    connected: list[str] = []
+    real = asyncio.open_connection
+
+    async def open_connection(host: str, port: int, **kw: Any) -> Any:
+        connected.append(host)
+        return await real(host, port, **kw)
+
+    monkeypatch.setattr(netproxy.asyncio, "open_connection", open_connection)
+    async with Origin() as origin:
+        p, port = await proxy_for(f"rebind.example:{origin.port}")
+        head = f"CONNECT rebind.example:{origin.port} HTTP/1.1\r\n".encode() + _auth(p) + b"\r\n"
+        reply, r, w = await _exchange(port, head)
+        assert reply.startswith(b"HTTP/1.1 200")
+        w.write(b"GET / HTTP/1.1\r\nHost: rebind.example\r\n\r\n")
+        await w.drain()
+        await asyncio.wait_for(r.readuntil(b"hello"), 5)
+        w.close()
+    assert asked == ["rebind.example"]
+    assert "rebind.example" not in connected and connected[-1] == "127.0.0.1"
+
+
+async def test_an_address_named_in_the_list_is_reached_as_named(proxy_for: Any) -> None:
+    async with Origin() as origin:
+        p, port = await proxy_for(f"127.0.0.1:{origin.port}")
+        head = f"CONNECT 127.0.0.1:{origin.port} HTTP/1.1\r\n".encode() + _auth(p) + b"\r\n"
+        reply, _, w = await _exchange(port, head)
+        w.close()
+        assert reply.startswith(b"HTTP/1.1 200")
+
+
+async def test_through_an_upstream_a_private_answer_is_still_refused(
+    proxy_for: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def resolve(host: str, port: int) -> list[str]:
+        return ["10.0.0.7"]
+
+    monkeypatch.setattr(netproxy, "resolve", resolve)
+    monkeypatch.setattr(netproxy.urllib.request, "getproxies", lambda: {"https": "http://127.0.0.1:9"})
+    p, port = await proxy_for("internal.example")
+    head = b"CONNECT internal.example:443 HTTP/1.1\r\n" + _auth(p) + b"\r\n"
+    reply, _, w = await _exchange(port, head)
+    w.close()
+    assert reply.startswith(b"HTTP/1.1 403") and p.refused == ["internal.example"]
+
+
+async def test_an_upstream_rein_cannot_use_never_means_going_direct(
+    proxy_for: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        netproxy.urllib.request, "getproxies", lambda: {"https": "https://proxy.corp.example:3129"}
+    )
+    connected: list[int] = []
+    real = asyncio.open_connection
+    async with Origin() as origin:
+
+        async def open_connection(host: str, port: int, **kw: Any) -> Any:
+            if port == origin.port:  # the proxy going direct (the test's own client connects elsewhere)
+                connected.append(port)
+            return await real(host, port, **kw)
+
+        monkeypatch.setattr(netproxy.asyncio, "open_connection", open_connection)
+        p, port = await proxy_for(f"localhost:{origin.port}")
+        head = f"CONNECT localhost:{origin.port} HTTP/1.1\r\n".encode() + _auth(p) + b"\r\n"
+        reply, r, w = await _exchange(port, head)
+        reply += await asyncio.wait_for(r.read(), 5)
+        w.close()
+        assert reply.startswith(b"HTTP/1.1 502") and b"only http:// proxies are supported" in reply
+        assert connected == [] and origin.received == b""
+
+
 # ------------------------------------------------------------------------------------------ live
 
 

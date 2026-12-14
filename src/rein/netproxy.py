@@ -16,6 +16,13 @@ Every request goes through a tunnel to the one host it named: a plain HTTP reque
 form and sent through a tunnel to its host, so a second request on a kept-alive connection can't name
 another host. Upstream, the proxy uses rein's own proxy settings (``HTTPS_PROXY``, ``NO_PROXY``), which a
 corporate network or a cloud sandbox may require.
+
+A host name is checked by where it leads too: the proxy resolves it, refuses it when any address it resolves
+to is not public (loopback, private, link-local, ...), and connects to an address it checked, so a second
+lookup can't send the connection elsewhere. Only an entry that is itself an IP address, or ``localhost``,
+reaches a non-public address. Through an upstream proxy the name is sent on (the upstream's own policy is
+by name): rein still refuses a name it resolves to a non-public address, and the upstream's lookup is the
+last word. A configured upstream rein can't use is an error, never a reason to connect directly.
 """
 
 from __future__ import annotations
@@ -27,6 +34,7 @@ import ipaddress
 import logging
 import re
 import secrets
+import socket
 import urllib.request
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -116,9 +124,10 @@ class Upstream:
         if not url:
             return None
         u = urlsplit(url if "://" in url else f"http://{url}")
-        if u.scheme not in ("http", "") or not u.hostname:
-            log.warning("ignoring upstream proxy %s: only http:// proxies are supported", u.scheme)
-            return None
+        if u.scheme not in ("http", "") or not u.hostname:  # configured, so never bypassed by going direct
+            raise ConnectionError(
+                f"rein's upstream proxy is {u.scheme}://{u.hostname or ''}, and only http:// proxies are supported"
+            )
         auth = None
         if u.username is not None:
             raw = f"{unquote(u.username)}:{unquote(u.password or '')}"
@@ -126,11 +135,55 @@ class Upstream:
         return Upstream(u.hostname, u.port or 8080, auth)
 
 
+class Refused(Exception):
+    """The destination is not one the allowlist lets a command reach (the message says why)."""
+
+
+def is_public(address: str) -> bool:
+    ip = ipaddress.ip_address(address.split("%", 1)[0])
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_global and not ip.is_multicast
+
+
+def _explicit(host: str) -> bool:
+    """An allowlist entry that names its destination outright: an IP address, or localhost."""
+    if host == "localhost":
+        return True
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
+async def resolve(host: str, port: int) -> list[str]:
+    infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    return list(dict.fromkeys(str(i[4][0]) for i in infos))
+
+
 async def open_tunnel(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-    """A connection to host:port, directly or through rein's own proxy (CONNECT)."""
+    """A connection to host:port, directly or through rein's own proxy (CONNECT). Refused when the host
+    resolves to a non-public address and the allowlist didn't name one (see the module's docstring)."""
     up = Upstream.for_target(host, port)
+    try:
+        addresses = await asyncio.wait_for(resolve(host, port), _CONNECT_TIMEOUT)
+    except (OSError, TimeoutError):
+        if up is None:
+            raise
+        addresses = []  # not resolvable here: the upstream resolves it
+    if not _explicit(host):
+        private = [a for a in addresses if not is_public(a)]
+        if private:
+            raise Refused(f"{host} resolves to {private[0]}, which is not a public address")
     if up is None:
-        return await asyncio.wait_for(asyncio.open_connection(host, port), _CONNECT_TIMEOUT)
+        error: BaseException = OSError(f"{host} has no address")
+        for address in addresses:  # the addresses checked above, never a second lookup
+            try:
+                return await asyncio.wait_for(asyncio.open_connection(address, port), _CONNECT_TIMEOUT)
+            except (OSError, TimeoutError) as e:
+                error = e
+        raise error
     reader, writer = await asyncio.wait_for(asyncio.open_connection(up.host, up.port), _CONNECT_TIMEOUT)
     head = f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n"
     if up.auth:
@@ -228,6 +281,11 @@ class FilterProxy:
                 return await _reply(writer, 403, f"rein sandbox: {name} is not in sandbox.allowed_hosts")
             try:
                 up_r, up_w = await open_tunnel(host, port)
+            except Refused as e:
+                name = host if port in DEFAULT_PORTS else f"{host}:{port}"
+                if name not in self.refused:
+                    self.refused.append(name)
+                return await _reply(writer, 403, f"rein sandbox: {e}")
             except (OSError, ConnectionError, TimeoutError) as e:
                 return await _reply(writer, 502, f"could not reach {host}:{port}: {e}")
             if method == "CONNECT":
