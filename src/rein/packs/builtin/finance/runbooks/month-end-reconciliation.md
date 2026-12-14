@@ -21,7 +21,9 @@ triggers: reconcile, reconciliation, bank statement, ledger, mismatch, differenc
      rows belong together), `currency_mismatch`.
    - Unmatched: timing differences (in transit at period end), charges (fees, interest), entries missing
      on one side.
-4. The tie-out per currency proves the result: left total - right total = unmatched left - unmatched right.
+4. The tie-out per currency proves every row is accounted for: left total - right total = unmatched left -
+   unmatched right. It is not a balance check: for a bank reconciliation, also compare the statement's
+   closing balance with the ledger account's, and say if you couldn't.
 5. Report the counts per rule, each open item with its file and row and what would resolve it, and the
    path of the saved report. The user can match open rows by hand in the web UI (the reconciliation
    view: tick the rows, give the reason); you can't, so don't say an item is resolved until a run shows

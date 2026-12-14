@@ -521,7 +521,9 @@
     for (const t of d.totals || []) {
       // Balanced means the unmatched rows explain the whole difference; the report states it as a fact.
       const explained = el("span", "recon-explained", t.balanced ? t.difference : "?");
-      explained.append(t.balanced ? badge("ties out", "ok") : badge("does not tie out", "danger"));
+      const tie = t.balanced ? badge("ties out", "ok") : badge("does not tie out", "danger");
+      tie.title = "Every row compared is matched or listed as open. This is not a check of account balances: compare the statement's closing balance with the ledger's as well.";
+      explained.append(tie);
       const table = gridTable(
         [t.currency || "", left, right, "Difference"],
         [["Total", t.left, t.right, t.difference], ["Unmatched", t.unmatched_left, t.unmatched_right, explained]],

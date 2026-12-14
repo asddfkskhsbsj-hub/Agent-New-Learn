@@ -391,6 +391,7 @@ async def test_the_tool_reports_saves_and_displays_the_result(tmp_path: Path) ->
     assert "Tie-out USD: left 1213.25, right 1075.75, difference 137.50" in res.content
     assert "duplicate: left rows 2, 3, right rows 2" in res.content and "[charge]" in res.content
     assert res.summary == "differences: 5 matched, 11 unmatched, 4 to review"
+    assert "it doesn't check account balances" in res.content  # a tie-out of rows, not a balance control
     (saved,) = (root / ".rein" / "reconciliations").glob("*-bank-vs-ledger.json")
     report = json.loads(saved.read_text(encoding="utf-8"))
     assert report["schema"] == "rein.reconciliation/1"

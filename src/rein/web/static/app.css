@@ -75,9 +75,12 @@
   --sp-8: 32px;
   --sp-10: 40px;
   /* type */
-  --sans: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif;
-  --serif: "IBM Plex Serif", "Iowan Old Style", Charter, Georgia, serif;
-  --mono: "IBM Plex Mono", ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  /* Plex has no CJK glyphs: Chinese, Japanese and Korean fall to the platform's own UI font, named before the
+     generic families so a Latin system font's few CJK glyphs aren't mixed in. */
+  --cjk-sans: "PingFang SC", "Hiragino Sans", "Microsoft YaHei", "Yu Gothic UI", "Malgun Gothic", "Noto Sans CJK SC";
+  --sans: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", var(--cjk-sans), sans-serif;
+  --serif: "IBM Plex Serif", "Iowan Old Style", Charter, Georgia, "Songti SC", "Noto Serif CJK SC", var(--cjk-sans), serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", Menlo, Consolas, var(--cjk-sans), monospace;
   --prose-font: var(--sans);
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
   /* layout */

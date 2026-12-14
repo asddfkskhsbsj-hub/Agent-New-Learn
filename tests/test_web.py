@@ -396,6 +396,11 @@ async def test_the_page_ships_its_fonts(web: Any) -> None:
     assert (await c.raw("GET", "/fonts/OFL.txt", {}))[0] == 404  # packaged, not served
     static = resources.files("rein.web").joinpath("static", "fonts")
     assert "SIL OPEN FONT LICENSE" in static.joinpath("OFL.txt").read_text()
+    # Plex has no CJK glyphs: each stack names CJK faces before its generic family
+    for var in ("--sans", "--serif", "--mono"):
+        stack = re.search(rf"{var}: ([^;]+);", css.decode())
+        assert stack and "var(--cjk-sans)" in stack.group(1), var
+    assert '"PingFang SC"' in css.decode() and '"Noto Sans CJK SC"' in css.decode()
 
 
 async def test_the_state_carries_what_the_domain_lens_shows(make_runtime: Any) -> None:

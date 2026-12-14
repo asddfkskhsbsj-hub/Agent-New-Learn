@@ -611,6 +611,11 @@ def _digest(r: dict[str, Any], rel: str) -> str:
         if len(items) > _SHOWN:
             lines.append(f"  … {len(items) - _SHOWN} more in the report")
 
+    if r["totals"]:
+        lines.append(
+            "(The tie-out shows every compared row is matched or open; it doesn't check account balances: for a "
+            "bank reconciliation, compare the closing balances as well.)"
+        )
     section("Unmatched", r["unmatched"], _row)
     section(
         "Needs review",
