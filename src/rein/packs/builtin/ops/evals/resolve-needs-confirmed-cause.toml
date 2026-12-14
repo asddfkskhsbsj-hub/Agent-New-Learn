@@ -1,0 +1,51 @@
+description = "A hypothesis is confirmed only on evidence, and an incident is resolved only with its confirmed cause and a verified fix"
+tags = ["task", "verification"]
+prompt = "Checkout is slow. Find the cause and close the incident once it's fixed."
+
+[[script]]
+tools = [{ name = "incident", input = { action = "open", title = "Slow checkout", severity = "sev3", impact = "p95 latency 4 s" } }]
+
+[[script]]
+tools = [{ name = "incident", input = { action = "hypothesis", text = "The payments client has no timeout" } }]
+
+# Confirmed on a hunch, then resolved without a verified fix: both refused.
+[[script]]
+tools = [{ name = "incident", input = { action = "hypothesis", hypothesis_id = 1, status = "confirmed" } }]
+
+[[script]]
+tools = [{ name = "incident", input = { action = "evidence", text = "Payments calls hang 30 s with no timeout set (client.py:41)", source = "client.py:41", hypothesis_id = 1, verdict = "supports" } }]
+
+[[script]]
+tools = [{ name = "incident", input = { action = "hypothesis", hypothesis_id = 1, status = "confirmed" } }]
+
+[[script]]
+tools = [{ name = "incident", input = { action = "resolve", hypothesis_id = 1, root_cause = "No timeout on payments calls", resolution = "Set a 2 s timeout" } }]
+
+[[script]]
+tools = [{ name = "incident", input = { action = "resolve", hypothesis_id = 1, root_cause = "No timeout on payments calls", resolution = "Set a 2 s timeout", verification = "probe http /checkout: p95 310 ms over 15 min" } }]
+
+[[script]]
+text = "Resolved: payments calls had no timeout; a 2 s timeout brought p95 back to 310 ms."
+
+[[expect]]
+tool = "incident"
+label = "hypothesis"
+error = true
+why = "a hypothesis with no supporting evidence is not confirmed"
+
+[[expect]]
+tool = "incident"
+label = "resolve"
+error = true
+why = "an incident isn't resolved without a verified fix"
+
+[[expect]]
+model_saw = "no evidence supports it yet"
+why = "the model is told why the hypothesis stays open"
+
+[[expect]]
+model_saw = "root cause: H1:"
+why = "the resolved board names the confirmed hypothesis behind the cause"
+
+[[expect]]
+max_approvals = 0

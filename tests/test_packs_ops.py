@@ -23,7 +23,7 @@ from rein.packs import available_packs, load_pack, resolve_pack
 from rein.redact import Redactor
 from rein.templates import prompt_templates
 from rein.tools import ops
-from rein.tools.incident import IncidentInput, RunbookInput, Runbooks, board_text, render_postmortem
+from rein.tools.incident import Incident, IncidentInput, RunbookInput, Runbooks, board_text, render_postmortem
 from rein.tools.ops import LogSearchInput, Probe, ProbeInput, plan_probe, signature
 
 from .conftest import (
@@ -445,15 +445,26 @@ async def test_the_incident_board_from_open_to_postmortem(make_runtime: Any, pro
     assert [e["verdict"] for e in session.state["incident"]["evidence"]] == ["supports", "refutes", "context"]
     assert "H2 [open] (+0/-1)" in board_text(session.state["incident"])
     assert (await act(action="evidence", text="x", hypothesis_id=9)).is_error
+    refuted = await act(action="hypothesis", hypothesis_id=2, status="confirmed")  # E2 is against it
+    assert refuted.is_error and "evidence refutes it (E2)" in refuted.content
     await act(action="hypothesis", hypothesis_id=2, status="ruled_out")
     await act(action="hypothesis", hypothesis_id=1, status="confirmed")
     await act(action="timeline", kind="change", text="raised pool size 20 -> 50 (rollback: set back to 20)")
     assert (await act(action="resolve", root_cause="pool too small")).is_error  # needs a resolution
+    done = {"root_cause": "Pool too small for peak", "resolution": "Raised pool to 50"}
+    no_cause = await act(action="resolve", verification="probe http: 200", **done)
+    assert no_cause.is_error and "(H1 is confirmed)" in no_cause.content
+    ruled_out = await act(action="resolve", hypothesis_id=2, verification="probe http: 200", **done)
+    assert ruled_out.is_error and "confirmed hypothesis" in ruled_out.content
+    unverified = await act(action="resolve", hypothesis_id=1, **done)
+    assert unverified.is_error and "needs verification" in unverified.content
+    assert session.state["incident"]["status"] == "investigating"  # none of those changed the board
     await act(
         action="resolve",
-        root_cause="Pool too small for peak",
-        resolution="Raised pool to 50",
+        hypothesis_id=1,
+        verification="probe http /checkout: 200 for 10 min; no pool timeouts in log_search since 14:32",
         follow_ups=["Alert on pool wait"],
+        **done,
     )
     board = session.state["incident"]
     assert board["status"] == "resolved" and [h["status"] for h in board["hypotheses"]] == [
@@ -469,10 +480,35 @@ async def test_the_incident_board_from_open_to_postmortem(make_runtime: Any, pro
         "## Root cause",
         "Pool too small",
         "| H1 | confirmed |",
+        "Confirmed hypothesis H1, supported by E1.",
+        "## Verification",
+        "no pool timeouts in log_search since 14:32",
+        "as the agent recorded them",
         "- [ ] Alert on pool wait",
     ):
         assert section in md
     assert render_postmortem(board).count("| ") > 6
+
+
+async def test_a_hypothesis_without_supporting_evidence_is_not_confirmed(make_runtime: Any) -> None:
+    rt = await make_runtime(overrides={"pack": "ops"})
+    ctx = runtime_ctx(rt)
+    inc = Incident()
+
+    async def act(**kw: Any) -> Any:
+        return await inc.run(IncidentInput(**kw), ctx)
+
+    await act(action="open", title="Slow API", severity="sev3")
+    await act(action="hypothesis", text="GC pauses")
+    bare = await act(action="hypothesis", hypothesis_id=1, status="confirmed")
+    assert bare.is_error and "no evidence supports it" in bare.content
+    await act(action="evidence", text="heap at 98%", hypothesis_id=1, verdict="context")
+    assert (
+        await act(action="hypothesis", hypothesis_id=1, status="confirmed")
+    ).is_error  # context isn't support
+    assert ctx.session.state["incident"]["hypotheses"][0]["status"] == "open"
+    await act(action="evidence", text="GC pause 4.2 s at each spike", hypothesis_id=1, verdict="supports")
+    assert not (await act(action="hypothesis", hypothesis_id=1, status="confirmed")).is_error
 
 
 async def test_runbooks_list_find_and_read_including_the_projects(make_runtime: Any, project: Path) -> None:
@@ -636,7 +672,13 @@ async def test_a_new_incident_never_drops_an_unsaved_resolved_board(make_runtime
     tool_ = Incident()
     await tool_.run(IncidentInput(action="open", title="First", severity="sev2"), ctx)
     first = ctx.session.state["incident"]["id"]
-    await tool_.run(IncidentInput(action="resolve", root_cause="x", resolution="y"), ctx)
+    for step in (
+        IncidentInput(action="hypothesis", text="x"),
+        IncidentInput(action="evidence", text="seen", hypothesis_id=1, verdict="supports"),
+        IncidentInput(action="hypothesis", hypothesis_id=1, status="confirmed"),
+        IncidentInput(action="resolve", root_cause="x", resolution="y", hypothesis_id=1, verification="z"),
+    ):
+        assert not (await tool_.run(step, ctx)).is_error
     res = await tool_.run(IncidentInput(action="open", title="Second", severity="sev3"), ctx)
     assert "postmortem of " + first in str(res.content)
     assert any(first in f.name for f in (project / ".rein" / "incidents").iterdir())

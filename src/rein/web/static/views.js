@@ -469,8 +469,9 @@
           h("summary", null, icon("chev", "chev"), h("span", null, `Timeline · ${inc.timeline.length}`)),
           h("div", { class: "fold-body" }, inc.timeline.map((t) => h("div", { class: `tl ${t.kind}` }, h("span", { class: "tl-time" }, clock(t.ts)), h("span", null, t.text))))),
         inc.root_cause ? h("div", { class: "card resolved" },
-          h("p", { class: "section-label" }, "Root cause"), h("p", null, inc.root_cause),
+          h("p", { class: "section-label" }, "Root cause"), h("p", null, (inc.root_cause_hypothesis ? `H${inc.root_cause_hypothesis}: ` : "") + inc.root_cause),
           h("p", { class: "section-label" }, "Resolution"), h("p", null, inc.resolution),
+          inc.verification ? h("p", { class: "section-label" }, "Verified by") : null, inc.verification ? h("p", null, inc.verification) : null,
           inc.follow_ups.length ? h("ul", { class: "follow" }, inc.follow_ups.map((f) => h("li", null, f))) : null) : null,
         button([icon("open"), "Export postmortem"], async () => {
           const r = await api("incident/export");

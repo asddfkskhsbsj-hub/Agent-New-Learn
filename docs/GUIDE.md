@@ -275,17 +275,18 @@ Each pack ships scenarios that `rein eval` runs to show it does what this table 
 argument list with validated parameters and no shell, using the usual system tools (`df`, `ss`, `systemctl`,
 `journalctl`, `docker`, `kubectl`, ...) and saying so when one isn't installed. `http` probes ask every time,
 also for this machine (a local service can be an admin endpoint such as `kubectl proxy`, and its response goes
-to the model); `dns` and `tcp` checks ask unless they target this machine. Docker and Kubernetes probes
-ask when the configured daemon or cluster (`DOCKER_HOST`, the current Docker or kubectl context) is another
-machine, or when rein can't tell, and the prompt names it. `log_search` reads plain or gzipped
-logs from the workspace or the pack's log directories, filters by pattern, level and time window, and clusters
-similar lines into signatures with counts and first/last timestamps, so 40,000 lines become the five errors
-that matter. The `incident` tool keeps a board for the chat: severity, hypotheses with their status, evidence
-that supports or refutes each (a finding about a hypothesis must say which: it is never counted as support by
-default), a timeline, and on resolution a blameless postmortem written to `.rein/incidents/`
-(`/incident export` in the terminal, a button in the web panel). The agent is told to open an incident, check
-the runbooks, gather evidence before acting, propose the smallest reversible change with its rollback, and
-confirm the fix.
+to the model); `dns` and `tcp` checks ask unless they target this machine. Docker and Kubernetes probes ask
+when the configured daemon or cluster (`DOCKER_HOST`, the current Docker or kubectl context) is another
+machine, or when rein can't tell, and the prompt names it. `log_search` reads plain or gzipped logs from the
+workspace or the pack's log directories, filters by pattern, level and time window, and clusters similar lines
+into signatures with counts and first/last timestamps, so 40,000 lines become the five errors that matter. The
+`incident` tool keeps a board for the chat: severity, hypotheses with their status, evidence that supports or
+refutes each (a finding about a hypothesis must say which: it is never counted as support by default; a
+hypothesis is confirmed only with evidence for it and none against it, and resolving needs that confirmed
+hypothesis and how the fix was verified), a timeline, and on resolution a blameless postmortem written to
+`.rein/incidents/` (`/incident export` in the terminal, a button in the web panel). The agent is told to open
+an incident, check the runbooks, gather evidence before acting, propose the smallest reversible change with
+its rollback, and confirm the fix.
 
 **The software and data packs.** `run_checks` runs one of the project's verification commands and returns a
 digest instead of the raw output: passed or failed, the counts, the failing tests and error locations, the
