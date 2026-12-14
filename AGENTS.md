@@ -1,6 +1,6 @@
-# Working on bosun
+# Working on Bosun
 
-bosun is a local agent harness for Claude and OpenAI-compatible APIs (OpenAI, Gemini, DeepSeek, ...), with a
+Bosun is a local agent harness for Claude and OpenAI-compatible APIs (OpenAI, Gemini, DeepSeek, ...), with a
 terminal UI, a browser UI (`bosun web`) and a headless mode. Source in `src/bosun/`, tests in `tests/` (one
 module per subject), design notes in `docs/ARCHITECTURE.md`, the security model in `SECURITY.md`.
 
@@ -31,7 +31,7 @@ module per subject), design notes in `docs/ARCHITECTURE.md`, the security model 
   `tests/test_shell_policy.py` (the tables of commands that must ask and must keep running) and
   `tests/test_gitcheck.py`.
 - Commands the agent runs go through `Bash.execute`, so the OS sandbox (`bosun/sandbox.py`) applies to
-  them; `[sandbox]` is read from bosun home's `config.toml` only, and an `auto_allow` verdict needs the
+  them; `[sandbox]` is read from Bosun home's `config.toml` only, and an `auto_allow` verdict needs the
   network off. Live tests in `tests/test_sandbox.py` run wherever bubblewrap or sandbox-exec works.
 - A project's own config files (`.bosun/config.toml`, `.mcp.json`, `.env`, `.bosun/packs/`, ...) take effect
   only when the project is trusted (`bosun/trust.py`); keep anything that can run code or redirect requests
@@ -39,7 +39,7 @@ module per subject), design notes in `docs/ARCHITECTURE.md`, the security model 
 - What a tool returns, shows or saves goes through the redactor (`bosun/redact.py`, applied in the
   executor): the model's content, the UI's preview and display, the audit row, files a tool writes itself.
   Redaction detectors must stay linear in their input (`tests/test_redact.py` times them).
-- A regular expression that comes from outside bosun (a pack, the model) goes through `bosun/regexsafe.py`
+- A regular expression that comes from outside Bosun (a pack, the model) goes through `bosun/regexsafe.py`
   before it runs, and is measured or run only in its killable worker process.
 - Long-term memory stores nothing `bosun/memory/guard.py` finds a secret in, on every write path, and
   checks before any text goes to an embedding API; what it reads back is masked.
@@ -51,7 +51,7 @@ module per subject), design notes in `docs/ARCHITECTURE.md`, the security model 
   Tool families a pack can name are in `tools/families.py`.
 - Anything new that sends text to a service (a model, embeddings, a reranker) must be covered by
   `bosun/residency.py`, so a pack with `models = "local"` (healthcare) keeps its text on this machine;
-  consent comes only from bosun home's `config.toml`.
+  consent comes only from Bosun home's `config.toml`.
 - Domain computation is code with exact arithmetic, not the model's reading: `bosun/reconcile.py` is pure
   (no I/O), money is integer minor units, and an input it can't read exactly or a match it can't make
   uniquely is reported, never rounded or guessed.

@@ -1,6 +1,6 @@
-# Using bosun
+# Using Bosun
 
-The full reference for using bosun. The [README](../README.md) has the short version;
+The full reference for using Bosun. The [README](../README.md) has the short version;
 [SECURITY.md](../SECURITY.md) the security model; [bosun.example.toml](../bosun.example.toml) every
 configuration option.
 
@@ -17,7 +17,7 @@ configuration option.
 - [Spend ceilings](#spend-ceilings)
 - [Configuration](#configuration)
 - [What the parts do](#what-the-parts-do)
-- [Embedding bosun](#embedding-bosun)
+- [Embedding Bosun](#embedding-bosun)
 - [Platform notes and limits](#platform-notes-and-limits)
 
 ## Getting started
@@ -26,8 +26,10 @@ configuration option.
 DeepSeek or OpenRouter), or a local Ollama server. Optional: `ripgrep` for faster search, a Voyage API key
 for semantic retrieval.
 
+Bosun isn't on PyPI yet; install it from the repository (pipx or uv keep it in its own environment):
+
 ```bash
-pip install -e .                 # or: pipx install . / uv tool install .
+pipx install git+https://github.com/asddfkskhsbsj-hub/Agent-New-Learn.git
 ```
 
 Store your key once instead of exporting it in every shell. `bosun keys set` prompts without echoing and
@@ -42,11 +44,13 @@ bosun keys set deepseek           # or: anthropic, openai, gemini, openrouter
 bosun -m deepseek-flash           # interactive session; or set BOSUN_MODEL=deepseek-flash in .env
 ```
 
-`bosun keys` shows which keys were found and where (masked). Without `-m`, bosun uses `model.name` from the
+`bosun keys` shows which keys were found and where (masked). Without `-m`, Bosun uses `model.name` from the
 configuration (default `claude-opus-5-5`).
 
-Optional extras: `pip install -e ".[pdf]"` (PDF reading/indexing), `".[local-embeddings]"`
-(fastembed, offline embeddings), `".[dev]"` (tests and lint).
+Optional extras: `pdf` (PDF reading and indexing), `local-embeddings` (fastembed, offline embeddings) and
+`ann` (an HNSW vector index). Name them in the install:
+`pipx install "bosun-agent[pdf] @ git+https://github.com/asddfkskhsbsj-hub/Agent-New-Learn.git"`. Working on
+Bosun itself: clone it and `pip install -e ".[dev]"` (see [CONTRIBUTING.md](../CONTRIBUTING.md)).
 
 ### The bundled demo
 
@@ -57,7 +61,7 @@ MCP server, all pre-configured in `examples/.bosun/config.toml` and `examples/.m
 cd examples && bosun
 ```
 
-bosun first asks whether to trust the project, because its `.bosun/config.toml` and `.mcp.json` configure a SQL
+Bosun first asks whether to trust the project, because its `.bosun/config.toml` and `.mcp.json` configure a SQL
 connection and start an MCP server (see [SECURITY.md](../SECURITY.md#repositories-you-just-cloned)). Then ask,
 for example:
 
@@ -167,7 +171,7 @@ bosun -p "run the tests and fix failures" --allow "bash(pytest:*)" --permission-
 ```
 
 `--output-format` is `text` (final answer), `json` (result, session id, stop reason, tool calls, cost,
-duration) or `stream-json` (every event as a JSON line). Piped stdin is attached to the prompt (bosun waits up
+duration) or `stream-json` (every event as a JSON line). Piped stdin is attached to the prompt (Bosun waits up
 to 3 s for its first byte, then reads to the end). Without an
 interactive approver, any call that would need approval is refused and reported to the model, so runs never
 hang. Exit code 0 means the turn ended normally. `--max-cost 2.50` stops the run once its model calls
@@ -205,7 +209,7 @@ Around the chat is a small workbench, all of it local:
 - **Projects.** A project is a folder on this machine. The switcher at the top of the sidebar opens
   another folder in the same `bosun web`, and the open tabs follow it; a turn running in a project keeps
   running when you switch away. The list lives in `~/.bosun/projects.json`, with each project's pack.
-- **Artifacts** lists what bosun produced here (postmortems, long outputs it saved, files it wrote or
+- **Artifacts** lists what Bosun produced here (postmortems, long outputs it saved, files it wrote or
   edited), with a preview and **Attach to chat**. **Library** browses the project's files the same way;
   files that look like secrets are listed but never shown or attached.
 - **Plugins** shows the domain packs (switch the project's pack here), MCP servers and their tools, and
@@ -220,7 +224,7 @@ Around the chat is a small workbench, all of it local:
   in a terminal), permissions (mode, the rules in force, and removing an "Always allow" you granted),
   usage and cost for 7, 30 or 90 days, and long-term memory (search, add, forget).
 
-There are no accounts or billing: bosun is a local tool, and costs are computed from token usage and the
+There are no accounts or billing: Bosun is a local tool, and costs are computed from token usage and the
 model catalog's prices.
 
 The server is the standard library's asyncio and the page plain HTML, CSS and JavaScript, with no build
@@ -248,7 +252,7 @@ bosun config                # effective merged configuration as JSON
 
 ## Domain packs
 
-A domain pack is a folder of plain files that makes bosun good at one kind of work without changing its
+A domain pack is a folder of plain files that makes Bosun good at one kind of work without changing its
 code: instructions added to the system prompt, the extra tools it needs, permission rules, what to redact
 before anything reaches the model, runbooks the agent can search, prompt templates (slash commands) and
 starter prompts.
@@ -277,7 +281,7 @@ argument list with validated parameters and no shell, using the usual system too
 also for this machine (a local service can be an admin endpoint such as `kubectl proxy`, and its response goes
 to the model); `dns` and `tcp` checks ask unless they target this machine. Docker and Kubernetes probes ask
 when the configured daemon or cluster (`DOCKER_HOST`, the current Docker or kubectl context) is another
-machine, or when bosun can't tell, and the prompt names it. `log_search` reads plain or gzipped logs from the
+machine, or when Bosun can't tell, and the prompt names it. `log_search` reads plain or gzipped logs from the
 workspace or the pack's log directories, filters by pattern, level and time window, and clusters similar lines
 into signatures with counts and first/last timestamps, so 40,000 lines become the five errors that matter. The
 `incident` tool keeps a board for the chat: severity, hypotheses with their status, evidence that supports or
@@ -333,12 +337,12 @@ list longer than 200 rows shows 200 at a time, with First, Previous, Next and La
 saved report can be reached; rows you tick stay ticked when you change pages.
 
 **The healthcare pack.** No pattern can tell that "Jane" in "Jane was admitted" is a patient, so this pack
-runs on this machine: bosun refuses to start it, or to switch to a model, embedding service or reranker,
+runs on this machine: Bosun refuses to start it, or to switch to a model, embedding service or reranker,
 whose address isn't this machine (`localhost`, `127.0.0.1`, `::1`). A private-network address could be anyone's
 machine, so it counts as remote until you name it. Use `--model ollama/<model>`, name a server on your network
 you trust with this data in `local_hosts`, or, if your agreement with a provider covers it, allow any provider,
 in your own `~/.bosun/config.toml` (a project's config can't). Until you allow remote use, an MCP server reached
-by a URL that isn't allowed is not started (bosun says so at start), and every call to another MCP server asks
+by a URL that isn't allowed is not started (Bosun says so at start), and every call to another MCP server asks
 you, showing what it would send, even for a server marked `trust`. The web UI says, with each result, whether
 it stayed on this machine, went to a server you listed, or went elsewhere.
 
@@ -405,7 +409,7 @@ file = "prompts/refund.md"              # $ARGUMENTS is replaced with what follo
 
 with `instructions.md` next to it and runbooks as Markdown files in `runbooks/` (optional front matter gives
 `title:` and `triggers:`; otherwise the first line is the title; symlinks are skipped). A project's own
-`.bosun/runbooks/` are read once the project is trusted. A malformed or missing pack stops bosun with the
+`.bosun/runbooks/` are read once the project is trusted. A malformed or missing pack stops Bosun with the
 reason and how to choose another, rather than starting without its redaction and rules.
 
 ### Evaluating a pack
@@ -473,8 +477,8 @@ auto_allow = true      # optional: contained commands run without asking (only w
 ```
 
 or for one run with `bosun --sandbox on`. The agent's commands (`bash` and `run_checks`) then write only the
-project and temporary files, can't touch git hooks and configuration or bosun's own project files, can't
-read bosun's home or the usual credential stores, and have no network. [SECURITY.md](../SECURITY.md#the-boundary)
+project and temporary files, can't touch git hooks and configuration or Bosun's own project files, can't
+read Bosun's home or the usual credential stores, and have no network. [SECURITY.md](../SECURITY.md#the-boundary)
 lists exactly what is contained and what isn't. `/sandbox` shows what this project's commands can write,
 what stays read-only and what is hidden; `bosun doctor` says whether the sandbox works here. Approval prompts
 say "(in the sandbox)" or "(outside the sandbox)".
@@ -487,7 +491,7 @@ Typical adjustments: package managers keep caches in your home (`writable = ["~/
 let them fail to cache); tools that download need their hosts in `allowed_hosts` (`pypi.org` and
 `files.pythonhosted.org` for pip, `registry.npmjs.org` for npm, `github.com` and `codeload.github.com` for
 git over HTTPS; `*.example.com` covers subdomains, `host:8443` another port). Allowed hosts are reached
-through a proxy bosun runs for each command, so a tool has to honour `HTTPS_PROXY` (pip, npm, yarn, cargo,
+through a proxy Bosun runs for each command, so a tool has to honour `HTTPS_PROXY` (pip, npm, yarn, cargo,
 go, curl and git do); a refused host is named in the command's result, so the model can tell you what to
 add. A listed name only reaches public addresses (one that resolves to `10.x`, `127.x` or `169.254.x` is
 refused): to reach a machine on your network, list its IP address (`10.0.0.5:8081`). A tool that ignores the proxy has no network, and git over SSH can't work in the sandbox. A
@@ -507,7 +511,7 @@ runs none.
 
 ## Spend ceilings
 
-Every model call is priced from the model catalog and recorded, so bosun can stop before a conversation, a
+Every model call is priced from the model catalog and recorded, so Bosun can stop before a conversation, a
 day or a month costs more than you want:
 
 ```toml
@@ -517,16 +521,16 @@ daily_usd = 20         # every session on this machine since local midnight
 monthly_usd = 200      # ... since the first of the month
 ```
 
-They are checked before every model call. Past 80% of a ceiling bosun says so once; at the ceiling the
+They are checked before every model call. Past 80% of a ceiling Bosun says so once; at the ceiling the
 turn stops ("Spend ceiling reached: $5.02 of $5.00 for this session"), every tool call keeps its result,
 and the conversation can go on once the ceiling is raised. `/spend` shows what has been spent against each
-ceiling and `/spend 10`, `/spend day 30` or `/spend month off` change one for the running bosun; the status
+ceiling and `/spend 10`, `/spend day 30` or `/spend month off` change one for the running Bosun; the status
 line shows the session's ceiling next to its cost, and the web UI's Usage page lists them. Daily and monthly
 ceilings also stop background requests (titles, memory extraction). `bosun --max-cost USD` sets one run's
 session ceiling.
 
 A project's own config may lower a ceiling but never raise it. The check comes before the call it allows,
-so the last call can pass a ceiling by its own cost. A model with no known price counts as $0, so bosun
+so the last call can pass a ceiling by its own cost. A model with no known price counts as $0, so Bosun
 warns when a ceiling is set and the model has none: add `price_in` and `price_out` under
 `[models."<id>"]`.
 
@@ -549,7 +553,7 @@ every option.** The most common ones:
 | `permissions.allow` / `deny` | `[]` | Rules; accumulate across config files |
 | `rag.paths` | `[]` | Directories/files to index, e.g. `["docs", "README.md"]` |
 | `rag.rerank` | `off` | `voyage` or `http`: re-score the best candidates with a reranker (a paid call per search) |
-| `rag.vector_index` | `exact` | `ann`: an HNSW index for very large knowledge bases (`pip install 'bosun-agent[ann]'`) |
+| `rag.vector_index` | `exact` | `ann`: an HNSW index for very large knowledge bases (the `ann` extra, see [Getting started](#getting-started)) |
 | `sql.connections.<name>.url` | — | SQLAlchemy URL, `${VAR}` expanded; `read_only = true` by default |
 | `hooks` | `[]` | `[[hooks]]` tables: `event`, `matcher`, `command`, `timeout_s` |
 | `api.betas` | `true` | Master switch for Claude beta features (also `BOSUN_NO_BETAS=1`) |
@@ -558,7 +562,7 @@ every option.** The most common ones:
 | `spend.session_usd` / `daily_usd` / `monthly_usd` | none | Stop before model calls cost more ([Spend ceilings](#spend-ceilings)); a project may only lower them |
 | `sandbox.mode` | `off` | `on` or `required`: run the agent's commands in an OS sandbox ([The sandbox](#the-sandbox)); `~/.bosun/config.toml` or `--sandbox` only |
 | `sandbox.auto_allow` | `false` | Contained commands run without asking; only with `sandbox.network = false` |
-| `sandbox.allowed_hosts` | `[]` | Hosts sandboxed commands may still reach over HTTP(S) through bosun's proxy |
+| `sandbox.allowed_hosts` | `[]` | Hosts sandboxed commands may still reach over HTTP(S) through Bosun's proxy |
 | `pack` | none | Domain pack for new sessions (`ops`, `finance`, `healthcare` or your own); `--pack` and the web project list override it |
 | `redact` | `[]` | Redaction kinds applied to every tool result, on top of the pack's; accumulate across config files |
 | `packs.<name>.allow_remote` | `false` | Let a pack with `models = "local"` use a remote model; read from `~/.bosun/config.toml` only |
@@ -566,7 +570,7 @@ every option.** The most common ones:
 
 Project instructions are read from `AGENTS.md`, `BOSUN.md` or `CLAUDE.md` at the project root and from
 `~/.bosun/AGENTS.md`. MCP servers come from `.mcp.json`, `.bosun/mcp.json` or `~/.bosun/mcp.json`
-(`"command": "${BOSUN_PYTHON}"` runs Python servers with bosun's own interpreter; `"trust": true` skips
+(`"command": "${BOSUN_PYTHON}"` runs Python servers with Bosun's own interpreter; `"trust": true` skips
 approval prompts for that server).
 
 ## What the parts do
@@ -599,7 +603,7 @@ against the related memories it was shown, so knowledge is merged rather than du
 can't use leaves those turns for the next run). Compaction summaries are stored as episodic memories. The
 model can also call `memory_save`, `memory_search` and `memory_delete`. Credentials never get in: every
 write is checked for key and token formats, passwords stated in prose ("the DB password is ..."), random-
-looking tokens and the exact key values bosun holds; the extractor sees the conversation with them masked,
+looking tokens and the exact key values Bosun holds; the extractor sees the conversation with them masked,
 and what is read back is masked too.
 
 **RAG.** `rag.paths` are indexed into `.bosun/knowledge.db`: gitignore-aware walking, incremental updates
@@ -662,7 +666,7 @@ fallback and compaction hops) and latency; `/cost` and `/context` read it. Logs 
 with API keys redacted (`--debug` or `BOSUN_DEBUG=1` for verbose logs); MCP server stderr goes to its own log
 so it never corrupts the screen.
 
-## Embedding bosun
+## Embedding Bosun
 
 `Runtime.create(...)` builds everything from configuration and `runtime.agent_for(session,
 approver=...)` returns an `Agent` whose `run(prompt)` is an async iterator of typed events — the TUI and
@@ -681,7 +685,7 @@ model and an async `run`) and registering them on `runtime.registry` before crea
 - Read-only git commands run without approval only where the repository's own configuration is provably
   inert and its git directory lies inside the workspace, so in a session started below the repository's top
   level (a package with its own `.bosun/`) they ask.
-- **Not verified against the live APIs** in the environment bosun was built in. Claude request shapes follow
+- **Not verified against the live APIs** in the environment Bosun was built in. Claude request shapes follow
   the SDK's types; OpenAI, Gemini and DeepSeek shapes follow their documentation as of 2026-11-21. Both are
   pinned by mocked-transport tests, and parameters a model rejects are negotiated off at runtime. Run
   `bosun doctor` and a short session that calls a tool with each provider you use before relying on it, and

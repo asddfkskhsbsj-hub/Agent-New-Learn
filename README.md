@@ -1,12 +1,15 @@
-# bosun
+# Bosun
 
 **A local agent harness for Claude, OpenAI, Gemini and DeepSeek: in your terminal, in your browser, or
-headless.** bosun reads and edits code, runs commands, queries databases and searches your documents,
+headless.** Bosun reads and edits code, runs commands, queries databases and searches your documents,
 asking before anything with side effects. Domain packs make it a specialist: `--pack ops` turns it into an
 on-call troubleshooter with read-only probes, log clustering, an incident board and postmortems, with
 secrets redacted before the model sees them and every tool call in an audit trail.
 
-![bosun web with the ops pack: an investigation, folded tool calls, and the incident board](docs/images/web-ops.png)
+> **Status: beta (0.2.0).** Used daily by its author; not yet on PyPI, so install it from this repository.
+> Bosun was called *rein* until 0.2.0: see [Coming from rein](#coming-from-rein).
+
+![Bosun's web UI with the ops pack: an investigation, folded tool calls, and the incident board](docs/images/web-ops.png)
 
 ```text
  > fix the add function
@@ -29,12 +32,12 @@ secrets redacted before the model sees them and every tool call in an audit trai
 
 - **One agent, three ways in.** A streaming terminal UI, `bosun web` (a local page with projects,
   artifacts, an activity panel, usage and settings), and `bosun -p` for scripts and CI.
-- **Any of the major models.** The Anthropic Messages API with every Claude feature (server-side
-  compaction, context editing, citations, web search), and OpenAI-style Chat Completions for OpenAI, Gemini,
+- **Any of the major models.** The Anthropic Messages API with Claude's server-side compaction,
+  context editing, citations and web search, and OpenAI-style Chat Completions for OpenAI, Gemini,
   DeepSeek, OpenRouter, Ollama, vLLM and LM Studio. The model name picks the provider.
 - **Asks before it acts.** Edits, writes and commands need approval unless a rule you wrote allows them;
   only commands a strict allowlist proves read-only skip the prompt. A repository you clone can't change
-  bosun's behavior until you trust it, and API keys never reach the commands it runs. An optional OS sandbox
+  Bosun's behavior until you trust it, and API keys are kept out of the commands it runs. An optional OS sandbox
   (bubblewrap on Linux, Seatbelt on macOS) keeps approved commands to the project, away from your
   credentials and off the network. See [SECURITY.md](SECURITY.md).
 - **Domain packs, evaluated.** `ops` (probes, `log_search`, incident board, postmortems), `software` and
@@ -55,17 +58,19 @@ secrets redacted before the model sees them and every tool call in an audit trai
 - **The plumbing a real agent needs.** MCP servers, SQL with read-only enforced by the database,
   sub-agents, hooks compatible with Claude Code's, resumable sessions, and cost tracking per model.
 
-It is about 22k lines of Python (78 modules) and a 2.7k-line web page, built on established libraries
-(the Anthropic and MCP SDKs, SQLAlchemy and sqlglot, SQLite FTS5, pydantic, rich, prompt_toolkit), and
-small enough to read end to end.
+It is about 28k lines of Python (88 modules) and a 3.3k-line web page, built on established libraries
+(the Anthropic and MCP SDKs, SQLAlchemy and sqlglot, SQLite FTS5, pydantic, rich, prompt_toolkit), with
+1,300+ offline tests and per-pack evaluation scenarios run on Linux, macOS and Windows.
 
 ## Quick start
 
 Python 3.11 or later, and an API key for one provider (or a local Ollama server).
 
 ```bash
-pip install -e .                 # or: pipx install . / uv tool install .
+pipx install git+https://github.com/asddfkskhsbsj-hub/Agent-New-Learn.git   # or: uv tool install git+…
 ```
+
+To work on it instead: clone the repository and `pip install -e ".[dev]"` (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ```bash
 bosun keys set anthropic          # stored in ~/.bosun/.env, owner-only; or: openai, gemini, deepseek, openrouter
@@ -125,19 +130,32 @@ stay valid, and every tool call gets a result, also on errors and interrupts.
 
 ## Documentation
 
-- [docs/GUIDE.md](docs/GUIDE.md): using bosun: commands and keys, headless mode, the web UI, sessions,
+- [docs/GUIDE.md](docs/GUIDE.md): using Bosun: commands and keys, headless mode, the web UI, sessions,
   domain packs and writing your own, configuration, providers, platform notes.
-- [SECURITY.md](SECURITY.md): what bosun protects, how, what it doesn't, and how to report a problem.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how bosun is put together, and why.
+- [SECURITY.md](SECURITY.md): what Bosun protects, how, what it doesn't, and how to report a problem.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how Bosun is put together, and why.
 - [bosun.example.toml](bosun.example.toml): every configuration option.
-- [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md): working on bosun.
+- [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md): working on Bosun.
+
+## Coming from rein
+
+Bosun was called rein until 0.2.0. On its first start, Bosun moves `~/.rein` (keys, sessions, memory,
+trusted projects, settings) to `~/.bosun`, unless `~/.bosun` already exists or `BOSUN_HOME` is set.
+Three things are yours to change:
+
+- a project's `.rein/` folder: rename it to `.bosun/`, then trust the project again (Bosun reminds you);
+- environment variables: `REIN_*` is now `BOSUN_*` (`BOSUN_HOME`, `BOSUN_MODEL`, `BOSUN_PACK`, ...);
+- the command: `rein` is now `bosun`, and `.reinignore` is now `.bosunignore`.
+
+Reconciliation reports saved by rein still open. The full list of changes is in
+[CHANGELOG.md](CHANGELOG.md).
 
 ## Limitations
 
-bosun is a single-user tool. Without `[sandbox]` an approved command runs with your privileges; the
+Bosun is a single-user tool. Without `[sandbox]` an approved command runs with your privileges; the
 optional sandbox covers the agent's commands on Linux and macOS but not hooks, MCP servers or Windows, so
 use a container or VM for untrusted code or unattended runs. Provider request shapes are pinned by
-mocked-transport tests, not exercised against the live APIs where bosun was built: run `bosun doctor` and a
+mocked-transport tests, not exercised against the live APIs where Bosun was built: run `bosun doctor` and a
 short session before relying on a provider. The domain packs are working examples, not compliance tooling;
 redaction is pattern matching and can miss what it doesn't recognize. The full list is in
 [SECURITY.md](SECURITY.md#known-gaps-and-why-they-stay) and

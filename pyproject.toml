@@ -4,19 +4,29 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bosun-agent"
-version = "0.1.0"
-description = "A compact LLM agent harness for Claude, OpenAI, Gemini, DeepSeek and OpenAI-compatible models: streaming TUI, tools, MCP, RAG, SQL, long-term memory and context management."
+version = "0.2.0"
+description = "A local agent harness for Claude, OpenAI, Gemini and DeepSeek that asks before it acts: an OS sandbox, approvals and spend ceilings, domain packs for ops, finance and healthcare, in the terminal, the browser or headless."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-authors = [{ name = "bosun contributors" }]
+authors = [{ name = "Bosun contributors" }]
 keywords = ["agent", "llm", "claude", "anthropic", "openai", "gemini", "deepseek", "mcp", "rag", "tui"]
 classifiers = [
-  "Programming Language :: Python :: 3",
+  "Development Status :: 4 - Beta",
   "Environment :: Console",
+  "Environment :: Web Environment",
   "Intended Audience :: Developers",
+  "Intended Audience :: System Administrators",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.13",
   "Topic :: Software Development",
+  "Topic :: System :: Systems Administration",
 ]
+
 dependencies = [
   "anthropic>=2.11,<3",      # Messages API, streaming helper, typed betas (API version 2026-10-21)
   "httpx2>=2.0,<3",          # OpenAI-compatible providers and embeddings (also the Anthropic SDK's HTTP client)
@@ -29,6 +39,12 @@ dependencies = [
   "pathspec>=0.12",          # .gitignore-aware file walking
   "numpy>=1.26",             # vector similarity for RAG / memory
 ]
+
+[project.urls]
+Homepage = "https://github.com/asddfkskhsbsj-hub/Agent-New-Learn"
+Documentation = "https://github.com/asddfkskhsbsj-hub/Agent-New-Learn/blob/main/docs/GUIDE.md"
+Changelog = "https://github.com/asddfkskhsbsj-hub/Agent-New-Learn/blob/main/CHANGELOG.md"
+Issues = "https://github.com/asddfkskhsbsj-hub/Agent-New-Learn/issues"
 
 [project.optional-dependencies]
 pdf = ["pypdf>=5"]

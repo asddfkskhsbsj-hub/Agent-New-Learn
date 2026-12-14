@@ -1,6 +1,6 @@
-# bosun architecture
+# Bosun architecture
 
-This document explains how bosun is put together and, more importantly, why. It assumes you have read the
+This document explains how Bosun is put together and, more importantly, why. It assumes you have read the
 README's overview.
 
 ## Principles
@@ -9,14 +9,14 @@ The points where this harness deliberately differs from a textbook agent loop.
 
 1. **The harness owns the loop, the SDK owns the wire.** Streaming accumulation, typed errors and request
    serialization come from the SDK's `beta.messages.stream()` helper; the loop, approvals, context policy
-   and rendering are bosun's. No agent framework sits in between.
+   and rendering are Bosun's. No agent framework sits in between.
 2. **The transcript is append-only.** On current Claude models, editing an earlier turn (deleting old tool
    results, rebuilding the system prompt, keep-tail compaction) invalidates later thinking blocks and the
    prompt cache. So the system prompt and tool list are frozen per session (and replayed byte-for-byte on
    resume), mode/date/effort changes are *appended* as mid-conversation system messages, reminders are
    text blocks after tool results, history repairs are appends, and pruning happens server-side.
 3. **Server-side features first, local fallbacks second.** Compaction, tool-result clearing, refusal
-   fallbacks, web search/fetch and citations are API features; bosun uses them and degrades gracefully.
+   fallbacks, web search/fetch and citations are API features; Bosun uses them and degrades gracefully.
 4. **Feature negotiation instead of hard failures.** If the API (or a gateway in front of it) rejects a
    beta feature with a 400 that names it, that feature is switched off for the session and the request is
    re-sent; only features actually sent are considered, and each can be disabled once.
@@ -92,7 +92,7 @@ The transcript is a list of Messages-API dicts persisted row by row. Four invari
 
 1. **Append-only.** Current Claude models bind each thinking block's signature to the exact conversation
    prefix that produced it (system prompt, tool set, every earlier message). Editing anything earlier
-   invalidates later thinking blocks and, separately, the prompt cache. bosun therefore never edits:
+   invalidates later thinking blocks and, separately, the prompt cache. Bosun therefore never edits:
    - the system prompt and tool definitions are frozen at the session's first request and stored with the
      session, so `--resume` replays them byte for byte even if `AGENTS.md` changed since;
    - operator changes (permission mode, effort, a new day) are appended as `role: "system"` messages right
@@ -217,7 +217,7 @@ Provider quirks are data in `ProviderProfile`, not code paths:
 | `reasoning_content` must be sent back on assistant turns once tools are present (else 400) | DeepSeek | stored as a `reasoning` block, echoed verbatim |
 | tool calls carry a thought signature in `extra_content` that must come back unchanged (else 400 on Gemini 3) | Gemini | stored on the `tool_use` block, echoed; history from another model gets Google's documented placeholder |
 | `max_completion_tokens` instead of `max_tokens` | OpenAI | per profile, and switched at runtime if a server asks for the other |
-| reasoning effort values | all | bosun's levels mapped per profile (DeepSeek: low/high/max; Gemini: low/medium/high) |
+| reasoning effort values | all | Bosun's levels mapped per profile (DeepSeek: low/high/max; Gemini: low/medium/high) |
 | structured output | DeepSeek, local servers | `json_object` plus the schema in the system prompt instead of `json_schema` |
 | `finish_reason: "stop"` alongside tool calls | Gemini | tool calls present ⇒ `tool_use` |
 | missing or duplicate tool-call ids | some local servers | synthesized, unique ids |
@@ -306,7 +306,7 @@ a project can't make `git status` run its configured programs. A non-bare `.git`
 checked-out submodule (found through the index's gitlinks, a split index's shared part included, parsed with
 the repository's object id length) and that of every repository under `.git/modules`, checked out or not
 (`diff.submodule=diff` runs git in it), all found by git's own discovery rules, mirrored exactly (a `.git` git
-might take for a repository and bosun might not asks). It is an allowlist: every key must be one known to be
+might take for a repository and Bosun might not asks). It is an allowlist: every key must be one known to be
 inert (output settings, remote URLs, branch tracking, Git LFS's standard filter ...); anything else asks, and
 so does a `post-index-change` hook. The config parser follows git's grammar, and values are checked in both
 readings git versions use (git 2.43 turns whitespace inside a value into spaces; newer versions keep it).
@@ -355,7 +355,7 @@ the sandbox is active: `bwrap` on Linux, `sandbox-exec` on macOS, each probed on
 trivial command, because an installed binary can still be unusable (no user namespaces). `sandbox.policy`
 is computed per call off the event loop: the writable roots, what stays read-only inside them (git's
 hooks and configuration found by `gitcheck`'s own discovery, submodules included; `.bosun/`, `.mcp.json`,
-`.env`, `.envrc`; home dot-files when a root contains home) and what is hidden (bosun's home, credential
+`.env`, `.envrc`; home dot-files when a root contains home) and what is hidden (Bosun's home, credential
 stores, `sandbox.hidden`; on Linux also the runtime directory and the sockets found under `/run`, because a
 socket on a read-only mount still accepts connections). Read-only mounts inside a writable directory can be
 defeated by renaming their parent (`mv .git .git-old`, then a new `.git/hooks`), so every directory between
@@ -375,8 +375,8 @@ mode first. The engine now keeps an allow's reason, so the audit row says `sandb
 before. `[sandbox]` is refused in a project's files, like `[packs]`.
 
 The allowlist (`sandbox.allowed_hosts`, `bosun/netproxy.py`) keeps the sandbox's network off and puts a
-filtering proxy in bosun's process for one command's lifetime. On Linux it listens on a Unix socket in the
-call's scratch directory, and a bridge (bosun's real interpreter, `-I`, the standard library only) listens
+filtering proxy in Bosun's process for one command's lifetime. On Linux it listens on a Unix socket in the
+call's scratch directory, and a bridge (Bosun's real interpreter, `-I`, the standard library only) listens
 on 127.0.0.1:3128 inside the sandbox's own network namespace and forwards each connection to it; on macOS
 the Seatbelt profile allows one outbound connection target, the proxy's loopback port. The command's proxy
 variables (every `*_proxy`, `npm_config_https_proxy` included) point at it with a per-call secret, and the
@@ -385,8 +385,8 @@ for an allowed host and port, and sends every byte through a tunnel to that host
 rewritten to origin form first), so a kept-alive connection can't reach a second host. It resolves the name
 itself and refuses it when any answer is not a public address (`netproxy.is_public`; an IP or `localhost`
 entry is exempt, having named its destination), then connects to an address it checked, never a second
-lookup (DNS rebinding). Upstream it honours bosun's own `HTTPS_PROXY` and `NO_PROXY`; there the name is sent
-on, because an upstream's policy is by name, and a name bosun can't resolve is left to the upstream. An
+lookup (DNS rebinding). Upstream it honours Bosun's own `HTTPS_PROXY` and `NO_PROXY`; there the name is sent
+on, because an upstream's policy is by name, and a name Bosun can't resolve is left to the upstream. An
 upstream it can't use is an error (502), never a fallback to a direct connection. Refused hosts come back in `Execution.refused_hosts` and are named
 in the result.
 
@@ -414,7 +414,7 @@ again once a query was embedded (so the service is up).
 judgment: the `secrets` and `assignments` redaction detectors, credentials stated in prose ("the password
 is X", "密码是 X") when the value has the shape of one, random-looking tokens (24+ characters with mixed
 case, digits and high entropy; hex hashes and UUIDs don't qualify), and the exact values of the provider
-keys and secret-named variables bosun holds (`Credentials.secret_values`). Every write path is refused on a
+keys and secret-named variables Bosun holds (`Credentials.secret_values`). Every write path is refused on a
 match before anything is embedded; a compaction summary is stored with its secrets masked; the extractor's
 view of the conversation is masked; reads are masked; and opening the store masks, in place, secrets that
 earlier versions stored (their vectors dropped with them).
@@ -445,7 +445,7 @@ product, linear top-k); with `rag.vector_index = "ann"` it is a usearch HNSW gra
 16, a search breadth of 512, the setting that found 99.8% of the 40 exact nearest neighbours at 100,000
 chunks where the library default found 79%). The graph is saved as `.bosun/knowledge.db.usearch` with a
 signature of the vectors it holds, and loaded only when that signature still matches and the bytes hash to
-what bosun wrote; loading reads those same bytes, so a file a repository commits there is never parsed.
+what Bosun wrote; loading reads those same bytes, so a file a repository commits there is never parsed.
 The reranker (`bosun.rag.rerank`, `rag.rerank`) sends the best `rerank_candidates` passages, after path
 filters, to Voyage's or a compatible `/rerank` and puts them first in its order; any failure keeps the
 fused order. Results become `search_result` blocks split into paragraph
@@ -598,7 +598,7 @@ invariants (§3) intact:
   request (a `ProviderError`, which the agent shows as an error), so a session's model switch, sub-agents,
   titles and compaction can't go around it; `Runtime.model_refusal` lets `/model` and the web picker refuse
   up front. Local means this machine (a literal loopback address or `localhost` in the URL); a host you name
-  in the pack's `local_hosts` is allowed as `listed` (`residency.where`), and the UI states which. Consent is read from bosun home's
+  in the pack's `local_hosts` is allowed as `listed` (`residency.where`), and the UI states which. Consent is read from Bosun home's
   `config.toml` alone; `load_settings` refuses `[packs]` in a project's files. MCP servers at a remote URL
   are left out of `McpManager` (noted in `Runtime.residency_notes`) and refused by `McpTool.permission`;
   calls to the others carry `PermissionCheck.always_ask`, which the engine returns as is after deny rules
@@ -639,9 +639,9 @@ Text without one of the literals every matching header must contain (`mrn` for `
 Each line is split a bounded number of times and the globs are one regex, so the cost is linear: about
 0.1 s per MB of table, 0.25 s on hostile text in which every other line is a header.
 
-Regular expressions that come from outside bosun, a pack's `redact_patterns` and the model's `log_search`
+Regular expressions that come from outside Bosun, a pack's `redact_patterns` and the model's `log_search`
 pattern, go through `bosun/regexsafe.py`, because Python's `re` backtracks and can't be interrupted
-(cancelling `to_thread` doesn't stop the thread). Nothing runs such a pattern in bosun's own process before it
+(cancelling `to_thread` doesn't stop the thread). Nothing runs such a pattern in Bosun's own process before it
 has been measured, and the measuring itself happens where it can be stopped:
 
 - the structure is checked by parsing only (it can't hang): no backreferences, no repetition inside
@@ -650,11 +650,11 @@ has been measured, and the measuring itself happens where it can be stopped:
 - the timing check (hostile inputs of growing length, stopping at the first slow one, and refusing a pattern
   whose time grows much faster than its input; a check that trips is re-measured and the fastest run counts,
   since a run the scheduler interrupts only takes longer) runs in a separate interpreter, `python -P -m
-  bosun._regexworker` (`-P`: the project folder is not importable there), killed at a wall-clock deadline;
+  Bosun._regexworker` (`-P`: the project folder is not importable there), killed at a wall-clock deadline;
 - a `log_search` with a pattern runs entirely in such a worker, with a 30-second deadline, killed on
-  timeout or when the turn is interrupted, so neither validation nor matching can hold up bosun; searches
+  timeout or when the turn is interrupted, so neither validation nor matching can hold up Bosun; searches
   without a pattern stay on a thread;
-- a pack's patterns, once they pass, run in bosun's process for redaction, one line of at most 8,192
+- a pack's patterns, once they pass, run in Bosun's process for redaction, one line of at most 8,192
   characters at a time, so their cost grows with the text.
 
 Verdicts are cached per process, so a pack's patterns are measured once. The audit's free-text fields (label,
@@ -688,11 +688,11 @@ is a Markdown postmortem under `.bosun/incidents/`.
 
 ## 17. The web workbench
 
-The page's look is one system (`static/app.css`): cool neutrals and one accent (bosun teal) kept for the
+The page's look is one system (`static/app.css`): cool neutrals and one accent (Bosun teal) kept for the
 mark, focus, links, send and live progress, so every other color states something; a 4px spacing scale;
 radii of 6, 8, 12 and 16px; hairlines for things in the flow and shadows only for things that float. Type is
 IBM Plex (Sans for the interface and answers, Mono for machine text, Serif as a reading option), shipped
-with bosun under `static/fonts/` (SIL OFL) and served from an allowlist of routes, so the page doesn't
+with Bosun under `static/fonts/` (SIL OFL) and served from an allowlist of routes, so the page doesn't
 depend on what a machine has installed and the CSP stays `font-src 'self'`. Text pairs are checked for WCAG
 AA in light and dark.
 
@@ -701,7 +701,7 @@ keyed by the project root (a sub-folder of a repository opens the repository). O
 rebuilding run under one lock, so two quick opens build one runtime. A pack change is saved only once a
 runtime with it is built. Revoking trust fails closed: if the project can't be rebuilt as it is (its pack
 lived in its own `.bosun/packs`), it is rebuilt with no pack, and failing that, shut down; the trusted runtime
-never outlives the revocation. The registry (`projects.py`) is changed under a lock file shared by bosun
+never outlives the revocation. The registry (`projects.py`) is changed under a lock file shared by Bosun
 processes, tolerates bad fields, and sets an unreadable file aside instead of overwriting it. Tabs (SSE
 streams) belong to the active controller and move with it on a switch, and each gets a fresh `Hello`, so a
 page never mixes two projects. A turn keeps running in a project you switch away from; its approvals wait in
