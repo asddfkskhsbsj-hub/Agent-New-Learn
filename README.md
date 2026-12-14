@@ -67,7 +67,7 @@ It is about 28k lines of Python (88 modules) and a 3.3k-line web page, built on 
 Python 3.11 or later, and an API key for one provider (or a local Ollama server).
 
 ```bash
-pipx install git+https://github.com/asddfkskhsbsj-hub/Agent-New-Learn.git   # or: uv tool install git+…
+pipx install git+https://github.com/asddfkskhsbsj-hub/Bosun.git   # or: uv tool install git+…
 ```
 
 To work on it instead: clone the repository and `pip install -e ".[dev]"` (see [CONTRIBUTING.md](CONTRIBUTING.md)).

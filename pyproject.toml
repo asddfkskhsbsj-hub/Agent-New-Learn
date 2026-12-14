@@ -41,10 +41,10 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/asddfkskhsbsj-hub/Agent-New-Learn"
-Documentation = "https://github.com/asddfkskhsbsj-hub/Agent-New-Learn/blob/main/docs/GUIDE.md"
-Changelog = "https://github.com/asddfkskhsbsj-hub/Agent-New-Learn/blob/main/CHANGELOG.md"
-Issues = "https://github.com/asddfkskhsbsj-hub/Agent-New-Learn/issues"
+Homepage = "https://github.com/asddfkskhsbsj-hub/Bosun"
+Documentation = "https://github.com/asddfkskhsbsj-hub/Bosun/blob/main/docs/GUIDE.md"
+Changelog = "https://github.com/asddfkskhsbsj-hub/Bosun/blob/main/CHANGELOG.md"
+Issues = "https://github.com/asddfkskhsbsj-hub/Bosun/issues"
 
 [project.optional-dependencies]
 pdf = ["pypdf>=5"]

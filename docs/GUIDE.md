@@ -29,7 +29,7 @@ for semantic retrieval.
 Bosun isn't on PyPI yet; install it from the repository (pipx or uv keep it in its own environment):
 
 ```bash
-pipx install git+https://github.com/asddfkskhsbsj-hub/Agent-New-Learn.git
+pipx install git+https://github.com/asddfkskhsbsj-hub/Bosun.git
 ```
 
 Store your key once instead of exporting it in every shell. `bosun keys set` prompts without echoing and
@@ -49,7 +49,7 @@ configuration (default `claude-opus-5-5`).
 
 Optional extras: `pdf` (PDF reading and indexing), `local-embeddings` (fastembed, offline embeddings) and
 `ann` (an HNSW vector index). Name them in the install:
-`pipx install "bosun-agent[pdf] @ git+https://github.com/asddfkskhsbsj-hub/Agent-New-Learn.git"`. Working on
+`pipx install "bosun-agent[pdf] @ git+https://github.com/asddfkskhsbsj-hub/Bosun.git"`. Working on
 Bosun itself: clone it and `pip install -e ".[dev]"` (see [CONTRIBUTING.md](../CONTRIBUTING.md)).
 
 ### The bundled demo
