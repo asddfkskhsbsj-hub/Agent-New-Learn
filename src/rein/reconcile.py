@@ -499,19 +499,23 @@ class _Matcher:
                 self._take("reference+amount", [a], [b])
 
     def reversals(self) -> None:
+        """An entry and its negative under one reference, on one side, cancel out. With as many rows of the
+        amount as of its negative, all of them cancel whichever reverses which, and they are taken as one group.
+        With more of one than the other some are left, and which ones can't be told from the file (a posting,
+        its reversal and a new posting: was the first or the last one reversed?): none is taken by position. A
+        split can still settle the reference against the other side; reviews() lists what stays."""
         for s in SIDES:
-            groups: dict[tuple[str, str], list[Entry]] = defaultdict(list)
-            for e in self.free[s]:
-                if e.key and e.amount:
-                    groups[(e.currency, e.key)].append(e)
-            for group in groups.values():
-                waiting: dict[int, list[Entry]] = defaultdict(list)  # amount -> earlier rows not yet reversed
-                for e in group:  # date order: a posting, then its reversal
-                    if waiting[-e.amount]:
-                        pair = [waiting[-e.amount].pop(0), e]
-                        self._take("reversal", pair if s == "left" else [], pair if s == "right" else [])
-                    else:
-                        waiting[e.amount].append(e)
+            for rows in self._reversible(s).values():
+                if sum(e.amount > 0 for e in rows) * 2 == len(rows):
+                    self._take("reversal", rows if s == "left" else [], rows if s == "right" else [])
+
+    def _reversible(self, side: Side) -> dict[tuple[str, str, int], list[Entry]]:
+        """Free rows of ``side`` by (currency, key, size of the amount), date order, where both signs occur."""
+        groups: dict[tuple[str, str, int], list[Entry]] = defaultdict(list)
+        for e in self.free[side]:
+            if e.key and e.amount:
+                groups[(e.currency, e.key, abs(e.amount))].append(e)
+        return {k: rows for k, rows in groups.items() if len({e.amount > 0 for e in rows}) == 2}
 
     def splits(self) -> None:
         for g in self._by_key(with_amount=False).values():
@@ -687,6 +691,19 @@ class _Matcher:
                         f"reference {e.reference} {format_minor(e.amount, self.places(e.currency))} is already matched once: "
                         "a duplicate posting or payment?",
                     )
+        # An amount and its negative under one reference on one side, in unequal numbers (reversals took the
+        # equal ones): they cancel in part, but which rows are left can't be told.
+        for s in SIDES:
+            for (currency, _key, size), rows in self._reversible(s).items():
+                pos = sum(e.amount > 0 for e in rows)
+                amount = format_minor(size, self.places(currency)) + (f" {currency}" if currency else "")
+                add(
+                    "ambiguous",
+                    rows,
+                    f"reference {rows[0].reference} on the {s}: {pos} row{'s' if pos != 1 else ''} of {amount} "
+                    f"and {len(rows) - pos} of -{amount}: they cancel in part, but which rows are left can't be told "
+                    "from the file: match them by hand",
+                )
         by_key_amount: dict[tuple[str, int], list[Entry]] = defaultdict(list)
         for s in SIDES:
             for e in self.free[s]:

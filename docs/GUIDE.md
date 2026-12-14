@@ -307,7 +307,8 @@ period (an empty export, a wrong period, or a month without activity: they look 
 "no_activity", never "reconciled", and a note says so. Rows match, each at most once, by reference and amount
 (when one reference and amount is on several rows of a side, as with a duplicate payment or a reference reused
 every month, only rows whose dates make them each other's one counterpart within the window are paired, never
-rows in file order); as a reversal (an entry and its negative with one reference, on one side); as a split
+rows in file order); as a reversal (an entry and its negative with one reference, on one side; with more of
+one than the other, which rows are left can't be told, so none is paired and they go to review); as a split
 (one reference's rows of different amounts summing to the same total on both sides); by amount within
 `date_window_days` (default 3) when each row is the other's only candidate; and as a combination (one row
 equal to the sum of 2 to 4 others in the window, when only one set adds up). A row with more than one

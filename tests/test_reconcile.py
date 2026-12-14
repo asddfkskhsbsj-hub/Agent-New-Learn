@@ -835,6 +835,26 @@ def test_references_that_normalize_alike_are_not_one_transaction() -> None:
     assert r["matches"] == [] and [x["kind"] for x in r["review"]] == ["duplicate"]
 
 
+def test_a_reversal_is_never_paired_with_one_of_several_postings_by_position() -> None:
+    # Posted, reversed, posted again, and nothing on the other side: one posting is left, but whether it is the
+    # first or the last can't be told from the file. Nothing is taken; the rows are listed for review.
+    ledger = (
+        "date,reference,amount\n2026-11-01,INV-1,100.00\n2026-11-02,INV-1,-100.00\n2026-11-03,INV-1,100.00"
+    )
+    r = _run("date,reference,amount\n2026-11-05,OTHER,5.00", ledger)
+    assert not any(m["rule"] == "reversal" for m in r["matches"])
+    (item,) = [x for x in r["review"] if x["right"]]
+    assert item["kind"] == "ambiguous" and [e["row"] for e in item["right"]] == [2, 3, 4]
+    assert "2 rows of 100.00 and 1 of -100.00" in item["detail"]
+    # As many reversals as postings: all of them cancel, whichever reverses which, so they are one group
+    twice = ledger + "\n2026-11-04,INV-1,-100.00"
+    r = _run("date,reference,amount\n2026-11-05,OTHER,5.00", twice)
+    assert _refs(r) == [("reversal", [], [2, 3, 4, 5])] and not [x for x in r["review"] if x["right"]]
+    # The bank paid the reference once: its rows net to the bank's, which settles it as a split
+    r = _run("date,reference,amount\n2026-11-04,INV-1,100.00", ledger)
+    assert _refs(r) == [("split", [2], [2, 3, 4])] and r["status"] == "reconciled"
+
+
 def test_rows_of_one_amount_are_no_split() -> None:
     # Two payments of 120 against two postings of 120 add up, but that proves nothing row by row.
     r = _run(
