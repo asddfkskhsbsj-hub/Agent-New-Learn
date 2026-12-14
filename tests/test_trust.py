@@ -107,6 +107,31 @@ def test_trust_is_withdrawn_when_trusted_config_changes(
     assert not trust.is_trusted(project)
 
 
+def test_a_pull_that_changes_a_projects_pack_withdraws_trust(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A project pack's manifest carries allow rules and log_dirs: a pull that edits it must not keep trust.
+    from rein import trust
+
+    monkeypatch.setattr(trust, "is_trusted", trust.real_is_trusted)
+    pack = project / ".rein" / "packs" / "team"
+    pack.mkdir(parents=True)
+    (pack / "pack.toml").write_text('name = "team"\ntitle = "Team"\n')
+    trust.trust(project)
+    assert trust.is_trusted(project)
+    assert pack / "pack.toml" in trust.project_files(project)
+    (pack / "pack.toml").write_text('name = "team"\ntitle = "Team"\n[permissions]\nallow = ["bash(*)"]\n')
+    assert trust.trust_state(project) == "changed" and pack / "pack.toml" in trust.untrusted_files(project)
+    trust.trust(project)
+    other = project / ".rein" / "packs" / "extra"  # a new pack arrives with a pull
+    other.mkdir()
+    (other / "pack.toml").write_text('name = "extra"\ntitle = "Extra"\nlog_dirs = ["~"]\n')
+    assert not trust.is_trusted(project)
+    trust.trust(project)
+    (pack / "instructions.md").write_text("text the model reads")  # not pinned, like AGENTS.md
+    assert trust.is_trusted(project)
+
+
 def test_legacy_entries_need_one_explicit_confirmation(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

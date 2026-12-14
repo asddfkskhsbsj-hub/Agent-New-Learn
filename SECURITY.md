@@ -116,8 +116,9 @@ rules, provider endpoints), `.rein/permissions.local.json`, `.mcp.json` (servers
 (`REIN_*` settings, `ANTHROPIC_BASE_URL`), `.rein/packs/` (domain packs), `.rein/runbooks/` and
 `.rein/knowledge.db`. These take effect only once you **trust** the project: the first interactive start
 asks, `rein trust` records it for headless runs, `rein trust --remove` withdraws it. Trust pins the
-contents of the configuration files, so after a `git pull` that changes one of them (a new MCP server, a
-hook) the project counts as untrusted again. Until then rein says which files it ignores, and "don't ask
+contents of the configuration files and of each project pack's `pack.toml` (its allow rules and
+`log_dirs`), so after a `git pull` that changes one of them (a new MCP server, a hook, a pack's rules) the
+project counts as untrusted again. Until then rein says which files it ignores, and "don't ask
 again" lasts for the session only. `AGENTS.md` and `.rein/commands/` are read regardless: they are text
 for the model, not settings, and a project command never replaces one of yours with the same name.
 
