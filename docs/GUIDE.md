@@ -193,6 +193,13 @@ turn still running: the last 20 turns at once, earlier ones a page at a time wit
 phone width. Typing `/` in the box opens a command palette: `/new`, `/compact`, `/model`, `/effort`, `/mode`
 and the prompt templates of the project and its pack (`!shell` and `#memory` are in the terminal UI).
 
+The header says where you are working: the pack (click to change it), the chat's latest domain result
+(a check's verdict, a reconciliation's open items; click to go to it), where the model runs for a pack that
+keeps data local, whether commands run in the sandbox, and context and spend against the session's ceiling
+(click for the Context panel). An empty chat in a pack opens on the pack's own home: its name, what it is
+for in one line, its playbooks (`/triage`, `/reconcile`, ...) and two example tasks; the activity panel of
+an ops project opens on the incident board until you pick a tab.
+
 Around the chat is a small workbench, all of it local:
 
 - **Projects.** A project is a folder on this machine. The switcher at the top of the sidebar opens

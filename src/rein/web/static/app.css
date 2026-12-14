@@ -208,6 +208,8 @@ button.stat:hover { background: var(--hover); box-shadow: inset 0 0 0 1px var(--
 .stat .soft { color: var(--muted); font-weight: 400; }
 .stat.ok { color: var(--ok-ink); }
 .stat.warn, .stat.hot { background: var(--warn-soft); box-shadow: none; color: var(--warn-ink); }
+.stat.bad { background: var(--danger-soft); box-shadow: none; color: var(--danger-ink); }
+.stat.domain { color: var(--accent-ink); }
 .conn { color: var(--warn-ink); font-size: 12.5px; font-weight: 500; }
 .incident-chip { height: 28px; border-radius: 999px; padding: 0 10px; background: var(--accent-soft); color: var(--accent-ink); font-size: 12px; font-weight: 600; }
 .incident-chip:hover { background: color-mix(in oklab, var(--accent-soft) 80%, var(--accent)); color: var(--accent-ink); }
@@ -219,8 +221,14 @@ button.stat:hover { background: var(--hover); box-shadow: inset 0 0 0 1px var(--
 .welcome { display: grid; justify-items: center; gap: var(--sp-3); padding: 0 var(--sp-5); text-align: center; }
 .welcome-row { display: grid; justify-items: center; gap: var(--sp-4); }
 .greeting { margin: 0; font: 600 clamp(24px, 2.6vw, 30px)/1.2 var(--sans); letter-spacing: -0.022em; color: var(--ink); text-align: center; }
-.welcome-sub { max-width: 34rem; margin: 0; color: var(--muted); font-size: 14px; line-height: 1.55; }
+.welcome-sub { max-width: 36rem; margin: 0; color: var(--muted); font-size: 14.5px; line-height: 1.55; }
 .welcome-sub strong { color: var(--ink-2); font-weight: 600; }
+.pack-tile { display: grid; place-items: center; width: 44px; height: 44px; border-radius: var(--r-lg); background: var(--accent-soft); color: var(--accent-ink); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--accent) 22%, transparent); }
+.pack-tile svg { width: 22px; height: 22px; stroke-width: 1.8; }
+.playbooks { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--sp-2); margin-top: var(--sp-4); }
+.playbook { height: 30px; padding: 0 12px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-ink); font: 500 12.5px/30px var(--mono); transition: box-shadow 0.12s; }
+.playbook:hover { box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--accent) 50%, transparent); }
+.playbooks + .starters { margin-top: var(--sp-3); }
 .main.empty .scroll { flex: 0 0 auto; margin-top: max(15vh, 40px); overflow: visible; }
 .main.empty .scroll .welcome { padding-bottom: var(--sp-8); }
 .main.empty .thread { padding: 0; }

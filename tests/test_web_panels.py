@@ -517,6 +517,7 @@ async def test_redaction_counts_and_where_the_model_runs(project: Path) -> None:
             "where": "machine",
             "local": True,
             "local_only": True,
+            "pack_local": True,  # (the pack asks for a local model: the header says where it runs)
         }
         await collect(ctl.agent.run("summarise"))
         (finished,) = [e for e in ctl.hello()["events"] if e["type"] == "ToolCallFinished"]

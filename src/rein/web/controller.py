@@ -170,8 +170,10 @@ class WebController:
                 {
                     "name": self.rt.pack.name,
                     "title": self.rt.pack.spec.title,
+                    "description": self.rt.pack.spec.description,
                     "starters": self.rt.pack.spec.starters,
                     "tools": list(self.rt.pack.spec.tools),
+                    "redact": self.rt.pack.summary()["redact"],
                 }
                 if self.rt.pack
                 else None
@@ -191,6 +193,8 @@ class WebController:
             "where": where,  # machine | listed (a server you named for this pack) | remote
             "local": where == "machine",
             "local_only": residency.local_only(self.rt.pack),
+            # the pack asks for a local model (models = "local"), whether or not you allowed a remote one
+            "pack_local": self.rt.pack is not None and self.rt.pack.spec.models == "local",
         }
 
     def _sandbox(self) -> dict[str, Any] | None:

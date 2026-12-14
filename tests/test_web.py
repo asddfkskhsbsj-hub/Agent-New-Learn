@@ -396,3 +396,13 @@ async def test_the_page_ships_its_fonts(web: Any) -> None:
     assert (await c.raw("GET", "/fonts/OFL.txt", {}))[0] == 404  # packaged, not served
     static = resources.files("rein.web").joinpath("static", "fonts")
     assert "SIL OPEN FONT LICENSE" in static.joinpath("OFL.txt").read_text()
+
+
+async def test_the_state_carries_what_the_domain_lens_shows(make_runtime: Any) -> None:
+    from rein.web.controller import WebController
+
+    rt = await make_runtime(overrides={"pack": "finance"})
+    st = WebController(rt).state()
+    assert st["pack"]["description"] and "card" in st["pack"]["redact"]
+    assert st["destination"]["pack_local"] is False  # finance has no local-model rule
+    assert st["sandbox"] is None and st["ceiling"] is None

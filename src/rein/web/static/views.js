@@ -365,6 +365,8 @@
   }
   function renderTabs() {
     const list = visibleTabs();
+    // Until you pick a tab, an incident pack opens on its board.
+    if (!localStorage.getItem("rein-panel-tab") && list.some(([k]) => k === "incident")) tab = "incident";
     if (!list.some(([k]) => k === tab)) tab = "context";
     tabsBox.replaceChildren(...list.map(([k, label]) =>
       h("button", { class: `tab${k === tab ? " on" : ""}`, type: "button", role: "tab", "aria-selected": String(k === tab), onclick: () => { tab = k; subagentOpen = null; localStorage.setItem("rein-panel-tab", k); renderPanel(); } }, label)));

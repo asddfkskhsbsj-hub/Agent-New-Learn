@@ -444,6 +444,44 @@ def test_a_reconciliation_shows_its_result_and_comes_back_after_a_reload(
     assert "bank.csv ↔ ledger.csv" in page.inner_text(".split-preview .recon-head")
 
 
+def test_a_pack_shapes_the_workspace(page: Any, serve: Any, project: Path) -> None:
+    """The domain lens: the pack's own home (its title, what it does, its playbooks), its chip in the
+    header, and the latest domain result there, which leads back to the report."""
+    (project / "bank.csv").write_text(
+        "date,reference,amount\n2026-11-02,INV-1,5.00\n2026-11-03,CHQ 1,7.00\n2026-11-04,CHQ 2,7.00\n"
+    )
+    (project / "ledger.csv").write_text(
+        "date,reference,amount\n2026-11-02,INV-1,5.00\n2026-11-03,INV-2,7.00\n"
+    )
+    s = serve(
+        [[tool("reconcile", left="bank.csv", right="ledger.csv")], [text("Two cheques for one line.")]],
+        pack="finance",
+    )
+    page.goto(s.url)
+    page.wait_for_selector("#playbooks .playbook")
+    assert page.inner_text("#greeting") == "Financial data analysis"
+    # one line on the home, the lead of the description; the rest is a tooltip away
+    assert (
+        page.inner_text("#welcome-sub") == "Reconcile two transaction files with rule-based matching in code."
+    )
+    assert page.locator("#starters .starter").count() <= 2
+    assert page.locator("#welcome .mark").get_attribute("hidden") is not None  # the pack's tile instead
+    page.click('#playbooks .playbook:has-text("/reconcile")')
+    assert page.input_value("#input") == "/reconcile "
+    assert page.inner_text("#status .stat.domain") == "Finance"
+    page.fill("#input", "")
+    send(page, "reconcile the bank against the ledger")
+    page.wait_for_selector("text=Two cheques for one line.")
+    idle(page)
+    assert page.locator("#playbooks").is_hidden()  # a chat with turns shows the turns
+    result = page.locator("#status .stat.warn")
+    assert "1 to review" in result.inner_text() and "unmatched" in result.inner_text()
+    result.click()
+    page.wait_for_selector(".thread .recon", state="visible")  # the report, unfolded
+    page.reload()
+    page.wait_for_selector("#status .stat.warn")  # rebuilt from the replayed result
+
+
 def test_rows_the_rules_left_open_can_be_matched_by_hand(page: Any, serve: Any, project: Path) -> None:
     (project / "bank.csv").write_text(
         "date,reference,amount\n2026-11-20,CHQ 1,40.00\n2026-11-21,CHQ 2,40.00\n"

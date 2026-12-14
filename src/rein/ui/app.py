@@ -367,19 +367,24 @@ class ReinApp:
         if rt.services.mcp is not None:
             ok = [s for s in rt.services.mcp.status() if s["state"] == "connected"]
             extras.append(f"mcp {len(ok)}/{len(rt.services.mcp.status())}")
-        if rt.services.memory is not None:
-            extras.append(f"memory {len(rt.services.memory.list(limit=1000))}")
-        if extras:
-            state.append((" · ".join(extras), "muted"))
-        if state:
+        if rt.services.memory is not None and (n := len(rt.services.memory.list(limit=1000))):
+            extras.append(f"memory {n}")
+        if state:  # the pack and the policies, then what the project brings: a line each, never wrapped
             row = Text()
             for i, (text, style) in enumerate(state):
                 row.append(("  ·  " if i else ""), style="dim")
                 row.append(text, style=style)
             lines.append(row)
+        if extras:
+            lines.append(Text(" · ".join(extras), style="muted"))
+        if rt.pack is not None and rt.pack.spec.prompts:  # the pack's playbooks, as it names them
+            books = Text("playbooks ", style="muted")
+            for i, p in enumerate(rt.pack.spec.prompts[:6]):
+                books.append(("  " if i else "") + f"/{p.name}", style="accent")
+            lines.append(books)
         self.console.print()
         for line in lines:
-            self.console.print(Text(f" {BAR} ", style="accent") + line)
+            self.console.print(Text(f" {BAR} ", style="accent") + line, no_wrap=True, overflow="ellipsis")
         for warning in rt.key_warnings(self.session.model):
             self.console.print(Text(f"  ⚠ {warning}", style="warn"))
         for note in rt.startup_notes():
@@ -409,11 +414,11 @@ class ReinApp:
                     self.console.print(
                         Text(f"  ⚠ MCP server '{s['name']}' failed: {s['error']}", style="warn")
                     )
+        self.console.print()
         self.console.print(
-            Text(
-                "\n   /help commands · @ attach files · ! shell · # remember · shift+tab modes",
-                style="dim",
-            )
+            Text("   /help commands · @ attach files · ! shell · # remember · shift+tab modes", style="dim"),
+            no_wrap=True,
+            overflow="ellipsis",
         )
         self.console.print()
 

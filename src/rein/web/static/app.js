@@ -145,6 +145,7 @@
     $("welcome").hidden = !empty;
     if (!S.pending) input.placeholder = empty ? "Describe a task, or type / for commands" : "Reply to rein…";
     $("starters").hidden = !empty || !$("starters").childElementCount;
+    $("playbooks").hidden = !empty || !$("playbooks").childElementCount;
   }
 
   // append before the working indicator, so it always stays last
@@ -179,6 +180,8 @@
     log_search: ["search", "Searched the logs", "", ""],
     incident: ["alert", "Updated the incident board", "", ""],
     runbook: ["book", "Read", "runbook", "runbooks"],
+    reconcile: ["list", "Reconciled", "pair of files", "pairs of files"],
+    run_checks: ["terminal", "Ran", "check", "checks"],
   };
   const kindOf = (name) => KIND[name] || (name.startsWith("mcp__") ? ["plug", `Used ${name.split("__")[1]}`, "", ""] : ["spark", `Used ${name}`, "", ""]);
 
@@ -298,6 +301,11 @@
     else if (ev.display?.kind === "checks") t.body.append(checkView(ev.display));
     else if (ev.preview) t.body.append(el("div", "out", ev.preview));
     groupSummary(t.group);
+    const lens = domainResult(ev.display);
+    if (lens) {
+      S.domain = { ...lens, tool: t };
+      if (S.state) renderStatus(S.state);
+    }
   }
 
   // ------------------------------------------------------------------ redaction note
@@ -751,6 +759,7 @@
       dirty.clear();
       fillModels(ev.models || []);
       S.templates = ev.templates || [];
+      S.domain = null;
       H.State(ev.state);
       for (const e of ev.events) handle(e);
       S.replaying = false;
@@ -1011,9 +1020,86 @@
 
   // ------------------------------------------------------------------ chrome
 
-  // The header's status: where commands run (the sandbox) and what the chat has used (context, spend).
+  // ------------------------------------------------------------------ the domain lens
+
+  // What a pack is about shows where you work: its icon and name in the header, the latest domain result of
+  // the chat next to them, where its model runs when it keeps data local, and its playbooks on an empty
+  // chat. Everything comes from the pack's own spec, so your packs get the same.
+  const PACK_ICON = { ops: "pulse", finance: "list", healthcare: "shield", data: "db", software: "terminal" };
+  const packIcon = (p) => PACK_ICON[p?.name] || "box";
+  const capital = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+
+  function domainResult(d) {
+    if (d?.kind === "checks") {
+      const ok = d.status === "passed";
+      return { tone: ok ? "ok" : "bad", icon: ok ? "check" : "x", text: `${d.check} ${ok ? "passed" : d.status === "timed_out" ? "timed out" : "failed"}` };
+    }
+    if (d?.kind === "reconciliation") {
+      const c = d.counts || {};
+      if (d.status === "reconciled") return { tone: "ok", icon: "check", text: "Reconciled" };
+      const open = (c.unmatched_left || 0) + (c.unmatched_right || 0);
+      const parts = [open ? `${open} unmatched` : "", c.review ? `${c.review} to review` : ""].filter(Boolean);
+      return { tone: d.status === "incomplete" ? "bad" : "warn", icon: "list", text: parts.join(" · ") || (RECON_STATUS[d.status] || [d.status])[0] };
+    }
+    return null;
+  }
+
+  // "Analyse and de-identify clinical data with a local model: rein refuses ..." -> its first clause.
+  function lead(text) {
+    const m = /^(.{12,}?)[,.:;](\s|$)/.exec(text || "");
+    return `${(m ? m[1] : text || "").trim()}.`;
+  }
+
+  function renderPlaybooks(st) {
+    const box = $("playbooks");
+    const list = st.pack ? (S.templates || []).filter((t) => t.origin === "pack") : [];
+    const key = `${st.pack?.name || ""}:${list.map((t) => t.name).join(",")}`;
+    if (box.dataset.key !== key) {
+      box.dataset.key = key;
+      box.replaceChildren(...list.slice(0, 6).map((t) => {
+        const b = el("button", "playbook", `/${t.name}`);
+        b.type = "button";
+        b.title = t.description;
+        b.addEventListener("click", () => { input.value = `/${t.name} `; autosize(); input.focus(); });
+        return b;
+      }));
+    }
+    box.hidden = !box.childElementCount || !main.classList.contains("empty");
+  }
+
+  // The header's status: the pack, its latest domain result, where its model runs, where commands run (the
+  // sandbox) and what the chat has used (context, spend).
   function renderStatus(st) {
     const items = [];
+    if (st.pack) {
+      const p = el("button", "stat domain");
+      p.type = "button";
+      p.title = `${st.pack.title} pack: open Plugins to change it`;
+      p.append(icon(packIcon(st.pack)), el("span", "wide", capital(st.pack.name)));
+      p.addEventListener("click", () => window.reinViews?.showView("plugins"));
+      items.push(p);
+    }
+    if (S.domain) {
+      const d = el("button", `stat ${S.domain.tone}`);
+      d.type = "button";
+      d.title = "Show the result in the chat";
+      d.append(icon(S.domain.icon), el("span", null, S.domain.text));
+      const t = S.domain.tool;
+      d.addEventListener("click", () => {
+        t.group.node.open = true;
+        t.node.open = true;
+        t.node.scrollIntoView({ block: "center", behavior: "smooth" });
+      });
+      items.push(d);
+    }
+    const dest = st.destination;
+    if (dest?.pack_local) {
+      const label = dest.where === "machine" ? "On this machine" : dest.where === "listed" ? "Your server" : "Remote model";
+      const r = el("span", `stat ${dest.where === "remote" ? "warn" : "ok"}`);
+      r.append(icon(dest.where === "remote" ? "globe" : "shield"), el("span", "wide", label));
+      r.title = `This pack keeps its data local; the model runs at ${dest.host}`;
+      items.push(r);
+    }
     if (st.sandbox) {
       const s = el("span", `stat ${st.sandbox.active ? "ok" : "warn"}`);
       s.append(icon("shield"), el("span", "wide", st.sandbox.active ? "Sandboxed" : "No sandbox"));
@@ -1043,9 +1129,19 @@
   };
   function renderWelcome(st) {
     const name = (st.project || "").split(/[\\/]/).filter(Boolean).pop() || "this project";
-    $("welcome-sub").replaceChildren(
-      "rein works in ", el("strong", null, name), st.pack ? ` with the ${st.pack.title} pack` : "", ". ", MODE_LINE[st.mode] || "",
-    );
+    const pack = st.pack;
+    const sub = $("welcome-sub");
+    $("welcome").querySelector(".mark").toggleAttribute("hidden", !!pack);
+    const tile = $("pack-tile");
+    tile.hidden = !pack;
+    if (pack) tile.replaceChildren(icon(packIcon(pack)));
+    $("greeting").textContent = pack ? pack.title : "What’s the task?";
+    // One line: the lead of the pack's description (the header's chips say the rest; the whole text is in
+    // the tooltip and on the Plugins page).
+    sub.title = pack ? pack.description : "";
+    if (pack) sub.replaceChildren(lead(pack.description));
+    else sub.replaceChildren("rein works in ", el("strong", null, name), ". ", MODE_LINE[st.mode] || "");
+    renderPlaybooks(st);
   }
 
   function renderSessions(st) {
@@ -1089,7 +1185,7 @@
     }
     box.hidden = !list.length || !main.classList.contains("empty");
     if (!list.length || box.childElementCount) return;
-    box.replaceChildren(...list.slice(0, 3).map((t) => {
+    box.replaceChildren(...list.slice(0, 2).map((t) => {
       const b = el("button", "starter", t);
       b.type = "button";
       b.addEventListener("click", () => { input.value = t; autosize(); input.focus(); });
