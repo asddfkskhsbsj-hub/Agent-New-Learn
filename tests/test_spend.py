@@ -144,6 +144,30 @@ async def test_a_turn_stops_before_the_call_that_would_go_over(make_runtime: Any
     assert next(e for e in events if isinstance(e, TurnEnded)).stop_reason == "end_turn"
 
 
+async def test_a_sub_agent_stops_at_its_conversations_session_ceiling(make_runtime: Any) -> None:
+    script = [
+        {"tools": [{"name": "glob", "input": {"pattern": "*"}}]},
+        {"text": "never sent"},
+    ]
+    provider = _priced(script, 0.1)
+    rt = await make_runtime(provider=provider, overrides={"spend": {"session_usd": 0.5}})
+    lead = rt.new_session()
+    _log(rt, lead.id, 0.45)  # the lead agent has spent most of the conversation's budget
+    events = await collect(rt._build_subagent(lead).run("look around"))
+    ended = next(e for e in events if isinstance(e, TurnEnded))
+    assert ended.stop_reason == "spend_limit"
+    assert len(provider.requests) == 1  # $0.45 + $0.10: the sub-agent's second call is never made
+    assert rt.spend.spent("session", lead) == pytest.approx(0.55)  # and its cost counts for the conversation
+    # A conversation already at its ceiling sends nothing more, through a sub-agent either
+    provider = _priced(script, 0.1)
+    rt = await make_runtime(provider=provider, overrides={"spend": {"session_usd": 0.5}})
+    lead = rt.new_session()
+    _log(rt, lead.id, 0.5)
+    events = await collect(rt._build_subagent(lead).run("look around"))
+    assert next(e for e in events if isinstance(e, TurnEnded)).stop_reason == "spend_limit"
+    assert provider.requests == []
+
+
 async def test_a_new_session_starts_fresh_but_the_day_is_shared(make_runtime: Any) -> None:
     rt = await make_runtime(
         provider=FakeProvider.from_steps([{"text": "hi"}] * 2),

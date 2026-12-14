@@ -513,6 +513,9 @@ class Runtime:
             redactor=self.redactor or None,
             audit=self.audit,
             views=self.views,
+            # The conversation's ceiling, checked before each of the child's calls: spent("session") of a child
+            # counts its parent and every sibling, so a sub-agent stops where the lead agent would.
+            spend=self.spend,
         )
 
     # ------------------------------------------------------------------ background work
