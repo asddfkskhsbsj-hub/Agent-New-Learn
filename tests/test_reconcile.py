@@ -180,7 +180,7 @@ posted,reference,amount,currency,description
 def test_each_rule_and_each_kind_of_difference() -> None:
     r = _run(BANK, LEDGER)
     rules = _rules(r)
-    assert rules[("INV-1041",)] == "reference+amount"  # a day apart: the reference decides
+    assert ("INV-1041",) not in rules  # paid twice, booked once: which payment is which is for a person
     assert (
         rules[("INV-1042", "inv 1042")] == "reference+amount"
     )  # the reference compared without case or spaces
@@ -191,7 +191,7 @@ def test_each_rule_and_each_kind_of_difference() -> None:
     assert r["counts"]["by_rule"] == {
         "amount+date": 1,
         "combination": 1,
-        "reference+amount": 2,
+        "reference+amount": 1,
         "reversal": 1,
         "split": 1,
     }
@@ -203,7 +203,9 @@ def test_each_rule_and_each_kind_of_difference() -> None:
 
     review = {x["kind"]: x for x in r["review"]}
     assert set(review) == {"duplicate", "partial", "ambiguous", "currency_mismatch"}
-    assert [e["row"] for e in review["duplicate"]["left"]] == [3]  # the second INV-1041 payment
+    dup = review["duplicate"]  # both INV-1041 payments and the one ledger line, none of them guessed
+    assert [e["row"] for e in dup["left"]] == [2, 3] and [e["row"] for e in dup["right"]] == [2]
+    assert "2 left and 1 right row" in dup["detail"]
     assert "left - right = -10.00 USD" in review["partial"]["detail"]
     amb = review["ambiguous"]  # two cheques of 40.00, one ledger line: never guessed
     assert [e["row"] for e in amb["left"]] == [9, 10] and [e["row"] for e in amb["right"]] == [12]
@@ -224,8 +226,8 @@ def test_the_tie_out_is_an_identity_per_currency() -> None:
     # left: 120+120+80.50+150+75.25+500+90+40+40-2.50 = 1213.25
     # right: 120+80.50+300-300+100+50+75.25+200+300+100+40+10 (INV-7001 is in USD on the right) = 1075.75
     assert (usd["left"], usd["right"], usd["difference"]) == ("1213.25", "1075.75", "137.50")
-    # unmatched left: duplicate 120 + partial 90 + cheques 80 - fee 2.50; unmatched right: 100 + 40 + 10
-    assert (usd["unmatched_left"], usd["unmatched_right"]) == ("287.50", "150.00")
+    # unmatched left: INV-1041 2 x 120 + partial 90 + cheques 80 - fee 2.50; right: INV-1041 120 + 100 + 40 + 10
+    assert (usd["unmatched_left"], usd["unmatched_right"]) == ("407.50", "270.00")
     assert usd["balanced"] and totals["EUR"]["balanced"] and totals["EUR"]["difference"] == "10.00"
     assert all(t["balanced"] for t in r["totals"])
 
@@ -249,12 +251,12 @@ def test_amount_and_date_needs_a_unique_candidate_on_both_sides() -> None:
 
 
 def test_a_reference_on_both_sides_is_never_paired_by_amount_alone() -> None:
-    # The second INV-9 payment is a duplicate. Without the reference rule it would pair with the unrelated
-    # 50.00 on the right by amount and date, and hide both the duplicate and the missing PO-3.
+    # INV-9 is paid twice. Neither payment may pair with the unrelated 50.00 on the right by amount and date:
+    # that would hide both the duplicate and the missing PO-3.
     left = "date,reference,amount\n2026-03-01,INV-9,50.00\n2026-03-02,INV-9,50.00"
     right = "date,reference,amount\n2026-03-01,INV-9,50.00\n2026-03-02,PO-3,50.00"
     r = _run(left, right)
-    assert [m["rule"] for m in r["matches"]] == ["reference+amount"]
+    assert r["matches"] == []  # (which INV-9 payment is the booked one can't be told either)
     assert [x["kind"] for x in r["review"]] == ["duplicate"]
     assert {e["reference"] for e in r["unmatched"]} == {"INV-9", "PO-3"}
 
@@ -349,19 +351,52 @@ def _project(tmp_path: Path, files: dict[str, str]) -> Path:
     return root
 
 
+async def test_nothing_in_scope_is_no_activity_never_reconciled(tmp_path: Path) -> None:
+    # Header-only exports, and a period that leaves every row out, compare nothing: both look exactly like a
+    # quiet month, so the result says so instead of "reconciled".
+    header = "date,reference,amount"
+    october = header + "\n2026-10-03,INV-1,10.00\n2026-10-04,INV-2,20.00"
+    root = _project(tmp_path, {"empty.csv": header, "ledger.csv": header, "october.csv": october})
+    tool, ctx = Reconcile(), tool_ctx(root)
+    res = await tool.run(ReconcileInput(left="empty.csv", right="ledger.csv"), ctx)
+    assert not res.is_error and res.summary.startswith("no_activity:")
+    assert isinstance(res.content, str) and "nothing was compared" in res.content
+    november = ReconcileInput(
+        left="october.csv", right="october.csv", period_start="2026-11-01", period_end="2026-11-30"
+    )
+    res = await tool.run(november, ctx)
+    assert res.summary.startswith("no_activity:")
+    assert (
+        isinstance(res.content, str)
+        and "(rows outside the period: october.csv 2, october.csv 2)" in res.content
+    )
+    # One side empty is a difference (every row of the other is open), with the likely cause named
+    res = await tool.run(ReconcileInput(left="october.csv", right="ledger.csv"), ctx)
+    assert res.summary.startswith("differences:")
+    assert isinstance(res.content, str) and "ledger.csv (right) has no row in scope" in res.content
+
+
+def test_a_status_is_computed_one_way_for_a_new_report_and_a_recount() -> None:
+    assert engine.status_of(rejected=False, in_scope=0, unmatched=0) == "no_activity"
+    assert engine.status_of(rejected=True, in_scope=0, unmatched=0) == "incomplete"
+    assert engine.status_of(rejected=False, in_scope=4, unmatched=1) == "differences"
+    assert engine.status_of(rejected=False, in_scope=4, unmatched=0) == "reconciled"
+
+
 async def test_the_tool_reports_saves_and_displays_the_result(tmp_path: Path) -> None:
     root = _project(tmp_path, {"bank.csv": BANK, "ledger.tsv": LEDGER.replace(",", "\t")})
     res = await Reconcile().run(ReconcileInput(left="bank.csv", right="ledger.tsv"), tool_ctx(root))
     assert not res.is_error, res.content
     assert isinstance(res.content, str)
     assert "Tie-out USD: left 1213.25, right 1075.75, difference 137.50" in res.content
-    assert "duplicate: left rows 3" in res.content and "[charge]" in res.content
-    assert res.summary == "differences: 6 matched, 9 unmatched, 4 to review"
+    assert "duplicate: left rows 2, 3, right rows 2" in res.content and "[charge]" in res.content
+    assert res.summary == "differences: 5 matched, 11 unmatched, 4 to review"
+    assert "it doesn't check account balances" in res.content  # a tie-out of rows, not a balance control
     (saved,) = (root / ".rein" / "reconciliations").glob("*-bank-vs-ledger.json")
     report = json.loads(saved.read_text(encoding="utf-8"))
     assert report["schema"] == "rein.reconciliation/1"
     assert report["sources"]["right"]["columns"]["date"] == "posted"
-    assert report["counts"]["matched_groups"] == 6
+    assert report["counts"]["matched_groups"] == 5
     assert res.display is not None and res.display["kind"] == "reconciliation"
     assert res.display["report_path"] == saved.relative_to(root).as_posix()
     assert not list(saved.parent.glob("*.tmp"))
@@ -752,3 +787,115 @@ async def test_a_report_in_another_layout_is_still_read_when_small(
     assert tool.saved_display(root, rel) is not None
     monkeypatch.setattr(tool, "MAX_SHOWN_REPORT", 10)
     assert tool.page(root, rel, "unmatched", 0) is None  # too large to parse whole: not read
+
+
+# ---------------------------------------------------------------------------- one reference, several rows
+
+
+def _refs(r: dict[str, Any]) -> list[tuple[str, list[int], list[int]]]:
+    return [(m["rule"], [e["row"] for e in m["left"]], [e["row"] for e in m["right"]]) for m in r["matches"]]
+
+
+def test_a_reference_and_amount_on_several_rows_is_never_paired_by_position() -> None:
+    # 2 x 2 on one day: a duplicate on each side cancels out if the rows are paired in file order
+    two = "date,reference,amount\n2026-04-01,INV-7,100.00\n2026-04-01,INV-7,100.00"
+    r = _run(two, two)
+    assert r["matches"] == [] and [x["kind"] for x in r["review"]] == ["duplicate"]
+    assert "2 left and 2 right rows" in r["review"][0]["detail"] and r["status"] == "differences"
+    # 3 x 2 within the window: still nothing to tell them apart
+    three = two + "\n2026-04-02,INV-7,100.00"
+    r = _run(three, two)
+    assert r["matches"] == [] and len(r["review"][0]["left"]) == 3
+
+
+def test_a_reference_reused_month_after_month_pairs_by_date() -> None:
+    # Rent with the same reference each month: the dates tell the rows apart, one counterpart each.
+    left = "date,reference,amount\n2026-01-03,RENT,900.00\n2026-02-03,RENT,900.00\n2026-03-03,RENT,900.00"
+    right = "date,reference,amount\n2026-01-01,RENT,900.00\n2026-02-02,RENT,900.00"
+    r = _run(left, right)
+    assert _refs(r) == [("reference+amount", [2], [2]), ("reference+amount", [3], [3])]
+    # March has no booking: the one payment left is reported, as a reference already matched
+    assert [x["kind"] for x in r["review"]] == ["duplicate"] and [
+        e["row"] for e in r["review"][0]["left"]
+    ] == [4]
+
+
+def test_what_dates_leave_of_a_reused_reference_is_reviewed_never_called_partial() -> None:
+    # January pairs by date. The March payment and the February booking are 28 days apart: one late
+    # transaction, or two that each miss their counterpart. Their totals agree, so they are no partial payment.
+    left = "date,reference,amount\n2026-01-05,RENT,900.00\n2026-03-05,RENT,900.00"
+    right = "date,reference,amount\n2026-01-06,RENT,900.00\n2026-02-05,RENT,900.00"
+    r = _run(left, right)
+    assert _refs(r) == [("reference+amount", [2], [2])]
+    rows = [(x["kind"], [e["row"] for e in x["left"]], [e["row"] for e in x["right"]]) for x in r["review"]]
+    assert rows == [("duplicate", [3], [3])] and "also on other rows" in r["review"][0]["detail"]
+
+
+def test_references_that_normalize_alike_are_not_one_transaction() -> None:
+    # "INV 12" and "inv-12" compare equal (case, spaces and dashes aside): two rows of one key on the left
+    left = "date,reference,amount\n2026-05-01,INV 12,60.00\n2026-05-01,inv-12,60.00"
+    right = "date,reference,amount\n2026-05-01,INV12,60.00"
+    r = _run(left, right)
+    assert r["matches"] == [] and [x["kind"] for x in r["review"]] == ["duplicate"]
+
+
+def test_a_reversal_is_never_paired_with_one_of_several_postings_by_position() -> None:
+    # Posted, reversed, posted again, and nothing on the other side: one posting is left, but whether it is the
+    # first or the last can't be told from the file. Nothing is taken; the rows are listed for review.
+    ledger = (
+        "date,reference,amount\n2026-11-01,INV-1,100.00\n2026-11-02,INV-1,-100.00\n2026-11-03,INV-1,100.00"
+    )
+    r = _run("date,reference,amount\n2026-11-05,OTHER,5.00", ledger)
+    assert not any(m["rule"] == "reversal" for m in r["matches"])
+    (item,) = [x for x in r["review"] if x["right"]]
+    assert item["kind"] == "ambiguous" and [e["row"] for e in item["right"]] == [2, 3, 4]
+    assert "2 rows of 100.00 and 1 of -100.00" in item["detail"]
+    # As many reversals as postings still isn't evidence of which reverses which: the four go to review
+    twice = ledger + "\n2026-11-04,INV-1,-100.00"
+    r = _run("date,reference,amount\n2026-11-05,OTHER,5.00", twice)
+    assert _refs(r) == [] and [[e["row"] for e in x["right"]] for x in r["review"]] == [[2, 3, 4, 5]]
+    # The bank paid the reference once: its rows net to the bank's, which settles it as a split
+    r = _run("date,reference,amount\n2026-11-04,INV-1,100.00", ledger)
+    assert _refs(r) == [("split", [2], [2, 3, 4])] and r["status"] == "reconciled"
+
+
+def test_a_reversal_is_an_entry_and_its_negative_within_the_window() -> None:
+    other = "date,reference,amount\n2026-11-05,OTHER,5.00"
+    r = _run(other, "date,reference,amount\n2026-11-02,INV-4,60.00\n2026-11-04,INV-4,-60.00")
+    assert _refs(r) == [("reversal", [], [2, 3])]
+    # A month apart under a reused reference: a refund and a new charge as likely as a reversal
+    r = _run(other, "date,reference,amount\n2026-10-02,SUB-1,60.00\n2026-11-02,SUB-1,-60.00")
+    assert _refs(r) == []
+    (item,) = [x for x in r["review"] if x["right"]]
+    assert item["kind"] == "ambiguous" and "dated 31 days apart" in item["detail"]
+
+
+def test_equal_totals_over_many_rows_on_both_sides_are_no_split() -> None:
+    # 100 + 200 against 150 + 150: the sums agree, which says nothing about which rows belong together
+    r = _run(
+        "date,reference,amount\n2026-06-01,Z,100.00\n2026-06-01,Z,200.00",
+        "date,reference,amount\n2026-06-02,Z,150.00\n2026-06-02,Z,150.00",
+    )
+    assert r["matches"] == [] and [x["kind"] for x in r["review"]] == ["ambiguous"]
+    assert "2 left and 2 right rows with equal totals" in r["review"][0]["detail"]
+    # Many rows against one is a split either way round
+    r = _run(
+        "date,reference,amount\n2026-06-01,Y,100.00\n2026-06-01,Y,50.00",
+        "date,reference,amount\n2026-06-02,Y,150.00",
+    )
+    assert _refs(r) == [("split", [2, 3], [2])]
+
+
+def test_rows_of_one_amount_are_no_split() -> None:
+    # Two payments of 120 against two postings of 120 add up, but that proves nothing row by row.
+    r = _run(
+        "date,reference,amount\n2026-06-01,X,120.00\n2026-06-01,X,120.00",
+        "date,reference,amount\n2026-06-02,X,120.00\n2026-06-02,X,120.00",
+    )
+    assert not any(m["rule"] == "split" for m in r["matches"])
+    # A real split still is one: one payment, two invoice lines of different amounts
+    r = _run(
+        "date,reference,amount\n2026-06-01,Y,150.00",
+        "date,reference,amount\n2026-06-01,Y,100.00\n2026-06-01,Y,50.00",
+    )
+    assert [m["rule"] for m in r["matches"]] == ["split"]

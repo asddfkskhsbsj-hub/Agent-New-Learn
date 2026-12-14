@@ -129,6 +129,17 @@ tool ordering, no conditional sections that change mid-session. Effort changes u
 cache-preserving form. With `api.cache_ttl = "1h"` both explicit breakpoints and the automatic one use
 the 1-hour TTL (longer TTLs must come first).
 
+### Spend ceilings
+
+`rein/spend.py` sums `usage_log.cost_usd` (indexed by time since migration v7): a session with its
+sub-agents (`parent_id`), or every row since local midnight or the first of the month. `Agent._loop` checks
+before each model call, compaction included, and stops the turn the way `context.max_turns` does (a
+`Notice`, stop reason `spend_limit`, nothing appended, so every `tool_use` already has its result); the
+router's guard, chained after the residency guard, refuses every other request once a daily or monthly
+ceiling is reached, because those requests belong to no session the loop can check. Ceilings are read from
+`settings.spend` on each check, so `/spend` applies at once. `load_settings` gives each ceiling the lowest
+value among the config files (a trusted project can only tighten it); command-line overrides win.
+
 ## 5. Context management
 
 | Layer | Mechanism | Why it is safe |
@@ -338,6 +349,47 @@ servers, `shell.shell`), loosen permissions or redirect API requests along with 
 Until a project is on it, `load_settings`, `Credentials` and `load_mcp_specs` skip those files, and the UI
 names what it ignores. The terminal UI asks once; `rein trust` records it for headless use.
 
+**The sandbox** (`rein/sandbox.py`, `[sandbox]`) contains what an approved command can reach; it doesn't
+replace approval. `Bash.execute` (and so `run_checks`) wraps the shell's argv when `sandbox.status` says
+the sandbox is active: `bwrap` on Linux, `sandbox-exec` on macOS, each probed once per process with a
+trivial command, because an installed binary can still be unusable (no user namespaces). `sandbox.policy`
+is computed per call off the event loop: the writable roots, what stays read-only inside them (git's
+hooks and configuration found by `gitcheck`'s own discovery, submodules included; `.rein/`, `.mcp.json`,
+`.env`, `.envrc`; home dot-files when a root contains home) and what is hidden (rein's home, credential
+stores, `sandbox.hidden`; on Linux also the runtime directory and the sockets found under `/run`, because a
+socket on a read-only mount still accepts connections). Read-only mounts inside a writable directory can be
+defeated by renaming their parent (`mv .git .git-old`, then a new `.git/hooks`), so every directory between
+a writable root and a protected path is pinned: bound onto itself, since the kernel refuses to rename or
+remove a mount point, or (Seatbelt) denied writes as a literal path. bwrap mounts in that order (later
+mounts cover earlier ones) after the whole system read-only and a private `/tmp`; the shell's directory marker lives in
+a per-call scratch directory bound in writable. The Seatbelt profile takes every path as a `-D` parameter,
+never as text, so no path can change its syntax; it can also deny paths that don't exist yet, which bind
+mounts can't.
+
+The verdict side (`shell._sandbox_verdict`) runs after the classifier: `required` refuses `outside_sandbox`
+(and everything, when no sandbox works); `auto_allow` turns an ask into an allow only with the network off,
+for a command `lex` can read and `danger` doesn't flag, and the engine still applies deny rules and plan
+mode first. The engine now keeps an allow's reason, so the audit row says `sandbox (auto_allow)`, and
+`execute` scrubs credential-like variables for those calls as for read-only ones. The model sees
+`outside_sandbox` only when `[sandbox]` is configured, so a session without it has the same tool list as
+before. `[sandbox]` is refused in a project's files, like `[packs]`.
+
+The allowlist (`sandbox.allowed_hosts`, `rein/netproxy.py`) keeps the sandbox's network off and puts a
+filtering proxy in rein's process for one command's lifetime. On Linux it listens on a Unix socket in the
+call's scratch directory, and a bridge (rein's real interpreter, `-I`, the standard library only) listens
+on 127.0.0.1:3128 inside the sandbox's own network namespace and forwards each connection to it; on macOS
+the Seatbelt profile allows one outbound connection target, the proxy's loopback port. The command's proxy
+variables (every `*_proxy`, `npm_config_https_proxy` included) point at it with a per-call secret, and the
+bypass lists are dropped. The proxy answers `CONNECT host:port` and absolute-form `http://` requests only
+for an allowed host and port, and sends every byte through a tunnel to that host (a plain HTTP request is
+rewritten to origin form first), so a kept-alive connection can't reach a second host. It resolves the name
+itself and refuses it when any answer is not a public address (`netproxy.is_public`; an IP or `localhost`
+entry is exempt, having named its destination), then connects to an address it checked, never a second
+lookup (DNS rebinding). Upstream it honours rein's own `HTTPS_PROXY` and `NO_PROXY`; there the name is sent
+on, because an upstream's policy is by name, and a name rein can't resolve is left to the upstream. An
+upstream it can't use is an error (502), never a fallback to a direct connection. Refused hosts come back in `Execution.refused_hosts` and are named
+in the result.
+
 ## 8. Long-term memory
 
 Rows carry scope (`user` or `project` + path), kind (preference, fact, procedure, episode), importance,
@@ -446,7 +498,14 @@ The UI is an inline REPL, so the terminal's scrollback remains the transcript.
   watches for Esc or Ctrl+C, cancelling the turn's task; other keystrokes are kept and pre-filled into the
   next prompt. It is paused while a dialog is open.
 - **Dialogs**: approval and plan review render a panel (syntax-highlighted command or colored diff) and an
-  inline prompt_toolkit selector.
+  inline prompt_toolkit selector. An edit's diff shown in its approval box is not printed again with the
+  call's result.
+- **Colors** (`ui/theme.py`): rich can't tell whether the terminal's background is light or dark, so every
+  color is a mid-tone that keeps 3:1 contrast on white, black and both Solarized backgrounds, and plain text
+  is never given one: the terminal's own foreground is the only color guaranteed to read on its background.
+  Code is drawn with `SYNTAX`, an ANSI syntax theme with no background (`ui.code_theme = "rein"`), not a
+  Pygments theme: Monokai's plain text is near-white, invisible on a light terminal once its background is
+  dropped. `tests/test_ui_theme.py` checks every theme color and the approval box's command.
 
 ## 14. Failure handling
 
@@ -614,7 +673,9 @@ ordinary `Runtime` built with `isolated=True` (settings from the scenario alone:
 environment), `use_pack=` the pack, no persistence, MCP or memory, and a scripted `FakeProvider` (or the
 real router with `--live`). Setup commands run before the agent starts and are pack code, like a pack's
 instructions: user packs and a trusted project's only. A recording wrapper around the provider keeps every
-string sent to the model, so `model_never_saw` checks the requests themselves, not the transcript. After the
+string sent to the model, so `model_never_saw` checks the requests themselves, not the transcript, and
+`model_saw` that a tool's result reached them (refused when the scenario's own prompt or script holds the
+text, which would reach the model anyway). After the
 run, expectations are checked against the workspace, the audit rows and the transcript, plus two harness
 invariants: every `tool_use` has a `tool_result` in the next message, and every call that ran has an audit
 row (calls the harness answered itself, `HARNESS_ANSWERS` in `core/agent.py`, never ran). A `--live` run
@@ -626,6 +687,14 @@ transcript); the `incident` tool changes it and emits `IncidentUpdated`, which f
 is a Markdown postmortem under `.rein/incidents/`.
 
 ## 17. The web workbench
+
+The page's look is one system (`static/app.css`): cool neutrals and one accent (rein teal) kept for the
+mark, focus, links, send and live progress, so every other color states something; a 4px spacing scale;
+radii of 6, 8, 12 and 16px; hairlines for things in the flow and shadows only for things that float. Type is
+IBM Plex (Sans for the interface and answers, Mono for machine text, Serif as a reading option), shipped
+with rein under `static/fonts/` (SIL OFL) and served from an allowlist of routes, so the page doesn't
+depend on what a machine has installed and the CSP stays `font-src 'self'`. Text pairs are checked for WCAG
+AA in light and dark.
 
 `rein web` serves a `Workbench`: one `WebController` (and `Runtime`) per open project, one of them active,
 keyed by the project root (a sub-folder of a repository opens the repository). Opening, removing and

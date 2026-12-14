@@ -175,7 +175,19 @@ async def test_changes_and_artifacts_come_from_what_the_agent_did(project: Path)
         [tool("edit_file", path="calc.py", old_string="return a - b", new_string="return a + b")],
         [tool("write_file", path="NOTES.md", content="# Notes\nfixed add\n")],
         [tool("incident", action="open", title="Bad math", severity="sev3")],
-        [tool("incident", action="resolve", root_cause="typo", resolution="fixed operator")],
+        [tool("incident", action="hypothesis", text="the operator is wrong")],
+        [tool("incident", action="evidence", text="add(2, 2) == 0", hypothesis_id=1, verdict="supports")],
+        [tool("incident", action="hypothesis", hypothesis_id=1, status="confirmed")],
+        [
+            tool(
+                "incident",
+                action="resolve",
+                root_cause="typo",
+                resolution="fixed operator",
+                hypothesis_id=1,
+                verification="add(2, 2) == 4",
+            )
+        ],
         [tool("incident", action="export")],
         [text("done")],
     ]
@@ -517,6 +529,7 @@ async def test_redaction_counts_and_where_the_model_runs(project: Path) -> None:
             "where": "machine",
             "local": True,
             "local_only": True,
+            "pack_local": True,  # (the pack asks for a local model: the header says where it runs)
         }
         await collect(ctl.agent.run("summarise"))
         (finished,) = [e for e in ctl.hello()["events"] if e["type"] == "ToolCallFinished"]

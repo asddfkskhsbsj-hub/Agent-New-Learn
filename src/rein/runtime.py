@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from rein import models, projects, residency, trust
+from rein import models, projects, residency, sandbox, trust
 from rein.config import ConfigError, Settings, load_settings
 from rein.core.agent import Agent, Approver
 from rein.core.audit import AuditLog
@@ -45,6 +45,7 @@ from rein.rag.embeddings import make_embedder
 from rein.rag.knowledge import KnowledgeBase
 from rein.rag.rerank import make_reranker
 from rein.redact import KINDS, Redactor
+from rein.spend import SpendCeiling
 from rein.storage.db import Database
 from rein.tools.base import Services, ToolRegistry
 from rein.tools.families import tool_families
@@ -85,6 +86,9 @@ class Runtime:
     redactor: Redactor = field(default_factory=Redactor)  # applied to tool results (empty: off)
     audit: AuditLog | None = None
     views: ToolViews | None = None  # each tool call's structured view, for replay
+    spend: SpendCeiling = field(
+        init=False
+    )  # the [spend] ceilings, checked before model calls (set by create)
     _extracting: set[str] = field(default_factory=set)  # sessions with a memory extraction in flight
 
     @classmethod
@@ -167,9 +171,14 @@ class Runtime:
         )
         rt.services.redactor = rt.redactor if rt.redactor else None
         rt.audit = AuditLog(db, str(root))
+        rt.spend = SpendCeiling(settings, db)
+        if isinstance(provider, ProviderRouter):  # every request, not only the agent's: titles, memory, ...
+            provider.guard = _chain(provider.guard, rt.spend.guard)
         rt.views = ToolViews(db)
         rt.ignored_config = [] if trusted else trust.project_files(root)
         rt.git = await asyncio.to_thread(git_summary, root)  # (git can be slow: not on the event loop)
+        if settings.sandbox.mode != "off":  # (probing runs the sandbox once: not on the event loop)
+            await asyncio.to_thread(rt.sandbox_status)
         embedder = rt.embedder = make_embedder(settings.rag, creds.get, local_only=guarded)
         if settings.sql.connections:
             from rein.tools.sql import SqlManager  # SQLAlchemy + sqlglot: only loaded when configured
@@ -224,7 +233,7 @@ class Runtime:
             EditFile(),
             Glob(),
             Grep(),
-            Bash(),
+            Bash(sandbox_field=self.settings.sandbox.mode != "off"),
             TodoWrite(),
             ExitPlanMode(),
             Task(),
@@ -342,6 +351,27 @@ class Runtime:
         fn = getattr(self.provider, "key_status", None)
         return fn(model) if fn is not None else None
 
+    def sandbox_status(self) -> sandbox.Status:
+        """The OS sandbox for the agent's commands, as configured and as this machine provides it."""
+        return sandbox.status(self.settings, exclude=[self.root])
+
+    def startup_notes(self) -> list[str]:
+        """Warnings every frontend shows when a project opens (besides key problems)."""
+        notes = list(self.residency_notes)
+        if self.spend.active and not get_model(self.settings.model.name).priced:
+            notes.append(
+                f"No price is known for {self.settings.model.name}: the spend ceiling can't count its calls "
+                f'(add price_in and price_out under [models."{self.settings.model.name}"]).'
+            )
+        box = self.sandbox_status()
+        if box.broken:
+            notes.append(
+                f"The sandbox is required but unavailable ({box.detail}): no command can run."
+                if box.mode == "required"
+                else f"The sandbox is on but unavailable ({box.detail}): commands run unsandboxed, asking as usual."
+            )
+        return notes
+
     def key_warnings(self, model: str) -> list[str]:
         """Problems with the API key setup for ``model`` (empty for test providers)."""
         status = self.key_status(model)
@@ -414,6 +444,7 @@ class Runtime:
             redactor=self.redactor or None,
             audit=self.audit,
             views=self.views,
+            spend=self.spend,
         )
 
     def _hooks(self, hooks: list[Any], session_id: str) -> HookManager:
@@ -482,6 +513,9 @@ class Runtime:
             redactor=self.redactor or None,
             audit=self.audit,
             views=self.views,
+            # The conversation's ceiling, checked before each of the child's calls: spent("session") of a child
+            # counts its parent and every sibling, so a sub-agent stops where the lead agent would.
+            spend=self.spend,
         )
 
     # ------------------------------------------------------------------ background work
@@ -631,6 +665,17 @@ def configure_models(settings: Settings) -> None:
             for name, pc in settings.providers.items()
         },
     )
+
+
+def _chain(*guards: Callable[[str], None] | None) -> Callable[[str], None]:
+    """One router guard that runs each of ``guards`` (None: skipped) in order."""
+    present = [g for g in guards if g is not None]
+
+    def guard(model: str) -> None:
+        for g in present:
+            g(model)
+
+    return guard
 
 
 def _residency_guard(pack: Pack, settings: Settings) -> Callable[[str], None]:

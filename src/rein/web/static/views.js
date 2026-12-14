@@ -44,9 +44,18 @@
 
   // ------------------------------------------------------------------ appearance (this browser only)
 
-  const PREFS = { theme: "system", font: "serif", width: "standard" };
+  const PREFS = { theme: "system", font: "sans", width: "standard" };
+  // Only what you chose is stored. Before v2 every save wrote the then-default font (serif) as well, so
+  // a stored font from then is no choice: it is dropped once.
+  function stored() {
+    try {
+      const s = JSON.parse(localStorage.getItem("rein-appearance") || "{}");
+      if (s.v !== 2) delete s.font;
+      return s;
+    } catch { return {}; }
+  }
   function prefs() {
-    try { return { ...PREFS, ...JSON.parse(localStorage.getItem("rein-appearance") || "{}") }; } catch { return { ...PREFS }; }
+    return { ...PREFS, ...stored() };
   }
   function applyPrefs(p = prefs()) {
     const root = document.documentElement;
@@ -56,9 +65,8 @@
     root.dataset.width = p.width;
   }
   function setPref(key, value) {
-    const p = { ...prefs(), [key]: value };
-    localStorage.setItem("rein-appearance", JSON.stringify(p));
-    applyPrefs(p);
+    localStorage.setItem("rein-appearance", JSON.stringify({ ...stored(), [key]: value, v: 2 }));
+    applyPrefs(prefs());
   }
   applyPrefs();
 
@@ -267,7 +275,7 @@
       const packCard = (p) =>
         h("article", { class: `card pack-card${p.name === active ? " on" : ""}` },
           h("div", { class: "card-top" },
-            h("div", { class: "card-text" }, h("p", { class: "card-title" }, p.title), h("p", { class: "card-sub" }, p.description))),
+            h("div", { class: "card-text" }, h("p", { class: "card-title" }, p.title), h("p", { class: "card-sub", title: p.description }, p.description))),
           h("div", { class: "card-meta" },
             badge(p.origin === "builtin" ? "built in" : p.origin, "muted"),
             ...p.tools.map((t) => badge(t)),
@@ -338,6 +346,13 @@
     if (open) renderPanel();
   }
   $("panel-toggle").addEventListener("click", () => panelOpen(panel.hidden));
+  function openPanelTab(name) {
+    tab = name;
+    subagentOpen = null;
+    localStorage.setItem("rein-panel-tab", name);
+    if (panel.hidden) panelOpen(true);
+    else renderPanel();
+  }
   document.addEventListener("keydown", (e) => {
     if (e.key === "/" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); panelOpen(panel.hidden); }
     if (e.key === "," && (e.ctrlKey || e.metaKey)) { e.preventDefault(); openSettings(); }
@@ -350,6 +365,8 @@
   }
   function renderTabs() {
     const list = visibleTabs();
+    // Until you pick a tab, an incident pack opens on its board.
+    if (!localStorage.getItem("rein-panel-tab") && list.some(([k]) => k === "incident")) tab = "incident";
     if (!list.some(([k]) => k === tab)) tab = "context";
     tabsBox.replaceChildren(...list.map(([k, label]) =>
       h("button", { class: `tab${k === tab ? " on" : ""}`, type: "button", role: "tab", "aria-selected": String(k === tab), onclick: () => { tab = k; subagentOpen = null; localStorage.setItem("rein-panel-tab", k); renderPanel(); } }, label)));
@@ -452,8 +469,9 @@
           h("summary", null, icon("chev", "chev"), h("span", null, `Timeline · ${inc.timeline.length}`)),
           h("div", { class: "fold-body" }, inc.timeline.map((t) => h("div", { class: `tl ${t.kind}` }, h("span", { class: "tl-time" }, clock(t.ts)), h("span", null, t.text))))),
         inc.root_cause ? h("div", { class: "card resolved" },
-          h("p", { class: "section-label" }, "Root cause"), h("p", null, inc.root_cause),
+          h("p", { class: "section-label" }, "Root cause"), h("p", null, (inc.root_cause_hypothesis ? `H${inc.root_cause_hypothesis}: ` : "") + inc.root_cause),
           h("p", { class: "section-label" }, "Resolution"), h("p", null, inc.resolution),
+          inc.verification ? h("p", { class: "section-label" }, "Verified by") : null, inc.verification ? h("p", null, inc.verification) : null,
           inc.follow_ups.length ? h("ul", { class: "follow" }, inc.follow_ups.map((f) => h("li", null, f))) : null) : null,
         button([icon("open"), "Export postmortem"], async () => {
           const r = await api("incident/export");
@@ -608,7 +626,7 @@
       const redraw = () => renderSettings();
       return h("div", { class: "set-list" },
         setting("Theme", "Follows the system unless you pick one.", seg([["system", "System"], ["light", "Light"], ["dark", "Dark"]], p.theme, (v) => { setPref("theme", v); redraw(); })),
-        setting("Reply font", "How rein's answers are set.", seg([["serif", "Serif"], ["sans", "Sans"]], p.font, (v) => { setPref("font", v); redraw(); })),
+        setting("Reply font", "How rein's answers are set.", seg([["sans", "Sans"], ["serif", "Serif"]], p.font, (v) => { setPref("font", v); redraw(); })),
         setting("Chat width", null, seg([["standard", "Standard"], ["wide", "Wide"]], p.width, (v) => { setPref("width", v); redraw(); })),
         h("p", { class: "set-foot" }, "Appearance is saved in this browser only."));
     },
@@ -652,6 +670,7 @@
       const modes = [["default", "Ask before edits"], ["accept-edits", "Accept edits"], ["plan", "Plan only"]];
       return h("div", { class: "set-list" },
         setting("Mode for this chat", "Bypass (nothing asked) is available only by typing /mode bypass.", seg(modes, p.mode, async (v) => { if (await api("mode", { mode: v })) renderSettings(); })),
+        setting("Sandbox", "Where the agent's commands run: [sandbox] in ~/.rein/config.toml, or rein --sandbox.", h("span", null, s.sandbox.mode === "off" ? "Off" : s.sandbox.summary)),
         setting("Protect secrets", "Reading .env files, keys and credentials always asks.", h("span", null, p.protect_secrets ? "On" : "Off")),
         h("p", { class: "set-label" }, "Allowed without asking"),
         h("p", { class: "set-hint" }, p.persist ? "Rules you granted with “Always allow” are saved for this project and can be removed here; the others come from configuration files and packs." : "This project isn't trusted, so grants last for this session only."),
@@ -692,7 +711,12 @@
           h("tbody", null, u.by_model.map((m) => h("tr", null, h("td", { class: "mono" }, m.model), h("td", null, fmtNum(m.calls)), h("td", null, `${R.fmtTokens(m.input)} / ${R.fmtTokens(m.output)}`), h("td", null, fmtMoney(m.cost)))))) : null,
         u.by_chat.length ? h("p", { class: "set-label" }, "Costliest chats") : null,
         u.by_chat.length ? h("div", { class: "kv card" }, u.by_chat.slice(0, 8).map((c) => h("div", { class: "kv-row" }, h("span", { class: "kv-key grow" }, c.title || "(untitled)"), h("span", { class: "kv-val" }, `${fmtNum(c.calls)} calls`), h("span", { class: "kv-val strong" }, fmtMoney(c.cost))))) : null,
-        h("p", { class: "set-foot" }, "Costs are computed locally from each response's token usage and the model catalog's prices."));
+        (u.ceilings || []).some((c) => c.limit != null) ? h("p", { class: "set-label" }, "Spend ceilings") : null,
+        (u.ceilings || []).some((c) => c.limit != null) ? h("div", { class: "kv card" }, u.ceilings.filter((c) => c.limit != null).map((c) =>
+          h("div", { class: "kv-row" },
+            h("span", { class: "kv-key grow" }, { session: "This chat", day: "Today (all projects)", month: "This month (all projects)" }[c.scope]),
+            h("span", { class: `kv-val${c.spent >= 0.8 * c.limit ? " strong" : ""}` }, `${fmtMoney(c.spent)} of ${fmtMoney(c.limit)}`)))) : null,
+        h("p", { class: "set-foot" }, "Costs are computed locally from each response's token usage and the model catalog's prices. Ceilings are set under [spend] in ~/.rein/config.toml."));
     },
 
     async memory() {
@@ -725,5 +749,5 @@
     },
   };
 
-  window.reinViews = Object.freeze({ showView, openSettings, panelOpen });
+  window.reinViews = Object.freeze({ showView, openSettings, panelOpen, openPanelTab });
 }

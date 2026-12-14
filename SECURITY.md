@@ -12,12 +12,53 @@ command line or a small repository that reproduces it helps most.
 
 ## The boundary
 
-rein has **no operating-system sandbox**. Every command it runs, every hook and every MCP server runs as
-you, with your privileges: whatever your account can read on disk (`~/.aws/credentials`, an SSH key,
-`~/.config/gh/hosts.yml`), an approved command can read too. What rein adds is a policy in front of that:
-it decides which actions need your approval, keeps keys and configured secrets away from what it runs and
-from the model, and records what happened. Run it in a container or VM for untrusted code, unattended
+By default rein has **no operating-system sandbox**. Every command it runs, every hook and every MCP server
+runs as you, with your privileges: whatever your account can read on disk (`~/.aws/credentials`, an SSH
+key, `~/.config/gh/hosts.yml`), an approved command can read too. What rein adds is a policy in front of
+that: it decides which actions need your approval, keeps keys and configured secrets away from what it runs
+and from the model, and records what happened. Run it in a container or VM for untrusted code, unattended
 runs, or anything shared.
+
+**The optional sandbox.** With `[sandbox] mode = "on"` (or `"required"`) in `~/.rein/config.toml`, or
+`rein --sandbox on`, the commands the agent runs (`bash` and `run_checks`) run in an OS sandbox:
+bubblewrap on Linux, `sandbox-exec` on macOS. Approval still decides whether a command runs; the sandbox
+limits what it reaches once it does. Inside it a command:
+
+- writes only the project, `permissions.additional_dirs`, `sandbox.writable` and temporary files (on
+  Linux a private, empty `/tmp` per command);
+- can't change what makes rein or git run code: the git directory's hooks and configuration (submodules'
+  too), `.rein/`, `.mcp.json`, `.env` and `.envrc` stay read-only, and so do your home directory's
+  dot-files if the project contains your home; the directories above them can't be renamed or removed,
+  so none of them can be moved aside and replaced;
+- can't read rein's home (API keys, sessions), the usual credential stores (`~/.ssh`, `~/.aws`,
+  `~/.config/gcloud`, `~/.kube`, `~/.docker`, `~/.netrc`, `~/.npmrc`, ...) or what you list in
+  `sandbox.hidden`;
+- has no network unless `sandbox.network = true`, except to the hosts in `sandbox.allowed_hosts`,
+  reached through a filtering proxy in rein (HTTP and HTTPS on ports 80 and 443 unless a port is named; a
+  refused host is reported to the model). A host name that resolves to a loopback, private, link-local or
+  other non-public address is refused, and the proxy connects to the address it checked; only an entry
+  that is an IP address, or `localhost`, reaches a non-public address. Through an upstream proxy
+  (`HTTPS_PROXY`), rein checks what it can resolve itself and the upstream's lookup and policy decide the
+  rest; an upstream rein can't use (not `http://`) refuses the connection rather than going direct. On Linux it can't connect to the Unix sockets under `/run`
+  (docker, D-Bus, your runtime directory) or see other processes.
+
+`sandbox.auto_allow = true` lets commands that would ask run without asking, because the sandbox contains
+them. It applies only with the network off (so what a command reads can't leave the machine, except to
+the hosts you allowed: list registries, not hosts where anyone can store what is sent to them, such as
+object storage or paste sites), never to a
+command the classifier can't read or warns about, and never ahead of deny rules or plan mode; such a
+command gets no credential-like variables, like a read-only one. Within the project it can change
+anything, so keep your work in git. When a sandboxed command fails, the model is told it ran in the
+sandbox and may ask to run it again with `outside_sandbox: true`, which always asks you; in `"required"`
+mode that is refused, and no command runs if the sandbox isn't available.
+
+What the sandbox doesn't cover: hooks, MCP servers, rein itself and your own `!` commands run as before.
+The project stays writable, so a command can change files that run later when *you* run them (a
+`Makefile`, `package.json` scripts, `.vscode/tasks.json`): review the diff before running them. On Linux
+only paths that exist can be made read-only: a `.rein/config.toml`, `.mcp.json` or `.env` a command creates
+is caught by the trust pin instead (the project is untrusted until you confirm). Unix sockets outside
+`/run`, and with the network on abstract sockets, stay reachable unless you hide them. The kernel is
+shared. Windows has no sandbox.
 
 ## What runs without asking
 
@@ -130,10 +171,10 @@ It is an operator's record written on a best-effort basis, not a tamper-proof lo
 
 | Gap | Why |
 |---|---|
-| No OS sandbox | The fix is a separate execution plane (containers or VMs, network policy, a credential broker): a product decision, not a patch. Until it exists, don't run rein unattended on untrusted code or as a shared service. |
+| The sandbox is opt-in and partial | It covers the agent's commands on Linux and macOS, not hooks, MCP servers or Windows, and it shares the kernel (see [The boundary](#the-boundary)). A full execution plane (containers or VMs, network policy, a credential broker) is a product decision, not a patch: don't run rein unattended on untrusted code or as a shared service. |
 | Retrieved text can steer the model (prompt injection) | No deterministic fix keeps an agent useful. What limits the damage is approval for side effects, the trust gate and the environment scrub, not a provenance system. |
 | MCP trust is per server | `"trust": true` is an opt-in you write; without it every MCP tool asks, and `mcp__server__tool` rules give finer control. A server's `readOnlyHint` only lets calls the model issued together run in parallel; it grants no permission. |
 | No MCP OAuth client | Static headers (with `${VAR}` expansion) work for token-based servers; servers that need OAuth discovery or refresh are not supported. |
 | Memory can learn what the conversation says | The extractor sees user and assistant prose and the start of tool calls, never tool results, with credentials masked. Every write is checked by structure (key formats, passwords stated in prose, random-looking tokens, the key values rein holds) and refused on a match, reads are masked, and memories can be listed and deleted. A credential in no recognizable shape, stated as a plain word, can still get in. |
 | Remote embeddings and reranking | Embeddings go to Voyage only with `VOYAGE_API_KEY` and `rag.paths` configured (`rag.embeddings = "fastembed"` or `"none"` keeps them local); passages go to a reranker only when `rag.rerank` is set. What is sent has credentials removed and the pack's redaction applied; the rest of the passage text does leave the machine. |
-| Single user | No accounts, tenants or spend ceiling: rein is not a service. |
+| Single user | No accounts or tenants: rein is not a service. Spend ceilings (`[spend]`) are a budget you set for yourself, counted from the model catalog's prices, not a billing control: a model with no known price counts as $0. |

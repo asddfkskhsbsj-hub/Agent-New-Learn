@@ -71,6 +71,7 @@ from rein.core.views import ToolViews
 from rein.llm.base import ContextOverflowError, ModelRequest, ModelResponse, Provider, ProviderError
 from rein.models import get_model, normalize_effort
 from rein.redact import Redactor
+from rein.spend import SpendCeiling
 from rein.tools.base import FileTracker, Services, ToolContext, ToolRegistry
 
 log = logging.getLogger(__name__)
@@ -153,8 +154,10 @@ class Agent:
         redactor: Redactor | None = None,
         audit: AuditLog | None = None,
         views: ToolViews | None = None,
+        spend: SpendCeiling | None = None,
     ) -> None:
         self.settings = settings
+        self.spend = spend  # checked before each model call (rein.spend)
         self.provider = provider
         self.session = session
         self.store = store
@@ -481,6 +484,14 @@ class Agent:
                 yield Notice("warning", f"Stopped after {stats.iterations} model calls (context.max_turns).")
                 final_stop = "max_turns"
                 break
+            if self.spend is not None:  # (before compaction too: that is a model call)
+                verdict = self.spend.check(self.session)
+                if verdict.stop:
+                    yield Notice("warning", verdict.stop)
+                    final_stop = "spend_limit"
+                    break
+                if verdict.warning:
+                    yield Notice("info", verdict.warning)
             if stats.iterations > 0 and not self._auto_compact_blocked and self.context.should_compact():
                 async for ev in self._compact():
                     yield ev

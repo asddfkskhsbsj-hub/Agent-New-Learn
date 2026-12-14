@@ -75,7 +75,8 @@ PROBE_HELP = {
     "overview": "host, OS, uptime, load, CPUs, memory, disk, busiest processes",
     "disk": "space and inodes per filesystem",
     "memory": "memory and swap",
-    "processes": "top processes by CPU (lines = how many)",
+    "processes": "this host's processes by CPU, with their state (lines = how many; state = D for processes "
+    "waiting on I/O, R running, Z zombies)",
     "ports": "listening TCP/UDP sockets and their processes",
     "failed_units": "systemd units in a failed state",
     "service": "systemd status of a unit (target = unit)",
@@ -107,6 +108,11 @@ class ProbeInput(BaseModel):
     )
     lines: int = Field(200, ge=1, le=2000, description="Most lines or processes to return.")
     previous: bool = Field(False, description="k8s_logs: logs of the previous (crashed) container.")
+    state: Literal["D", "R", "S", "T", "Z"] | None = Field(
+        None,
+        description="processes: only processes in this state: D uninterruptible (waiting on I/O), R running, "
+        "S sleeping, T stopped, Z zombie.",
+    )
 
 
 @dataclass
@@ -229,8 +235,8 @@ def plan_probe(args: ProbeInput) -> _Run:
         return _Run(["df", "-hP"])
     if p == "processes":
         if mac:
-            return _Run(["ps", "-Ao", "pid,ppid,user,%cpu,%mem,etime,comm", "-r"])
-        return _Run(["ps", "-eo", "pid,ppid,user,%cpu,%mem,etime,comm", "--sort=-%cpu"])
+            return _Run(["ps", "-Ao", "pid,ppid,user,stat,%cpu,%mem,etime,comm", "-r"])
+        return _Run(["ps", "-eo", "pid,ppid,user,stat,%cpu,%mem,etime,comm", "--sort=-%cpu"])
     if p == "ports":
         if mac:
             return _Run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"])
@@ -355,11 +361,20 @@ class Probe(Tool):
                 text = await _tcp(args.target)
             elif args.probe == "http":
                 text = await _http(args.target)
+            elif args.probe == "processes":
+                # The host's table, whatever a command sandbox would show (bubblewrap gives a command a
+                # process table of its own): this probe runs outside it, and says so.
+                filtered = args.state is not None
+                text = await _run_argv(
+                    plan_probe(args).argv, ctx, limit_lines=None if filtered else args.lines
+                )
+                if filtered:
+                    assert args.state is not None
+                    text = _in_state(text, args.state, args.lines)
+                text = f"{HOST_PROCESSES}\n{text}"
             else:
                 plan = plan_probe(args)
-                text = await _run_argv(
-                    plan.argv, ctx, limit_lines=args.lines if args.probe == "processes" else None
-                )
+                text = await _run_argv(plan.argv, ctx)
         except ValueError as e:
             return error(f"probe {args.probe}: {e}", summary="invalid parameters")
         except _Unavailable as e:
@@ -375,6 +390,31 @@ class Probe(Tool):
 
 class _Unavailable(Exception):
     pass
+
+
+HOST_PROCESSES = "[processes on this host, read outside any command sandbox]"
+# ps's state letter for "waiting on I/O" is D on Linux and U on macOS.
+_STATE_LETTERS = {"D": ("D", "U")}
+
+
+def _in_state(text: str, state: str, limit: int) -> str:
+    """The processes probe's output keeping the rows whose STAT starts with ``state`` (the 4th column), at
+    most ``limit`` of them, and a line that counts them: an empty answer says so instead of looking like
+    nothing ran."""
+    command, _, body = text.partition("\n")
+    rows = body.splitlines()
+    if not rows:
+        return text
+    head, rest = rows[0], rows[1:]
+    letters = _STATE_LETTERS.get(state, (state,))
+    keep = [r for r in rest if len(cols := r.split()) > 3 and cols[3].startswith(letters)]
+    trailer = [r for r in rest if r.startswith("[")]  # (an exit status line)
+    if keep:
+        more = f", the first {limit} shown" if len(keep) > limit else ""
+        count = f"[{len(keep)} process{'es' if len(keep) != 1 else ''} in state {state}{more}]"
+    else:
+        count = f"[no process on this host is in state {state}]"
+    return "\n".join([command, head, *keep[:limit], *trailer, count])
 
 
 async def _run_argv(argv: list[str], ctx: ToolContext, *, limit_lines: int | None = None) -> str:

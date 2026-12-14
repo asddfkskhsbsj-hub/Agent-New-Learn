@@ -158,6 +158,8 @@ class WebController:
             "context": round(ctx.estimated_tokens() / max(1, ctx.budget()), 3),
             "cost": round(self.session.totals().cost_usd, 4),
             "priced": spec.priced,
+            "ceiling": self.rt.settings.spend.session_usd,  # (rein.spend: this chat's spend ceiling, if set)
+            "sandbox": self._sandbox(),
             "busy": self.busy,
             "project": str(self.rt.root),
             "sessions": [
@@ -168,8 +170,10 @@ class WebController:
                 {
                     "name": self.rt.pack.name,
                     "title": self.rt.pack.spec.title,
+                    "description": self.rt.pack.spec.description,
                     "starters": self.rt.pack.spec.starters,
                     "tools": list(self.rt.pack.spec.tools),
+                    "redact": self.rt.pack.summary()["redact"],
                 }
                 if self.rt.pack
                 else None
@@ -189,7 +193,16 @@ class WebController:
             "where": where,  # machine | listed (a server you named for this pack) | remote
             "local": where == "machine",
             "local_only": residency.local_only(self.rt.pack),
+            # the pack asks for a local model (models = "local"), whether or not you allowed a remote one
+            "pack_local": self.rt.pack is not None and self.rt.pack.spec.models == "local",
         }
+
+    def _sandbox(self) -> dict[str, Any] | None:
+        """Where the agent's commands run, for the header (None: the sandbox is off)."""
+        box = self.rt.sandbox_status()
+        if box.mode == "off":
+            return None
+        return {"active": box.active, "required": box.mode == "required", "summary": box.describe()}
 
     def push_state(self) -> None:
         self.broadcast(self.state())
@@ -198,7 +211,7 @@ class WebController:
         out = []
         with contextlib.suppress(Exception):  # a broken key store must not keep the page from loading
             out += self.rt.key_warnings(self.session.model)
-        out += self.rt.residency_notes
+        out += self.rt.startup_notes()
         if self.rt.ignored_config:
             out.append("Ignoring this project's own rein config until you trust it (`rein trust`).")
         return out

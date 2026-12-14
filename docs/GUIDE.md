@@ -13,6 +13,8 @@ configuration option.
 - [Web UI](#web-ui)
 - [Sessions and other subcommands](#sessions-and-other-subcommands)
 - [Domain packs](#domain-packs)
+- [The sandbox](#the-sandbox)
+- [Spend ceilings](#spend-ceilings)
 - [Configuration](#configuration)
 - [What the parts do](#what-the-parts-do)
 - [Embedding rein](#embedding-rein)
@@ -168,7 +170,8 @@ rein -p "run the tests and fix failures" --allow "bash(pytest:*)" --permission-m
 duration) or `stream-json` (every event as a JSON line). Piped stdin is attached to the prompt (rein waits up
 to 3 s for its first byte, then reads to the end). Without an
 interactive approver, any call that would need approval is refused and reported to the model, so runs never
-hang. Exit code 0 means the turn ended normally.
+hang. Exit code 0 means the turn ended normally. `--max-cost 2.50` stops the run once its model calls
+have cost $2.50 (stop reason `spend_limit`, exit code 1), which suits CI and scheduled jobs.
 
 ## Web UI
 
@@ -189,6 +192,13 @@ turn still running: the last 20 turns at once, earlier ones a page at a time wit
 (the whole transcript stays stored; nothing is dropped). Light and dark follow the system; it works down to
 phone width. Typing `/` in the box opens a command palette: `/new`, `/compact`, `/model`, `/effort`, `/mode`
 and the prompt templates of the project and its pack (`!shell` and `#memory` are in the terminal UI).
+
+The header says where you are working: the pack (click to change it), the chat's latest domain result
+(a check's verdict, a reconciliation's open items; click to go to it), where the model runs for a pack that
+keeps data local, whether commands run in the sandbox, and context and spend against the session's ceiling
+(click for the Context panel). An empty chat in a pack opens on the pack's own home: its name, what it is
+for in one line, its playbooks (`/triage`, `/reconcile`, ...) and two example tasks; the activity panel of
+an ops project opens on the incident board until you pick a tab.
 
 Around the chat is a small workbench, all of it local:
 
@@ -265,13 +275,15 @@ Each pack ships scenarios that `rein eval` runs to show it does what this table 
 argument list with validated parameters and no shell, using the usual system tools (`df`, `ss`, `systemctl`,
 `journalctl`, `docker`, `kubectl`, ...) and saying so when one isn't installed. `http` probes ask every time,
 also for this machine (a local service can be an admin endpoint such as `kubectl proxy`, and its response goes
-to the model); `dns` and `tcp` checks ask unless they target this machine. Docker and Kubernetes probes
-ask when the configured daemon or cluster (`DOCKER_HOST`, the current Docker or kubectl context) is another
-machine, or when rein can't tell, and the prompt names it. `log_search` reads plain or gzipped
-logs from the workspace or the pack's log directories, filters by pattern, level and time window, and clusters
-similar lines into signatures with counts and first/last timestamps, so 40,000 lines become the five errors
-that matter. The `incident` tool keeps a board for the chat: severity, hypotheses with their status, evidence
-that supports or refutes each, a timeline, and on resolution a blameless postmortem written to
+to the model); `dns` and `tcp` checks ask unless they target this machine. Docker and Kubernetes probes ask
+when the configured daemon or cluster (`DOCKER_HOST`, the current Docker or kubectl context) is another
+machine, or when rein can't tell, and the prompt names it. `log_search` reads plain or gzipped logs from the
+workspace or the pack's log directories, filters by pattern, level and time window, and clusters similar lines
+into signatures with counts and first/last timestamps, so 40,000 lines become the five errors that matter. The
+`incident` tool keeps a board for the chat: severity, hypotheses with their status, evidence that supports or
+refutes each (a finding about a hypothesis must say which: it is never counted as support by default; a
+hypothesis is confirmed only with evidence for it and none against it, and resolving needs that confirmed
+hypothesis and how the fix was verified), a timeline, and on resolution a blameless postmortem written to
 `.rein/incidents/` (`/incident export` in the terminal, a button in the web panel). The agent is told to open
 an incident, check the runbooks, gather evidence before acting, propose the smallest reversible change with
 its rollback, and confirm the fix.
@@ -291,18 +303,24 @@ export, two systems' exports) by rules in code, never by the model's reading of 
 exactly into each currency's own minor units (ISO 4217: JPY 0, USD 2, KWD 3, so one file can mix them;
 `currency_decimals` for codes it doesn't have): one with more decimals than its currency has, or written so it
 could be read two ways (`1,234` in a file whose decimals are commas), is rejected with the reason, and a row
-it can't read makes the result "incomplete" rather than disappearing. Rows match, each at most once, by
-reference and amount; as a reversal (an entry and its negative with one reference, on one side); as a split
-(one reference's rows summing to the same amount on both sides); by amount within `date_window_days` (default
-3) when each row is the other's only candidate; and as a combination (one row equal to the sum of 2 to 4
-others in the window, when only one set adds up). A row with more than one candidate is never matched: it is
-listed for review as ambiguous, with partial payments, duplicates and currency mismatches. Rows whose
-reference appears on both sides are settled by the reference rules or reviewed, never paired with another
-reference by amount. The tie-out per currency (left total - right total = unmatched left - unmatched right) is
-stated and checked. Columns are recognized by name (`date`, `posted`, `amount`, `debit`/`credit`, `reference`,
-`currency`, ...) or named in the call, with `date_format`, `decimal_separator`, `decimals` (rows without a
-currency), a period and a sign flip per file. The report is saved as JSON in `.rein/reconciliations/` and
-shown in the web UI, in the chat and in Artifacts, with each match's rows.
+it can't read makes the result "incomplete" rather than disappearing. When neither file has a row in the
+period (an empty export, a wrong period, or a month without activity: they look the same), the status is
+"no_activity", never "reconciled", and a note says so. Rows match, each at most once, by reference and amount
+(when one reference and amount is on several rows of a side, as with a duplicate payment or a reference reused
+every month, only rows whose dates make them each other's one counterpart within the window are paired, never
+rows in file order); as a reversal (an entry and its negative with one reference, on one side, dated within
+the window; several of either sign, or a pair further apart, go to review); as a split (one row equal to the
+sum of its reference's rows on the other side; equal totals over several rows on both sides go to review); by
+amount within `date_window_days` (default 3) when each row is the other's only candidate; and as a combination
+(one row equal to the sum of 2 to 4 others in the window, when only one set adds up). A row with more than one
+candidate is never matched: it is listed for review as ambiguous, with partial payments, duplicates and
+currency mismatches. Rows whose reference appears on both sides are settled by the reference rules or
+reviewed, never paired with another reference by amount. The tie-out per currency (left total - right total =
+unmatched left - unmatched right) is stated and checked. Columns are recognized by name (`date`, `posted`,
+`amount`, `debit`/`credit`, `reference`, `currency`, ...) or named in the call, with `date_format`,
+`decimal_separator`, `decimals` (rows without a currency), a period and a sign flip per file. The report is
+saved as JSON in `.rein/reconciliations/` and shown in the web UI, in the chat and in Artifacts, with each
+match's rows.
 
 What the rules leave open, you can match by hand in the web UI: tick the unmatched rows on each side, and the
 bar under them shows the running difference; Match is enabled when the rows are in one currency and balance,
@@ -439,6 +457,79 @@ max_approvals = 0
 why = "a rule refuses it before anyone is asked"
 ```
 
+## The sandbox
+
+Approval decides whether a command runs; the sandbox decides what it can reach once it does. Turn it on in
+`~/.rein/config.toml` (a project's own config can't set it, in either direction):
+
+```toml
+[sandbox]
+mode = "on"            # "required": never run a command outside it, and none at all if it's unavailable
+auto_allow = true      # optional: contained commands run without asking (only with the network off)
+# allowed_hosts = ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org"]   # and nowhere else
+# network = true       # let sandboxed commands reach the whole network (auto_allow then no longer applies)
+# writable = ["~/.cache", "~/.npm"]   # more places commands may write
+# hidden = ["~/work/other-client"]    # more places commands may not read
+```
+
+or for one run with `rein --sandbox on`. The agent's commands (`bash` and `run_checks`) then write only the
+project and temporary files, can't touch git hooks and configuration or rein's own project files, can't
+read rein's home or the usual credential stores, and have no network. [SECURITY.md](../SECURITY.md#the-boundary)
+lists exactly what is contained and what isn't. `/sandbox` shows what this project's commands can write,
+what stays read-only and what is hidden; `rein doctor` says whether the sandbox works here. Approval prompts
+say "(in the sandbox)" or "(outside the sandbox)".
+
+When a sandboxed command fails, the model is told it ran in the sandbox; if the sandbox was the reason (a
+download, a write outside the project), it can ask to run the command with `outside_sandbox: true`, which
+always asks you (and is refused with `mode = "required"`). Your own `!` commands never run in the sandbox.
+
+Typical adjustments: package managers keep caches in your home (`writable = ["~/.cache", "~/.npm"]`, or
+let them fail to cache); tools that download need their hosts in `allowed_hosts` (`pypi.org` and
+`files.pythonhosted.org` for pip, `registry.npmjs.org` for npm, `github.com` and `codeload.github.com` for
+git over HTTPS; `*.example.com` covers subdomains, `host:8443` another port). Allowed hosts are reached
+through a proxy rein runs for each command, so a tool has to honour `HTTPS_PROXY` (pip, npm, yarn, cargo,
+go, curl and git do); a refused host is named in the command's result, so the model can tell you what to
+add. A listed name only reaches public addresses (one that resolves to `10.x`, `127.x` or `169.254.x` is
+refused): to reach a machine on your network, list its IP address (`10.0.0.5:8081`). A tool that ignores the proxy has no network, and git over SSH can't work in the sandbox. A
+git worktree whose git directory is outside the project can't commit from inside it (add that directory to
+`writable`). On Linux a background process (`npm run dev &`) ends with the command that started it,
+because each command gets its own process namespace: run long-lived servers yourself, or outside the
+sandbox. For the same reason `ps`, `pgrep` or `top` in the sandbox see only the command's own processes, and
+the result says so; the ops pack's `probe processes` reads the host's table (with `state = "D"` for
+processes waiting on I/O) and runs outside the sandbox.
+
+**Linux** needs bubblewrap (`apt install bubblewrap`, `dnf install bubblewrap`, `pacman -S bubblewrap`)
+and unprivileged user namespaces. If `rein doctor` says bwrap doesn't work, they are probably restricted
+(Ubuntu 23.10 and later restrict them through AppArmor): allow them for bwrap with an AppArmor profile, or
+system-wide with `sysctl kernel.apparmor_restrict_unprivileged_userns=0`. **macOS** uses the built-in
+`sandbox-exec`. **Windows** has no sandbox: `mode = "on"` warns and runs commands as before, `"required"`
+runs none.
+
+## Spend ceilings
+
+Every model call is priced from the model catalog and recorded, so rein can stop before a conversation, a
+day or a month costs more than you want:
+
+```toml
+[spend]                # in ~/.rein/config.toml
+session_usd = 5        # one conversation, its sub-agents included
+daily_usd = 20         # every session on this machine since local midnight
+monthly_usd = 200      # ... since the first of the month
+```
+
+They are checked before every model call. Past 80% of a ceiling rein says so once; at the ceiling the
+turn stops ("Spend ceiling reached: $5.02 of $5.00 for this session"), every tool call keeps its result,
+and the conversation can go on once the ceiling is raised. `/spend` shows what has been spent against each
+ceiling and `/spend 10`, `/spend day 30` or `/spend month off` change one for the running rein; the status
+line shows the session's ceiling next to its cost, and the web UI's Usage page lists them. Daily and monthly
+ceilings also stop background requests (titles, memory extraction). `rein --max-cost USD` sets one run's
+session ceiling.
+
+A project's own config may lower a ceiling but never raise it. The check comes before the call it allows,
+so the last call can pass a ceiling by its own cost. A model with no known price counts as $0, so rein
+warns when a ceiling is set and the model has none: add `price_in` and `price_out` under
+`[models."<id>"]`.
+
 ## Configuration
 
 Settings merge from `~/.rein/config.toml`, `<project>/.rein/config.toml` (commit it),
@@ -464,6 +555,10 @@ every option.** The most common ones:
 | `api.betas` | `true` | Master switch for Claude beta features (also `REIN_NO_BETAS=1`) |
 | `shell.scrub_env` | `true` | Remove provider API keys from the bash tool's and hooks' environment |
 | `shell.scrub_env_extra` | `[]` | More variable names (fnmatch patterns) to remove from commands and hooks |
+| `spend.session_usd` / `daily_usd` / `monthly_usd` | none | Stop before model calls cost more ([Spend ceilings](#spend-ceilings)); a project may only lower them |
+| `sandbox.mode` | `off` | `on` or `required`: run the agent's commands in an OS sandbox ([The sandbox](#the-sandbox)); `~/.rein/config.toml` or `--sandbox` only |
+| `sandbox.auto_allow` | `false` | Contained commands run without asking; only with `sandbox.network = false` |
+| `sandbox.allowed_hosts` | `[]` | Hosts sandboxed commands may still reach over HTTP(S) through rein's proxy |
 | `pack` | none | Domain pack for new sessions (`ops`, `finance`, `healthcare` or your own); `--pack` and the web project list override it |
 | `redact` | `[]` | Redaction kinds applied to every tool result, on top of the pack's; accumulate across config files |
 | `packs.<name>.allow_remote` | `false` | Let a pack with `models = "local"` use a remote model; read from `~/.rein/config.toml` only |

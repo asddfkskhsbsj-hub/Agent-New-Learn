@@ -15,7 +15,8 @@ triggers: high cpu, load average, slow host, memory leak, out of memory, oom-kil
 4. One process growing steadily over hours is a leak; a sudden jump follows a request pattern, a batch
    job or a deploy. Compare with the deploy and cron times.
 5. High load with low CPU use means processes waiting on I/O: check `probe disk`, network storage,
-   and processes in state D (`ps -eo state,pid,comm | grep '^D'`, approval).
+   and processes in state D: `probe processes` with `state = "D"` (the host's table; a `ps` run with bash
+   in the command sandbox sees only the sandbox's own processes).
 6. Many short-lived processes (a crash-looping child, a fork bomb from a bad script) show as high load
    with no single busy process: `probe processes` twice, seconds apart.
 

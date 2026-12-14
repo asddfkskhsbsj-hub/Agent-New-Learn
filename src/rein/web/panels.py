@@ -388,6 +388,7 @@ def settings(ctl: WebController) -> dict[str, Any]:
         )
     grants = granted_rules(rt.root)
     rules = rt.permissions.rules_summary()
+    box = rt.sandbox_status()
     chosen = projects.get(rt.root)
     return {
         "instructions": {
@@ -410,6 +411,7 @@ def settings(ctl: WebController) -> dict[str, Any]:
             "problems": [{"name": p.name, "origin": p.origin, "error": p.error} for p in problems],
         },
         "trust": trust.trust_state(rt.root),
+        "sandbox": {"mode": box.mode, "active": box.active, "summary": box.describe()},
     }
 
 
@@ -473,6 +475,10 @@ def usage(ctl: WebController, days: int = 30) -> dict[str, Any]:
         "by_day": [clean(r) for r in by_day],
         "by_model": [clean(r) for r in by_model],
         "by_chat": [clean(r) for r in by_chat],
+        "ceilings": [
+            {"scope": sc, "spent": round(spent, 4), "limit": limit}
+            for sc, spent, limit in ctl.rt.spend.summary(ctl.session)
+        ],
     }
 
 

@@ -194,7 +194,7 @@ class ToolExecutor:
             if hr.approve and not check.always_ask:  # (a policy call asks the user even so)
                 return None, "allowed", "PreToolUse hook"
         if check.decision is Decision.ALLOW:
-            why = (
+            why = check.reason or (
                 "read-only"
                 if (tool.read_only or check.read_only)
                 else f"{self.permissions.mode} mode or a rule"

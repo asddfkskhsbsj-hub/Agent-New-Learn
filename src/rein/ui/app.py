@@ -7,13 +7,13 @@ import contextlib
 import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import cast
 
 from rich.console import Console, Group
 from rich.markdown import Markdown
 from rich.padding import Padding
 from rich.panel import Panel
 from rich.syntax import Syntax
-from rich.table import Table
 from rich.text import Text
 
 import rein
@@ -32,7 +32,7 @@ from rein.ui.keys import KeyWatcher
 from rein.ui.prompt import PromptUI
 from rein.ui.render import TurnRenderer, fmt_tokens, render_diff
 from rein.ui.select import ask_text, select
-from rein.ui.theme import ELBOW, MODE_CYCLE, THEME
+from rein.ui.theme import BAR, ELBOW, MODE_CYCLE, THEME, code_theme
 
 log = logging.getLogger(__name__)
 
@@ -70,7 +70,9 @@ class ReinApp:
         pct = ctx.estimated_tokens() / max(1, ctx.budget())
         cost = self.session.totals().cost_usd
         model = self.session.model.removeprefix("claude-")
-        return f"{model} · {self.agent.current_effort} · ctx {pct:.0%} · ${cost:.2f}"
+        cap = self.rt.settings.spend.session_usd
+        money = f"${cost:.2f}" + (f"/${cap:.2f}" if cap is not None else "")
+        return f"{model} · {self.agent.current_effort} · ctx {pct:.0%} · {money}"
 
     # ------------------------------------------------------------------ main loop
 
@@ -205,18 +207,20 @@ class ReinApp:
 
     async def _approve_tool(self, req: ApprovalRequest) -> ApprovalResponse:
         parts: list = []
-        if req.tool_name == "bash":
+        if req.tool_name in ("bash", "run_checks"):
             parts.append(
                 Syntax(
                     req.detail,
                     "bash",
-                    theme=self.rt.settings.ui.code_theme,
+                    theme=code_theme(self.rt.settings.ui.code_theme),
                     word_wrap=True,
                     background_color="default",
                 )
             )
         elif req.display and req.display.get("kind") == "diff":
             parts.append(render_diff(req.display["diff"], 40))
+            if self.renderer is not None:
+                self.renderer.approved_diffs.add(req.display["diff"])
         elif req.detail:
             parts.append(Text(req.detail[:3000]))
         if req.warning:
@@ -224,7 +228,7 @@ class ReinApp:
         self.console.print(
             Panel(
                 Group(*parts) if parts else Text(req.label),
-                title=Text(req.title, style="bold"),
+                title=_approval_title(req),
                 title_align="left",
                 border_style="warn" if req.warning else "accent",
                 padding=(0, 1),
@@ -251,7 +255,7 @@ class ReinApp:
     async def _approve_plan(self, req: ApprovalRequest) -> ApprovalResponse:
         self.console.print(
             Panel(
-                Markdown(req.detail, code_theme=self.rt.settings.ui.code_theme),
+                Markdown(req.detail, code_theme=cast(str, code_theme(self.rt.settings.ui.code_theme))),
                 title=Text("Plan", style="bold"),
                 title_align="left",
                 border_style="mode.plan",
@@ -274,10 +278,12 @@ class ReinApp:
         if not command:
             return
         self.echo_user("!" + command)
-        bash = Bash()
+        bash = Bash(for_user=True)  # (your own command: never sandboxed)
         ctx = self.agent._make_ctx("user-shell")
         with self.console.status(f"Running {command[:60]}…"):
-            res = await bash.run(BashInput(command=command, description=None, timeout=None), ctx)
+            res = await bash.run(
+                BashInput(command=command, description=None, timeout=None, outside_sandbox=False), ctx
+            )
         out = res.content if isinstance(res.content, str) else ""
         self.console.print(Text(out.rstrip()[-6000:] or "(no output)", style="dim"))
         await self.agent.add_bash_output(command, out)
@@ -318,15 +324,40 @@ class ReinApp:
     def banner(self) -> None:
         rt = self.rt
         spec = get_model(self.session.model)
-        grid = Table.grid(padding=(0, 2))
-        grid.add_column(style="muted")
-        grid.add_column()
-        grid.add_row(
-            "model",
-            f"{self.session.model} ({route(self.session.model, rt.settings).provider.label}) · effort "
-            f"{self.agent.current_effort} · {fmt_tokens(self.agent.context.budget())} context budget",
-        )
-        grid.add_row("project", str(rt.root).replace(str(Path.home()), "~", 1))
+        lines = [
+            Text.assemble(
+                ("rein", "brand"),
+                (f" {rein.__version__}", "dim"),
+                ("  ·  ", "dim"),
+                (rt.root.name or str(rt.root), "bold"),
+                (f"  {str(rt.root.parent).replace(str(Path.home()), '~', 1)}", "dim"),
+            ),
+            Text.assemble(
+                (self.session.model, ""),
+                (f" ({route(self.session.model, rt.settings).provider.label})", "muted"),
+                (
+                    f" · {self.agent.current_effort} effort · {fmt_tokens(self.agent.context.budget())} context",
+                    "muted",
+                ),
+            ),
+        ]
+        state: list[tuple[str, str]] = []
+        if rt.pack is not None:
+            state.append((f"{rt.pack.spec.title} pack", "accent"))
+        box = rt.sandbox_status()
+        if box.mode != "off":
+            state.append((f"sandbox: {box.describe()}", "ok" if box.active else "warn"))
+        if rt.spend.active:
+            caps = [
+                f"${v:.2f} {k}"
+                for k, v in (
+                    ("a session", rt.settings.spend.session_usd),
+                    ("a day", rt.settings.spend.daily_usd),
+                    ("a month", rt.settings.spend.monthly_usd),
+                )
+                if v is not None
+            ]
+            state.append(("spend ceiling " + ", ".join(caps), "muted"))
         extras = []
         if rt.services.knowledge is not None:
             st = rt.services.knowledge.stats()
@@ -336,22 +367,27 @@ class ReinApp:
         if rt.services.mcp is not None:
             ok = [s for s in rt.services.mcp.status() if s["state"] == "connected"]
             extras.append(f"mcp {len(ok)}/{len(rt.services.mcp.status())}")
-        if rt.services.memory is not None:
-            extras.append(f"memory {len(rt.services.memory.list(limit=1000))}")
+        if rt.services.memory is not None and (n := len(rt.services.memory.list(limit=1000))):
+            extras.append(f"memory {n}")
+        if state:  # the pack and the policies, then what the project brings: a line each, never wrapped
+            row = Text()
+            for i, (text, style) in enumerate(state):
+                row.append(("  ·  " if i else ""), style="dim")
+                row.append(text, style=style)
+            lines.append(row)
         if extras:
-            grid.add_row("resources", " · ".join(extras))
-        title = Text.assemble(
-            ("✻ ", "accent"),
-            ("rein", "bold"),
-            (f" {rein.__version__}", "dim"),
-            ("  mini agent harness", "muted"),
-        )
-        self.console.print(
-            Panel(Group(title, Text(""), grid), border_style="accent", expand=False, padding=(0, 2))
-        )
+            lines.append(Text(" · ".join(extras), style="muted"))
+        if rt.pack is not None and rt.pack.spec.prompts:  # the pack's playbooks, as it names them
+            books = Text("playbooks ", style="muted")
+            for i, p in enumerate(rt.pack.spec.prompts[:6]):
+                books.append(("  " if i else "") + f"/{p.name}", style="accent")
+            lines.append(books)
+        self.console.print()
+        for line in lines:
+            self.console.print(Text(f" {BAR} ", style="accent") + line, no_wrap=True, overflow="ellipsis")
         for warning in rt.key_warnings(self.session.model):
             self.console.print(Text(f"  ⚠ {warning}", style="warn"))
-        for note in rt.residency_notes:
+        for note in rt.startup_notes():
             self.console.print(Text(f"  ⚠ {note}", style="warn"))
         if rt.ignored_config:
             names = ", ".join(str(display_path(f, rt.root)) for f in rt.ignored_config)
@@ -378,12 +414,11 @@ class ReinApp:
                     self.console.print(
                         Text(f"  ⚠ MCP server '{s['name']}' failed: {s['error']}", style="warn")
                     )
+        self.console.print()
         self.console.print(
-            Text(
-                "  /help for commands · @ to attach files · ! for shell · # to remember · "
-                "shift+tab for modes",
-                style="dim",
-            )
+            Text("   /help commands · @ attach files · ! shell · # remember · shift+tab modes", style="dim"),
+            no_wrap=True,
+            overflow="ellipsis",
         )
         self.console.print()
 
@@ -418,3 +453,25 @@ class ReinApp:
                 f"Session {self.session.id} saved · resume with: rein --resume {self.session.id}", style="dim"
             )
         )
+
+
+def _approval_title(req: ApprovalRequest) -> Text:
+    """The approval box's title: what kind of action, the tool's own title, and where it would run (the
+    sandbox marks it), each styled on its own."""
+    title = req.title or req.label
+    where = None
+    for suffix, label in (
+        (" (in the sandbox)", "sandboxed"),
+        (" (outside the sandbox)", "outside the sandbox"),
+    ):
+        if title.endswith(suffix):
+            title, where = title[: -len(suffix)], label
+    # A command's title says what it is for ("Run the test suite"), so it gets a kind; an edit's title says
+    # what it is already ("Edit src/calc.py").
+    kind = "Command" if req.tool_name in ("bash", "run_checks") else None
+    out = Text.assemble((f" {kind} " if kind else " ", "muted"), (title, "bold"))
+    if where is not None:
+        out.append(f" · {where} ", style="ok" if where == "sandboxed" else "warn")
+    else:
+        out.append(" ")
+    return out

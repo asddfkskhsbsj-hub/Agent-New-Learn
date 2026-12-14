@@ -45,6 +45,13 @@ jobs:
             macOS) brew install ripgrep ;;
             Windows) choco install ripgrep -y --no-progress ;;
           esac
+      - name: Install bubblewrap (the sandbox's live tests; macOS has sandbox-exec built in)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q bubblewrap
+          # Ubuntu 23.10+ restricts unprivileged user namespaces through AppArmor; bwrap needs them.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all -- /bin/true && echo "bwrap works"
           rg --version
       - name: Install
         run: python -m pip install -e ".[dev,pdf]"

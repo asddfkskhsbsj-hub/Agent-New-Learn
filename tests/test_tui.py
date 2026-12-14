@@ -93,7 +93,7 @@ def term(tmp_path: Path, rein_home: Path):
 
 def test_interactive_session(term):
     t, proj = term
-    t.wait_for("mini agent harness")
+    t.wait_for("shift+tab modes")
     t.send("which files are here?\r")
     screen = t.wait_for("Found 1 file")
     assert "⏺ glob(*.md)" in screen and "⎿  Found 1 file" in screen

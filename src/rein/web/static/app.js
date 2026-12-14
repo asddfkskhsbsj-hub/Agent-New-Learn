@@ -143,8 +143,9 @@
   function setEmpty(empty) {
     main.classList.toggle("empty", empty);
     $("welcome").hidden = !empty;
-    if (!S.pending) input.placeholder = empty ? "How can I help you today?" : "Reply to rein…";
+    if (!S.pending) input.placeholder = empty ? "Describe a task, or type / for commands" : "Reply to rein…";
     $("starters").hidden = !empty || !$("starters").childElementCount;
+    $("playbooks").hidden = !empty || !$("playbooks").childElementCount;
   }
 
   // append before the working indicator, so it always stays last
@@ -179,6 +180,8 @@
     log_search: ["search", "Searched the logs", "", ""],
     incident: ["alert", "Updated the incident board", "", ""],
     runbook: ["book", "Read", "runbook", "runbooks"],
+    reconcile: ["list", "Reconciled", "pair of files", "pairs of files"],
+    run_checks: ["terminal", "Ran", "check", "checks"],
   };
   const kindOf = (name) => KIND[name] || (name.startsWith("mcp__") ? ["plug", `Used ${name.split("__")[1]}`, "", ""] : ["spark", `Used ${name}`, "", ""]);
 
@@ -265,8 +268,15 @@
     if (ev.name === "bash" && inp.command) return `$ ${inp.command}`;
     if (["read_file", "write_file", "edit_file"].includes(ev.name)) return null;
     if (ev.name === "todo_write" || ev.name === "exit_plan_mode") return null;
-    const s = JSON.stringify(inp, null, 2);
-    return s && s !== "{}" ? (s.length > 2400 ? s.slice(0, 2400) + "\n…" : s) : null;
+    const entries = Object.entries(inp).filter(([, v]) => v !== null && v !== undefined && v !== "");
+    if (!entries.length) return null;
+    const flat = (v) => (typeof v === "string" ? v : JSON.stringify(v));
+    // One short argument is already the row's label (glob **/*.py): nothing to add.
+    const { arg } = splitLabel(ev.label || "", ev.name);
+    const shown = arg.replace(/…$/, "").trim();
+    if (entries.length === 1 && shown && flat(entries[0][1]).replace(/\s+/g, " ").startsWith(shown)) return null;
+    const s = entries.map(([k, v]) => `${k}: ${flat(v)}`).join("\n");
+    return s.length > 2400 ? s.slice(0, 2400) + "\n…" : s;
   }
 
   function toolFinished(ev) {
@@ -291,6 +301,11 @@
     else if (ev.display?.kind === "checks") t.body.append(checkView(ev.display));
     else if (ev.preview) t.body.append(el("div", "out", ev.preview));
     groupSummary(t.group);
+    const lens = domainResult(ev.display);
+    if (lens) {
+      S.domain = { ...lens, tool: t };
+      if (S.state) renderStatus(S.state);
+    }
   }
 
   // ------------------------------------------------------------------ redaction note
@@ -353,6 +368,7 @@
   const RECON_STATUS = {
     reconciled: ["Reconciled", "ok"],
     differences: ["Differences", "warn"],
+    no_activity: ["Nothing compared", "warn"],
     incomplete: ["Incomplete: rows not read", "danger"],
   };
   const REVIEW_KIND = { ambiguous: "Ambiguous", partial: "Partial", duplicate: "Duplicate", currency_mismatch: "Currency" };
@@ -505,7 +521,9 @@
     for (const t of d.totals || []) {
       // Balanced means the unmatched rows explain the whole difference; the report states it as a fact.
       const explained = el("span", "recon-explained", t.balanced ? t.difference : "?");
-      explained.append(t.balanced ? badge("ties out", "ok") : badge("does not tie out", "danger"));
+      const tie = t.balanced ? badge("ties out", "ok") : badge("does not tie out", "danger");
+      tie.title = "Every row compared is matched or listed as open. This is not a check of account balances: compare the statement's closing balance with the ledger's as well.";
+      explained.append(tie);
       const table = gridTable(
         [t.currency || "", left, right, "Difference"],
         [["Total", t.left, t.right, t.difference], ["Unmatched", t.unmatched_left, t.unmatched_right, explained]],
@@ -671,9 +689,17 @@
   function approval(ev) {
     closeProse();
     hideWorking();
-    const card = el("div", "ask");
+    const card = el("div", `ask${ev.kind === "plan" ? " plan" : ev.warning ? " warn" : ""}`);
     const head = el("div", "ask-head");
-    head.append(icon(ev.kind === "plan" ? "plan" : "shield"), el("span", null, ev.kind === "plan" ? "Ready to start on this plan?" : ev.title));
+    // The tool's title says where it would run; that is a badge here, not part of the sentence.
+    let title = ev.kind === "plan" ? "Ready to start on this plan?" : ev.title || ev.label;
+    const where = / \((in|outside) the sandbox\)$/.exec(title);
+    if (where) title = title.slice(0, where.index);
+    const kind = ev.kind === "plan" ? "Plan" : ["bash", "run_checks"].includes(ev.tool) ? "Command" : ev.diff ? "File change" : "Tool call";
+    const titles = el("div", "ask-titles");
+    titles.append(el("span", "ask-kind", kind), el("span", "ask-title", title));
+    head.append(icon(ev.kind === "plan" ? "plan" : "shield"), titles);
+    if (where) head.append(el("span", `badge ${where[1] === "in" ? "ok" : "warn"}`, where[1] === "in" ? "Sandboxed" : "Outside the sandbox"));
     const body = el("div", "ask-body");
     if (ev.kind === "plan") {
       const p = el("div", "prose");
@@ -700,8 +726,8 @@
       if (ev.always) btn("outline", ev.always.replace(/`/g, ""), "always");
       btn("ghost", "Deny", "deny");
     }
-    const hint = el("p", "ask-hint", ev.kind === "plan" ? "Or type what should change, and press Enter." : "Or type what rein should do instead, and press Enter to deny with it.");
-    card.append(head, body, actions, hint);
+    actions.append(el("span", "ask-hint", ev.kind === "plan" ? "Or type what should change, and press Enter." : "Or reply below to deny it."));
+    card.append(head, body, actions);
     put(card);
     S.asks.set(ev.id, card);
     S.pending = ev.id;
@@ -736,6 +762,7 @@
       dirty.clear();
       fillModels(ev.models || []);
       S.templates = ev.templates || [];
+      S.domain = null;
       H.State(ev.state);
       for (const e of ev.events) handle(e);
       S.replaying = false;
@@ -765,11 +792,8 @@
       renderEffort(st);
       renderSessions(st);
       renderStarters(st);
-      const meta = $("meta");
-      const pct = Math.round(st.context * 100);
-      const ctx = el("span", pct >= 80 ? "hot" : "", `${pct}% context`);
-      meta.replaceChildren(ctx);
-      if (st.priced) meta.append(el("span", null, `$${st.cost.toFixed(2)}`));
+      renderStatus(st);
+      renderWelcome(st);
       if (!st.busy) { hideWorking(); S.activity = ""; }
       updateSend();
       emit("state", st);
@@ -999,6 +1023,130 @@
 
   // ------------------------------------------------------------------ chrome
 
+  // ------------------------------------------------------------------ the domain lens
+
+  // What a pack is about shows where you work: its icon and name in the header, the latest domain result of
+  // the chat next to them, where its model runs when it keeps data local, and its playbooks on an empty
+  // chat. Everything comes from the pack's own spec, so your packs get the same.
+  const PACK_ICON = { ops: "pulse", finance: "list", healthcare: "shield", data: "db", software: "terminal" };
+  const packIcon = (p) => PACK_ICON[p?.name] || "box";
+  const capital = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+
+  function domainResult(d) {
+    if (d?.kind === "checks") {
+      const ok = d.status === "passed";
+      return { tone: ok ? "ok" : "bad", icon: ok ? "check" : "x", text: `${d.check} ${ok ? "passed" : d.status === "timed_out" ? "timed out" : "failed"}` };
+    }
+    if (d?.kind === "reconciliation") {
+      const c = d.counts || {};
+      if (d.status === "reconciled") return { tone: "ok", icon: "check", text: "Reconciled" };
+      const open = (c.unmatched_left || 0) + (c.unmatched_right || 0);
+      const parts = [open ? `${open} unmatched` : "", c.review ? `${c.review} to review` : ""].filter(Boolean);
+      return { tone: d.status === "incomplete" ? "bad" : "warn", icon: "list", text: parts.join(" · ") || (RECON_STATUS[d.status] || [d.status])[0] };
+    }
+    return null;
+  }
+
+  // "Analyse and de-identify clinical data with a local model: rein refuses ..." -> its first clause.
+  function lead(text) {
+    const m = /^(.{12,}?)[,.:;](\s|$)/.exec(text || "");
+    return `${(m ? m[1] : text || "").trim()}.`;
+  }
+
+  function renderPlaybooks(st) {
+    const box = $("playbooks");
+    const list = st.pack ? (S.templates || []).filter((t) => t.origin === "pack") : [];
+    const key = `${st.pack?.name || ""}:${list.map((t) => t.name).join(",")}`;
+    if (box.dataset.key !== key) {
+      box.dataset.key = key;
+      box.replaceChildren(...list.slice(0, 6).map((t) => {
+        const b = el("button", "playbook", `/${t.name}`);
+        b.type = "button";
+        b.title = t.description;
+        b.addEventListener("click", () => { input.value = `/${t.name} `; autosize(); input.focus(); });
+        return b;
+      }));
+    }
+    box.hidden = !box.childElementCount || !main.classList.contains("empty");
+  }
+
+  // The header's status: the pack, its latest domain result, where its model runs, where commands run (the
+  // sandbox) and what the chat has used (context, spend).
+  function renderStatus(st) {
+    const items = [];
+    if (st.pack) {
+      const p = el("button", "stat domain");
+      p.type = "button";
+      p.title = `${st.pack.title} pack: open Plugins to change it`;
+      p.append(icon(packIcon(st.pack)), el("span", "wide", capital(st.pack.name)));
+      p.addEventListener("click", () => window.reinViews?.showView("plugins"));
+      items.push(p);
+    }
+    if (S.domain) {
+      const d = el("button", `stat ${S.domain.tone}`);
+      d.type = "button";
+      d.title = "Show the result in the chat";
+      d.append(icon(S.domain.icon), el("span", null, S.domain.text));
+      const t = S.domain.tool;
+      d.addEventListener("click", () => {
+        t.group.node.open = true;
+        t.node.open = true;
+        t.node.scrollIntoView({ block: "center", behavior: "smooth" });
+      });
+      items.push(d);
+    }
+    const dest = st.destination;
+    if (dest?.pack_local) {
+      const label = dest.where === "machine" ? "On this machine" : dest.where === "listed" ? "Your server" : "Remote model";
+      const r = el("span", `stat ${dest.where === "remote" ? "warn" : "ok"}`);
+      r.append(icon(dest.where === "remote" ? "globe" : "shield"), el("span", "wide", label));
+      r.title = `This pack keeps its data local; the model runs at ${dest.host}`;
+      items.push(r);
+    }
+    if (st.sandbox) {
+      const s = el("span", `stat ${st.sandbox.active ? "ok" : "warn"}`);
+      s.append(icon("shield"), el("span", "wide", st.sandbox.active ? "Sandboxed" : "No sandbox"));
+      s.title = `Sandbox: ${st.sandbox.summary}`;
+      items.push(s);
+    }
+    const pct = Math.round(st.context * 100);
+    const capped = st.priced && st.ceiling != null;
+    const hot = pct >= 80 || (capped && st.cost >= 0.8 * st.ceiling);
+    const use = el("button", `stat${hot ? " hot" : ""}`);
+    use.type = "button";
+    use.title = "Context and cost: open the Context panel";
+    use.append(el("span", st.priced ? "wide" : null, `${pct}% context`));
+    if (st.priced) {
+      use.append(el("span", "soft wide", "·"), el("span", null, capped ? `$${st.cost.toFixed(2)} of $${st.ceiling.toFixed(2)}` : `$${st.cost.toFixed(2)}`));
+    }
+    use.addEventListener("click", () => window.reinViews?.openPanelTab("context"));
+    items.push(use);
+    $("status").replaceChildren(...items);
+  }
+
+  const MODE_LINE = {
+    default: "You approve its edits and commands as it works.",
+    "accept-edits": "File edits apply without asking; commands still ask.",
+    plan: "Plan mode: rein looks around and proposes a plan before it changes anything.",
+    bypass: "Bypass mode: nothing asks for approval.",
+  };
+  function renderWelcome(st) {
+    const name = (st.project || "").split(/[\\/]/).filter(Boolean).pop() || "this project";
+    const pack = st.pack;
+    const sub = $("welcome-sub");
+    $("welcome").querySelector(".mark").toggleAttribute("hidden", !!pack);
+    const tile = $("pack-tile");
+    tile.hidden = !pack;
+    if (pack) tile.replaceChildren(icon(packIcon(pack)));
+    $("greeting").textContent = pack ? pack.title : "What’s the task?";
+    // One line: the lead of the pack's description (the header's chips say the rest; the whole text is in
+    // the tooltip and on the Plugins page).
+    sub.title = pack ? pack.description : "";
+    if (pack) sub.replaceChildren(lead(pack.description));
+    else sub.replaceChildren("rein works in ", el("strong", null, name), ". ", MODE_LINE[st.mode] || "");
+    renderPlaybooks(st);
+  }
+
   function renderSessions(st) {
     const nav = $("sessions");
     nav.replaceChildren();
@@ -1040,7 +1188,7 @@
     }
     box.hidden = !list.length || !main.classList.contains("empty");
     if (!list.length || box.childElementCount) return;
-    box.replaceChildren(...list.slice(0, 3).map((t) => {
+    box.replaceChildren(...list.slice(0, 2).map((t) => {
       const b = el("button", "starter", t);
       b.type = "button";
       b.addEventListener("click", () => { input.value = t; autosize(); input.focus(); });

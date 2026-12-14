@@ -6,6 +6,7 @@ import asyncio
 import gzip
 import json
 import os
+import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,7 +15,7 @@ from typing import Any
 import pytest
 
 from rein import projects
-from rein.config import ConfigError
+from rein.config import ConfigError, Settings
 from rein.core import events as E
 from rein.core.permissions import Decision
 from rein.llm.fake import text, tool
@@ -22,7 +23,7 @@ from rein.packs import available_packs, load_pack, resolve_pack
 from rein.redact import Redactor
 from rein.templates import prompt_templates
 from rein.tools import ops
-from rein.tools.incident import IncidentInput, RunbookInput, Runbooks, render_postmortem
+from rein.tools.incident import Incident, IncidentInput, RunbookInput, Runbooks, board_text, render_postmortem
 from rein.tools.ops import LogSearchInput, Probe, ProbeInput, plan_probe, signature
 
 from .conftest import (
@@ -425,22 +426,45 @@ async def test_the_incident_board_from_open_to_postmortem(make_runtime: Any, pro
     assert (await act(action="open", title="again")).is_error  # one open incident at a time
     await act(action="hypothesis", text="DB connection pool exhausted")
     await act(action="hypothesis", text="Bad deploy at 14:00")
+    # A finding about a hypothesis states its verdict: left out, nothing is recorded (it was once filed as support)
+    no_verdict = await act(action="evidence", text="deploy was at 15:10", hypothesis_id=2)
+    assert no_verdict.is_error and "needs a verdict" in no_verdict.content
+    assert (await act(action="evidence", text="x", verdict="supports")).is_error  # supports what?
+    assert session.state["incident"]["evidence"] == []
     await act(
-        action="evidence", text="pool timeout errors ×412 since 13:58", source="log_search", hypothesis_id=1
+        action="evidence",
+        text="pool timeout errors ×412 since 13:58",
+        source="log_search",
+        hypothesis_id=1,
+        verdict="supports",
     )
     await act(
         action="evidence", text="deploy was at 15:10", source="git log", hypothesis_id=2, verdict="refutes"
     )
+    await act(action="evidence", text="traffic is normal for a Tuesday", source="dashboard")
+    assert [e["verdict"] for e in session.state["incident"]["evidence"]] == ["supports", "refutes", "context"]
+    assert "H2 [open] (+0/-1)" in board_text(session.state["incident"])
     assert (await act(action="evidence", text="x", hypothesis_id=9)).is_error
+    refuted = await act(action="hypothesis", hypothesis_id=2, status="confirmed")  # E2 is against it
+    assert refuted.is_error and "evidence refutes it (E2)" in refuted.content
     await act(action="hypothesis", hypothesis_id=2, status="ruled_out")
     await act(action="hypothesis", hypothesis_id=1, status="confirmed")
     await act(action="timeline", kind="change", text="raised pool size 20 -> 50 (rollback: set back to 20)")
     assert (await act(action="resolve", root_cause="pool too small")).is_error  # needs a resolution
+    done = {"root_cause": "Pool too small for peak", "resolution": "Raised pool to 50"}
+    no_cause = await act(action="resolve", verification="probe http: 200", **done)
+    assert no_cause.is_error and "(H1 is confirmed)" in no_cause.content
+    ruled_out = await act(action="resolve", hypothesis_id=2, verification="probe http: 200", **done)
+    assert ruled_out.is_error and "confirmed hypothesis" in ruled_out.content
+    unverified = await act(action="resolve", hypothesis_id=1, **done)
+    assert unverified.is_error and "needs verification" in unverified.content
+    assert session.state["incident"]["status"] == "investigating"  # none of those changed the board
     await act(
         action="resolve",
-        root_cause="Pool too small for peak",
-        resolution="Raised pool to 50",
+        hypothesis_id=1,
+        verification="probe http /checkout: 200 for 10 min; no pool timeouts in log_search since 14:32",
         follow_ups=["Alert on pool wait"],
+        **done,
     )
     board = session.state["incident"]
     assert board["status"] == "resolved" and [h["status"] for h in board["hypotheses"]] == [
@@ -456,10 +480,35 @@ async def test_the_incident_board_from_open_to_postmortem(make_runtime: Any, pro
         "## Root cause",
         "Pool too small",
         "| H1 | confirmed |",
+        "Confirmed hypothesis H1, supported by E1.",
+        "## Verification",
+        "no pool timeouts in log_search since 14:32",
+        "as the agent recorded them",
         "- [ ] Alert on pool wait",
     ):
         assert section in md
     assert render_postmortem(board).count("| ") > 6
+
+
+async def test_a_hypothesis_without_supporting_evidence_is_not_confirmed(make_runtime: Any) -> None:
+    rt = await make_runtime(overrides={"pack": "ops"})
+    ctx = runtime_ctx(rt)
+    inc = Incident()
+
+    async def act(**kw: Any) -> Any:
+        return await inc.run(IncidentInput(**kw), ctx)
+
+    await act(action="open", title="Slow API", severity="sev3")
+    await act(action="hypothesis", text="GC pauses")
+    bare = await act(action="hypothesis", hypothesis_id=1, status="confirmed")
+    assert bare.is_error and "no evidence supports it" in bare.content
+    await act(action="evidence", text="heap at 98%", hypothesis_id=1, verdict="context")
+    assert (
+        await act(action="hypothesis", hypothesis_id=1, status="confirmed")
+    ).is_error  # context isn't support
+    assert ctx.session.state["incident"]["hypotheses"][0]["status"] == "open"
+    await act(action="evidence", text="GC pause 4.2 s at each spike", hypothesis_id=1, verdict="supports")
+    assert not (await act(action="hypothesis", hypothesis_id=1, status="confirmed")).is_error
 
 
 async def test_runbooks_list_find_and_read_including_the_projects(make_runtime: Any, project: Path) -> None:
@@ -623,7 +672,13 @@ async def test_a_new_incident_never_drops_an_unsaved_resolved_board(make_runtime
     tool_ = Incident()
     await tool_.run(IncidentInput(action="open", title="First", severity="sev2"), ctx)
     first = ctx.session.state["incident"]["id"]
-    await tool_.run(IncidentInput(action="resolve", root_cause="x", resolution="y"), ctx)
+    for step in (
+        IncidentInput(action="hypothesis", text="x"),
+        IncidentInput(action="evidence", text="seen", hypothesis_id=1, verdict="supports"),
+        IncidentInput(action="hypothesis", hypothesis_id=1, status="confirmed"),
+        IncidentInput(action="resolve", root_cause="x", resolution="y", hypothesis_id=1, verification="z"),
+    ):
+        assert not (await tool_.run(step, ctx)).is_error
     res = await tool_.run(IncidentInput(action="open", title="Second", severity="sev3"), ctx)
     assert "postmortem of " + first in str(res.content)
     assert any(first in f.name for f in (project / ".rein" / "incidents").iterdir())
@@ -711,3 +766,64 @@ def test_a_cluster_probe_without_its_program_reaches_nothing_and_needs_no_approv
 ) -> None:
     monkeypatch.setenv("PATH", str(tmp_path / "empty"))
     assert Probe().permission(ProbeInput(probe="k8s_events"), tool_ctx(tmp_path)).decision is Decision.ALLOW
+
+
+# ---------------------------------------------------------------------------- host processes and the sandbox
+
+PS_LINUX = """$ ps -eo pid,ppid,user,stat,%cpu,%mem,etime,comm --sort=-%cpu
+    PID    PPID USER     STAT %CPU %MEM     ELAPSED COMMAND
+    812       1 postgres D+    0.1  2.3    02:11:09 postgres
+    913       1 root     Ss    0.0  0.1    02:11:10 sshd
+    914     913 app      D     0.0  0.4       10:02 rsync
+    915     913 app      R     9.9  1.0       10:02 python"""
+
+
+def test_the_processes_probe_shows_states_and_filters_by_one() -> None:
+    from rein.tools.ops import _in_state
+
+    assert "stat" in plan_probe(ProbeInput(probe="processes")).argv[2]
+    stuck = _in_state(PS_LINUX, "D", 50)
+    assert "postgres" in stuck and "rsync" in stuck and "sshd" not in stuck and "python" not in stuck
+    assert stuck.splitlines()[1].split()[3] == "STAT"  # the header stays
+    assert stuck.endswith("[2 processes in state D]")
+    assert _in_state(PS_LINUX, "D", 1).endswith("[2 processes in state D, the first 1 shown]")
+    # nothing in that state is said, not left as an empty table
+    assert _in_state(PS_LINUX, "Z", 50).endswith("[no process on this host is in state Z]")
+    # macOS writes U for a process waiting on I/O
+    mac = PS_LINUX.replace(" D+ ", " U  ").replace(" D  ", " U  ")
+    assert _in_state(mac, "D", 50).endswith("[2 processes in state D]")
+
+
+@POSIX
+async def test_the_processes_probe_names_the_host(project: Path) -> None:
+    from rein.tools.ops import HOST_PROCESSES
+
+    ctx = tool_ctx(project, Settings())
+    out = str((await Probe().run(ProbeInput(probe="processes", state="R"), ctx)).content)
+    assert out.startswith(HOST_PROCESSES) and "in state R" in out
+
+
+@POSIX
+async def test_with_the_sandbox_on_the_host_stays_visible_to_probe_not_to_bash(project: Path) -> None:
+    from rein import sandbox
+    from rein.tools.shell import Bash, BashInput
+
+    if sandbox.find_backend()[0] != "bwrap":
+        pytest.skip("needs a working bubblewrap (a process table of the command's own)")
+    # A host process with a name nothing else has. It renames itself (prctl PR_SET_NAME) rather than being a
+    # renamed copy of `sleep`, which is a multi-call binary on some systems (uutils) and refuses other names.
+    rename = "import ctypes, time; ctypes.CDLL(None).prctl(15, b'reinmarker', 0, 0, 0); print(flush=True); time.sleep(60)"
+    proc = await asyncio.create_subprocess_exec(sys.executable, "-c", rename, stdout=asyncio.subprocess.PIPE)
+    assert proc.stdout is not None
+    await asyncio.wait_for(proc.stdout.readline(), 10)  # renamed by now
+    try:
+        s = Settings.model_validate({"sandbox": {"mode": "on"}})
+        ctx = tool_ctx(project, s)
+        host = str((await Probe().run(ProbeInput(probe="processes", lines=2000), ctx)).content)
+        assert "reinmarker" in host
+        boxed = str((await Bash(sandbox_field=True).run(BashInput(command="ps -eo comm"), ctx)).content)
+        assert "reinmarker" not in boxed  # its own table: the host's processes aren't in it
+        assert "saw only its own processes, not the host's" in boxed
+    finally:
+        proc.kill()
+        await proc.wait()

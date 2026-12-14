@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field, PrivateAttr
 
 from rein.core.permissions import Decision, PermissionCheck
 from rein.tools.base import Tool, ToolContext, ToolResult, error
-from rein.tools.shell import Bash, BashInput, Execution
+from rein.tools.shell import Bash, BashInput, Execution, refused_note, sandbox_note
 
 _MANIFEST_LIMIT = 1 << 20  # manifests larger than this are not read (they are not manifests)
 _MAX_FAILURES = 25
@@ -357,7 +357,12 @@ class RunChecks(Tool):
         return chosen, f"{chosen.command} {extra}" if extra else chosen.command
 
     def _bash_input(self, command: str, check: str, timeout: float | None) -> BashInput:
-        return BashInput(command=command, description=f"Run the {check} check", timeout=timeout or 300)
+        return BashInput(
+            command=command,
+            description=f"Run the {check} check",
+            timeout=timeout or 300,
+            outside_sandbox=False,
+        )
 
     def permission(self, args: RunChecksInput, ctx: ToolContext) -> PermissionCheck:
         resolved = self.resolve(args, ctx)
@@ -383,7 +388,13 @@ class RunChecks(Tool):
         ran = await self._bash.execute(self._bash_input(command, check.name, args.timeout), ctx)
         if isinstance(ran, ToolResult):  # the shell could not start
             return ran
-        return render(check, command, ran)
+        res = render(check, command, ran)
+        if ran.refused_hosts and isinstance(res.content, str):
+            res.content += "\n\n" + refused_note(ran.refused_hosts)
+        if ran.sandboxed and (ran.timed_out or ran.code != 0) and isinstance(res.content, str):
+            again = f"run `{command}` with bash and outside_sandbox: true"
+            res.content += "\n\n" + sandbox_note(ctx, again)
+        return res
 
 
 def describe_checks(root: Path, configured: dict[str, str]) -> list[str]:

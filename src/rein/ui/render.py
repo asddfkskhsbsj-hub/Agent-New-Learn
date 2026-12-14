@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import random
 import time
-from typing import Any
+from typing import Any, cast
 
 from rich.console import Console, Group, RenderableType
 from rich.live import Live
@@ -17,7 +17,7 @@ from rich.text import Text
 from rein.config import Settings
 from rein.core import events as E
 from rein.ui.mdstream import MarkdownStream
-from rein.ui.theme import BULLET, ELBOW, MODE_LABEL, TODO_GLYPH
+from rein.ui.theme import BULLET, ELBOW, MODE_LABEL, TODO_GLYPH, code_theme
 
 
 def fmt_tokens(n: int) -> str:
@@ -44,11 +44,13 @@ def render_diff(diff: str, max_lines: int) -> Text:
         out.append("      " + ln + "\n", style=style)
     if len(lines) > max_lines:
         out.append(f"      … {len(lines) - max_lines} more lines (/verbose to show all)\n", style="dim")
+    out.rstrip()
     return out
 
 
 class TurnRenderer:
     def __init__(self, console: Console, settings: Settings, *, verbose: bool = False) -> None:
+        self.approved_diffs: set[str] = set()  # diffs just shown in an approval box: not repeated
         self.console = console
         self.settings = settings
         self.verbose = verbose
@@ -186,7 +188,9 @@ class TurnRenderer:
             grid = Table.grid(padding=(0, 1))
             grid.add_column(width=1)
             grid.add_column()
-            grid.add_row(Text(BULLET), Markdown(text, code_theme=self.settings.ui.code_theme))
+            grid.add_row(
+                Text(BULLET), Markdown(text, code_theme=cast(str, code_theme(self.settings.ui.code_theme)))
+            )
             self.print(grid)
         else:
             lines = text.splitlines()
@@ -221,7 +225,11 @@ class TurnRenderer:
         prefix = "" if ev.id == self.last_header else f"{self.labels.get(ev.id, ev.name)} · "
         self.print(Text(f"  {ELBOW}  ", style="dim") + Text(prefix + ev.summary, style=style))
         if ev.display and ev.display.get("kind") == "diff" and ev.display.get("diff"):
-            self.print(render_diff(ev.display["diff"], 400 if self.verbose else 24), end="")
+            diff = ev.display["diff"]
+            if diff in self.approved_diffs:  # (you just read it in the approval box)
+                self.approved_diffs.discard(diff)
+            else:
+                self.print(render_diff(diff, 400 if self.verbose else 24))
         elif ev.preview and (self.verbose or ev.is_error or ev.name in ("bash", "task", "sql_query")):
             lines = ev.preview.splitlines()[: 40 if self.verbose else 5]
             self.print(Text("\n".join("     " + ln[: self.console.width - 6] for ln in lines), style="dim"))

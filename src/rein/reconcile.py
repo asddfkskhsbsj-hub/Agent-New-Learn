@@ -42,6 +42,19 @@ SCHEMA = "rein.reconciliation/1"
 Side = Literal["left", "right"]
 SIDES: tuple[Side, Side] = ("left", "right")
 ReviewKind = Literal["ambiguous", "partial", "duplicate", "currency_mismatch"]
+Status = Literal["incomplete", "no_activity", "differences", "reconciled"]
+
+
+def status_of(*, rejected: bool, in_scope: int, unmatched: int) -> Status:
+    """``incomplete``: rows weren't read. ``no_activity``: neither file has a row in scope, so nothing was
+    compared: an empty export or a period that leaves nothing looks just like a month without activity, and is
+    never "reconciled". ``differences``: rows are left unmatched. ``reconciled``: every row in scope matched."""
+    if rejected:
+        return "incomplete"
+    if not in_scope:
+        return "no_activity"
+    return "differences" if unmatched else "reconciled"
+
 
 COMBINATION_MAX_PARTS = 4
 COMBINATION_MAX_CANDIDATES = 12  # rows in the window; C(12, 2..4) = 781 sums at most per row
@@ -356,6 +369,10 @@ def decision_problem(left: Sequence[tuple[str, Decimal]], right: Sequence[tuple[
     return None
 
 
+def _days_between(a: Entry, b: Entry) -> int | None:
+    return abs((a.date - b.date).days) if a.date is not None and b.date is not None else None
+
+
 def _order(e: Entry) -> tuple[dt.date, int]:
     return (e.date or dt.date.min, e.row)
 
@@ -467,29 +484,53 @@ class _Matcher:
     # The rules, in the order run() applies them.
 
     def by_reference_and_amount(self) -> None:
+        """A reference and amount found once on each side are one transaction. Found more often (a duplicate
+        payment, a reference reused month after month, two references that normalize alike), they say nothing
+        about which row is which: only rows that are each other's one counterpart within the date window are
+        paired, and the rest goes to review (reviews), never paired by their order in the file."""
         for g in self._by_key(with_amount=True).values():
-            for a, b in zip(g["left"], g["right"], strict=False):
+            lt, rt = g["left"], g["right"]
+            if len(lt) == 1 and len(rt) == 1:
+                self._take("reference+amount", lt, rt)
+                continue
+            near = lambda e, others: [  # noqa: E731
+                o
+                for o in others
+                if e.date is not None and o.date is not None and abs((e.date - o.date).days) <= self.window
+            ]
+            pairs = [(a, c[0]) for a in lt if len(c := near(a, rt)) == 1 and len(near(c[0], lt)) == 1]
+            for a, b in pairs:  # each is the other's only counterpart, so the pairs are disjoint
                 self._take("reference+amount", [a], [b])
 
     def reversals(self) -> None:
+        """An entry and its negative under one reference, on one side, dated within the window: a posting and
+        its reversal. Nothing else is taken, because the reference and amount alone don't make two rows one
+        transaction: several rows of either sign (which reverses which?), a pair further apart than the window
+        (a reversal, or a refund and a new charge?) or an undated one stay free. A split can still settle the
+        reference against the other side, and reviews() lists what stays."""
         for s in SIDES:
-            groups: dict[tuple[str, str], list[Entry]] = defaultdict(list)
-            for e in self.free[s]:
-                if e.key and e.amount:
-                    groups[(e.currency, e.key)].append(e)
-            for group in groups.values():
-                waiting: dict[int, list[Entry]] = defaultdict(list)  # amount -> earlier rows not yet reversed
-                for e in group:  # date order: a posting, then its reversal
-                    if waiting[-e.amount]:
-                        pair = [waiting[-e.amount].pop(0), e]
-                        self._take("reversal", pair if s == "left" else [], pair if s == "right" else [])
-                    else:
-                        waiting[e.amount].append(e)
+            for rows in self._reversible(s).values():
+                if len(rows) == 2 and (days := _days_between(*rows)) is not None and days <= self.window:
+                    self._take("reversal", rows if s == "left" else [], rows if s == "right" else [])
+
+    def _reversible(self, side: Side) -> dict[tuple[str, str, int], list[Entry]]:
+        """Free rows of ``side`` by (currency, key, size of the amount), date order, where both signs occur."""
+        groups: dict[tuple[str, str, int], list[Entry]] = defaultdict(list)
+        for e in self.free[side]:
+            if e.key and e.amount:
+                groups[(e.currency, e.key, abs(e.amount))].append(e)
+        return {k: rows for k, rows in groups.items() if len({e.amount > 0 for e in rows}) == 2}
 
     def splits(self) -> None:
+        """One row on one side equal to all of its reference's rows on the other (an invoice paid in parts, a
+        payment of several lines). Many rows on both sides with equal totals prove only that the sums agree,
+        not which rows belong together, so they go to review."""
         for g in self._by_key(with_amount=False).values():
             lt, rt = g["left"], g["right"]
-            if lt and rt and len(lt) + len(rt) > 2 and sum(e.amount for e in lt) == sum(e.amount for e in rt):
+            if len({e.amount for e in lt + rt}) == 1:
+                continue  # rows of one amount are no split: that is rule 1's group, which it left for review
+            one_to_many = (len(lt) == 1 and len(rt) > 1) or (len(rt) == 1 and len(lt) > 1)
+            if one_to_many and sum(e.amount for e in lt) == sum(e.amount for e in rt):
                 self._take("split", lt, rt)
 
     def by_amount_and_date(self) -> None:
@@ -585,6 +626,25 @@ class _Matcher:
         for r in self.combination_reviews:  # valid only while none of its rows was matched later
             if all(e in self.free[e.side] for e in r.left + r.right):
                 add(r.kind, r.left + r.right, r.detail)
+        # One reference and amount still on both sides: rule 1 takes every group that is one row on each side when
+        # it runs, and groups only shrink after it, so this is a group it could not pair by dates.
+        for (currency, _key, amount), same in self._by_key(with_amount=True).items():
+            lt, rt = same["left"], same["right"]
+            if not (lt and rt):
+                continue
+            what = f"reference {(lt + rt)[0].reference} {format_minor(amount, self.places(currency))}" + (
+                f" {currency}" if currency else ""
+            )
+            if (
+                len(lt) == 1 and len(rt) == 1
+            ):  # what dates left of a larger group: never a partial (totals agree)
+                detail = f"{what} is also on other rows, so the files don't tell whether these two are one transaction"
+            else:
+                detail = (
+                    f"{what} on {len(lt)} left and {len(rt)} right row{'s' if len(rt) != 1 else ''}: which is which "
+                    "can't be told from the files (a duplicate posting or payment?)"
+                )
+            add("duplicate", lt + rt, detail + ": match them by hand")
         # Same amount within the window but not one to one (rule 4 took every one-to-one pair). Rows chained by
         # dates at most `window` days apart form one group.
         clustered: dict[tuple[str, int], list[Entry]] = defaultdict(list)
@@ -625,6 +685,16 @@ class _Matcher:
             lt, rt = by_side["left"], by_side["right"]
             if lt and rt:
                 delta = sum(e.amount for e in lt) - sum(e.amount for e in rt)
+                if (
+                    delta == 0
+                ):  # equal totals over several rows on each side (splits() takes one-to-many only)
+                    add(
+                        "ambiguous",
+                        lt + rt,
+                        f"reference {(lt + rt)[0].reference}: {len(lt)} left and {len(rt)} right rows with equal "
+                        "totals, but which rows belong together can't be told from the files: match them by hand",
+                    )
+                    continue
                 add(
                     "partial",
                     lt + rt,
@@ -639,6 +709,20 @@ class _Matcher:
                         f"reference {e.reference} {format_minor(e.amount, self.places(e.currency))} is already matched once: "
                         "a duplicate posting or payment?",
                     )
+        # An amount and its negative under one reference on one side that reversals() didn't take.
+        for s in SIDES:
+            for (currency, _key, size), rows in self._reversible(s).items():
+                pos = sum(e.amount > 0 for e in rows)
+                amount = format_minor(size, self.places(currency)) + (f" {currency}" if currency else "")
+                days = _days_between(*rows) if len(rows) == 2 else None
+                apart = f" dated {days} days apart" if days is not None else ""
+                add(
+                    "ambiguous",
+                    rows,
+                    f"reference {rows[0].reference} on the {s}: {pos} row{'s' if pos != 1 else ''} of {amount} "
+                    f"and {len(rows) - pos} of -{amount}{apart}: reversals, or separate transactions? That can't "
+                    "be told from the file: match them by hand",
+                )
         by_key_amount: dict[tuple[str, int], list[Entry]] = defaultdict(list)
         for s in SIDES:
             for e in self.free[s]:
@@ -757,9 +841,29 @@ def report(
             item["category"] = "charge"
         items.append(item)
     counted = [*entries, *excluded]
+    notes = list(result.notes)
+    in_scope = {s: sum(e.side == s for e in entries) for s in SIDES}
+    outside = {s: sum(e.side == s for e in excluded) for s in SIDES}
+    if not entries and not rejected:
+        excluded_text = ", ".join(f"{sources[s].get('name', s)} {outside[s]}" for s in SIDES if outside[s])
+        notes.append(
+            "Neither file has a row in scope"
+            + (f" (rows outside the period: {excluded_text})" if excluded_text else "")
+            + ": nothing was compared. An empty export or a wrong period looks just like a month without "
+            "activity: confirm which it is."
+        )
+    else:
+        opposite: tuple[tuple[Side, Side], ...] = (("left", "right"), ("right", "left"))
+        for s, other in opposite:
+            if not in_scope[s] and in_scope[other]:
+                notes.append(
+                    f"{sources[s].get('name', s)} ({s}) has no row in scope"
+                    + (f" ({outside[s]} outside the period)" if outside[s] else "")
+                    + f": every {other} row is unmatched. Check that export and the period."
+                )
     return {
         "schema": SCHEMA,
-        "status": "incomplete" if rejected else "differences" if result.unmatched else "reconciled",
+        "status": status_of(rejected=bool(rejected), in_scope=len(entries), unmatched=len(result.unmatched)),
         "sources": {
             s: {**sources[s], "rows": sum(e.side == s for e in counted) + sum(r.side == s for r in rejected)}
             for s in SIDES
@@ -803,7 +907,7 @@ def report(
         ],
         "rejected": [{"side": r.side, "row": r.row, "reason": r.reason} for r in rejected],
         "excluded": [_entry(e, places) for e in excluded],
-        "notes": list(result.notes),
+        "notes": notes,
     }
 
 
@@ -913,8 +1017,10 @@ def _recount(report: dict[str, Any], out: dict[str, Any], currency: str) -> dict
         "unmatched_right": sum(r["side"] == "right" for r in out["unmatched"]),
         "review": len(out.get("review") or []),
     }
-    out["status"] = (
-        "incomplete" if report.get("rejected") else "differences" if out["unmatched"] else "reconciled"
+    out["status"] = status_of(
+        rejected=bool(report.get("rejected")),
+        in_scope=sum(len(m["left"]) + len(m["right"]) for m in out["matches"]) + len(out["unmatched"]),
+        unmatched=len(out["unmatched"]),
     )
     return out
 

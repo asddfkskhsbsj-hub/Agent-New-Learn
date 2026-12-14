@@ -49,9 +49,14 @@ class IncidentInput(BaseModel):
         description="update: investigating or mitigated. hypothesis: open, likely, confirmed or ruled_out.",
     )
     text: str | None = Field(None, description="The hypothesis, evidence or timeline entry.")
-    hypothesis_id: int | None = Field(None, description="The hypothesis this concerns.")
+    hypothesis_id: int | None = Field(
+        None,
+        description="The hypothesis this concerns. resolve: the confirmed hypothesis that is the root cause.",
+    )
     verdict: Literal["supports", "refutes", "context"] | None = Field(
-        None, description="evidence: does it support or refute the hypothesis (or is it context)."
+        None,
+        description="evidence: required with hypothesis_id: does it support or refute that hypothesis, or is it "
+        "only context for it.",
     )
     source: str | None = Field(
         None, description="evidence: where it came from (probe, command, file:line, URL)."
@@ -59,7 +64,12 @@ class IncidentInput(BaseModel):
     kind: Literal["observation", "change", "mitigation", "communication"] | None = Field(
         None, description="timeline: what kind of entry (a change made to a system is 'change')."
     )
-    root_cause: str | None = Field(None, description="resolve: the confirmed root cause.")
+    root_cause: str | None = Field(None, description="resolve: the confirmed root cause, in a sentence.")
+    verification: str | None = Field(
+        None,
+        description="resolve: how the fix was verified after it was made: what was checked and what it showed "
+        "(e.g. 'probe http /health: 200 for 10 min, 0 errors in log_search since 14:32').",
+    )
     resolution: str | None = Field(None, description="resolve: what fixed it.")
     follow_ups: list[str] | None = Field(None, description="resolve: actions to prevent a recurrence.")
 
@@ -99,7 +109,10 @@ def board_text(inc: dict[str, Any]) -> str:
                 + (f"  [{e['source']}]" if e.get("source") else "")
             )
     if inc.get("root_cause"):
-        lines += [f"root cause: {inc['root_cause']}", f"resolution: {inc.get('resolution') or ''}"]
+        cause = f"H{inc['root_cause_hypothesis']}: " if inc.get("root_cause_hypothesis") else ""
+        lines += [f"root cause: {cause}{inc['root_cause']}", f"resolution: {inc.get('resolution') or ''}"]
+        if inc.get("verification"):
+            lines.append(f"verified: {inc['verification']}")
     return "\n".join(lines)
 
 
@@ -109,7 +122,9 @@ class Incident(Tool):
         "Keep the incident board while troubleshooting: open the incident (title, severity, impact), track "
         "hypotheses and their status, record each piece of evidence with its source and whether it supports "
         "or refutes a hypothesis, log changes and mitigations on the timeline, then resolve it with the root "
-        "cause, fix and follow-ups and export the postmortem. The user sees the board live."
+        "cause, fix and follow-ups and export the postmortem. A hypothesis is confirmed only with evidence that "
+        "supports it and none against it; resolving needs that confirmed hypothesis and how the fix was "
+        "verified (until then the incident is mitigated). The user sees the board live."
     )
     Input = IncidentInput
     plan_safe = True  # changes nothing outside rein
@@ -191,6 +206,8 @@ class Incident(Tool):
                 return error(f"No hypothesis H{args.hypothesis_id}.")
             if args.status not in ("open", "likely", "confirmed", "ruled_out"):
                 return error("A hypothesis status is open, likely, confirmed or ruled_out.")
+            if args.status == "confirmed" and (problem := _unconfirmable(inc, h)):
+                return error(f"H{h['id']} stays {h['status']}: {problem}")
             h["status"], h["updated_at"] = args.status, ts
             if args.text:
                 h["note"] = args.text.strip()[:500]
@@ -205,6 +222,17 @@ class Incident(Tool):
                 x["id"] == args.hypothesis_id for x in inc["hypotheses"]
             ):
                 return error(f"No hypothesis H{args.hypothesis_id}.")
+            # What a finding means for a hypothesis is the model's call to state, never a default: evidence that
+            # refutes one must not be counted as support because the verdict was left out.
+            if args.hypothesis_id is not None and args.verdict is None:
+                return error(
+                    f"Evidence about H{args.hypothesis_id} needs a verdict: supports, refutes or context. "
+                    "Nothing was recorded."
+                )
+            if args.hypothesis_id is None and args.verdict in ("supports", "refutes"):
+                return error(
+                    f"A verdict of {args.verdict} needs hypothesis_id, the hypothesis it is about. Nothing was recorded."
+                )
             eid = len(inc["evidence"]) + 1
             inc["evidence"].append(
                 {
@@ -213,7 +241,7 @@ class Incident(Tool):
                     "text": args.text.strip()[:1000],
                     "source": (args.source or "").strip()[:300],
                     "hypothesis": args.hypothesis_id,
-                    "verdict": args.verdict or ("context" if args.hypothesis_id is None else "supports"),
+                    "verdict": args.verdict or "context",
                 }
             )
             return self._done(ctx, inc, f"Recorded E{eid}")
@@ -227,10 +255,25 @@ class Incident(Tool):
         if args.action == "resolve":
             if not args.root_cause or not args.resolution:
                 return error("resolve needs root_cause and resolution (follow_ups are recommended).")
+            cause = next((x for x in inc["hypotheses"] if x["id"] == args.hypothesis_id), None)
+            if cause is None or cause["status"] != "confirmed":
+                confirmed = [f"H{x['id']}" for x in inc["hypotheses"] if x["status"] == "confirmed"]
+                return error(
+                    "resolve needs hypothesis_id: the confirmed hypothesis that is the root cause"
+                    + (f" ({', '.join(confirmed)} is confirmed)" if confirmed else " (none is confirmed yet)")
+                    + ". Until the cause is confirmed by evidence, set the incident to mitigated (action update)."
+                )
+            if not (args.verification or "").strip():
+                return error(
+                    "resolve needs verification: what you checked after the fix and what it showed. A fix that "
+                    "wasn't verified leaves the incident mitigated (action update)."
+                )
             inc.update(
                 status="resolved",
                 resolved_at=ts,
                 root_cause=args.root_cause.strip()[:2000],
+                root_cause_hypothesis=cause["id"],
+                verification=(args.verification or "").strip()[:2000],
                 resolution=args.resolution.strip()[:2000],
                 follow_ups=[f.strip()[:300] for f in (args.follow_ups or []) if f.strip()][:20],
             )
@@ -271,9 +314,13 @@ def render_postmortem(inc: dict[str, Any]) -> str:
         "",
         "## Root cause",
         inc.get("root_cause") or "_Not determined yet._",
+        *_cause_evidence(inc),
         "",
         "## Resolution",
         inc.get("resolution") or "_Not resolved yet._",
+        "",
+        "## Verification",
+        inc.get("verification") or "_Not verified._",
         "",
         "## Timeline",
         "| Time | Kind | Entry |",
@@ -295,8 +342,35 @@ def render_postmortem(inc: dict[str, Any]) -> str:
         ]
     out += ["", "## Follow-ups"]
     out += [f"- [ ] {f}" for f in inc.get("follow_ups") or []] or ["_None recorded._"]
-    out += ["", "_Generated by rein from the incident board._", ""]
+    out += [
+        "",
+        "_Generated by rein from the incident board. The root cause, its evidence and the verification are as "
+        "the agent recorded them: review them before you publish this._",
+        "",
+    ]
     return "\n".join(out)
+
+
+def _unconfirmable(inc: dict[str, Any], h: dict[str, Any]) -> str | None:
+    """Why ``h`` can't be confirmed (None: it can): a confirmed hypothesis has evidence for it and none against."""
+    ev = [e for e in inc["evidence"] if e.get("hypothesis") == h["id"]]
+    against = [f"E{e['id']}" for e in ev if e["verdict"] == "refutes"]
+    if against:
+        return (
+            f"evidence refutes it ({', '.join(against)}). Rule it out, or add a hypothesis that accounts for that "
+            "evidence."
+        )
+    if not any(e["verdict"] == "supports" for e in ev):
+        return "no evidence supports it yet. Record what shows it (evidence with hypothesis_id and verdict supports)."
+    return None
+
+
+def _cause_evidence(inc: dict[str, Any]) -> list[str]:
+    hid = inc.get("root_cause_hypothesis")
+    if not hid:
+        return []
+    ev = [f"E{e['id']}" for e in inc["evidence"] if e.get("hypothesis") == hid and e["verdict"] == "supports"]
+    return ["", f"Confirmed hypothesis H{hid}, supported by {', '.join(ev) or 'no recorded evidence'}."]
 
 
 def _cell(text: str) -> str:

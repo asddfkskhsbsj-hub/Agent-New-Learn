@@ -6,6 +6,7 @@
 <meta name="color-scheme" content="light dark">
 <title>rein</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="preload" href="/fonts/plex-sans-var-latin.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/app.css">
 <script src="/md.js" defer></script>
 <script src="/app.js" defer></script>
@@ -15,7 +16,7 @@
 <div class="app" id="app">
   <aside class="side" id="side" aria-label="Navigation">
     <div class="side-top">
-      <span class="wordmark"><svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="9.5" r="5.2"/><path d="M8.3 13.4 4.6 20.5M15.7 13.4l3.7 7.1"/></svg>rein</span>
+      <span class="wordmark"><svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><rect class="mark-bg" x="1.5" y="1.5" width="21" height="21" rx="6.5"/><path class="mark-r" d="M10 17.5V12c0-2.4 1.7-4.2 4.1-4.2H16"/></svg>rein</span>
       <button class="icon-btn" id="side-toggle" type="button" aria-label="Close sidebar" title="Close sidebar (Ctrl+.)">
         <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="12" rx="2.5"/><path d="M8 4v12"/></svg>
       </button>
@@ -50,6 +51,7 @@
       </button>
       <p class="chat-title" id="chat-title"></p>
       <span class="conn" id="conn" hidden>Reconnecting…</span>
+      <div class="status" id="status"></div>
       <button class="chip quiet incident-chip" id="incident-chip" type="button" hidden></button>
       <button class="icon-btn" id="panel-toggle" type="button" aria-label="Show activity panel" aria-expanded="false" title="Activity panel (Ctrl+/)">
         <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="12" rx="2.5"/><path d="M12 4v12"/></svg>
@@ -62,9 +64,11 @@
       <div class="scroll" id="scroll">
         <section class="welcome" id="welcome" hidden>
           <div class="welcome-row">
-            <svg class="mark big" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="9.5" r="5.2"/><path d="M8.3 13.4 4.6 20.5M15.7 13.4l3.7 7.1"/></svg>
-            <p class="greeting" id="greeting">What are we working on?</p>
+            <svg class="mark big" viewBox="0 0 24 24" aria-hidden="true"><rect class="mark-bg" x="1.5" y="1.5" width="21" height="21" rx="6.5"/><path class="mark-r" d="M10 17.5V12c0-2.4 1.7-4.2 4.1-4.2H16"/></svg>
+            <span class="pack-tile" id="pack-tile" hidden></span>
+            <p class="greeting" id="greeting">What’s the task?</p>
           </div>
+          <p class="welcome-sub" id="welcome-sub"></p>
         </section>
         <div class="thread" id="thread"></div>
       </div>
@@ -80,7 +84,7 @@
         <div class="slash" id="slash" role="listbox" aria-label="Commands" hidden></div>
         <form class="composer" id="composer" autocomplete="off">
           <label class="sr" for="input">Message</label>
-          <textarea id="input" rows="1" placeholder="How can I help you today?" enterkeyhint="send" aria-autocomplete="list" aria-controls="slash"></textarea>
+          <textarea id="input" rows="1" placeholder="Describe a task, or type / for commands" enterkeyhint="send" aria-autocomplete="list" aria-controls="slash"></textarea>
           <div class="composer-row">
             <button type="button" class="chip" id="mode" title="Permission mode (Shift+Tab)"></button>
             <span class="grow"></span>
@@ -91,8 +95,8 @@
             </button>
           </div>
         </form>
+        <div class="playbooks" id="playbooks" hidden></div>
         <div class="starters" id="starters" hidden></div>
-        <p class="meta" id="meta"></p>
       </div>
     </div>
 
