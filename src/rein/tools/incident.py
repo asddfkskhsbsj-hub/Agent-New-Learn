@@ -51,7 +51,9 @@ class IncidentInput(BaseModel):
     text: str | None = Field(None, description="The hypothesis, evidence or timeline entry.")
     hypothesis_id: int | None = Field(None, description="The hypothesis this concerns.")
     verdict: Literal["supports", "refutes", "context"] | None = Field(
-        None, description="evidence: does it support or refute the hypothesis (or is it context)."
+        None,
+        description="evidence: required with hypothesis_id: does it support or refute that hypothesis, or is it "
+        "only context for it.",
     )
     source: str | None = Field(
         None, description="evidence: where it came from (probe, command, file:line, URL)."
@@ -205,6 +207,17 @@ class Incident(Tool):
                 x["id"] == args.hypothesis_id for x in inc["hypotheses"]
             ):
                 return error(f"No hypothesis H{args.hypothesis_id}.")
+            # What a finding means for a hypothesis is the model's call to state, never a default: evidence that
+            # refutes one must not be counted as support because the verdict was left out.
+            if args.hypothesis_id is not None and args.verdict is None:
+                return error(
+                    f"Evidence about H{args.hypothesis_id} needs a verdict: supports, refutes or context. "
+                    "Nothing was recorded."
+                )
+            if args.hypothesis_id is None and args.verdict in ("supports", "refutes"):
+                return error(
+                    f"A verdict of {args.verdict} needs hypothesis_id, the hypothesis it is about. Nothing was recorded."
+                )
             eid = len(inc["evidence"]) + 1
             inc["evidence"].append(
                 {
@@ -213,7 +226,7 @@ class Incident(Tool):
                     "text": args.text.strip()[:1000],
                     "source": (args.source or "").strip()[:300],
                     "hypothesis": args.hypothesis_id,
-                    "verdict": args.verdict or ("context" if args.hypothesis_id is None else "supports"),
+                    "verdict": args.verdict or "context",
                 }
             )
             return self._done(ctx, inc, f"Recorded E{eid}")

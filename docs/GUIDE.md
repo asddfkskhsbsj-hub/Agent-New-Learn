@@ -281,10 +281,11 @@ machine, or when rein can't tell, and the prompt names it. `log_search` reads pl
 logs from the workspace or the pack's log directories, filters by pattern, level and time window, and clusters
 similar lines into signatures with counts and first/last timestamps, so 40,000 lines become the five errors
 that matter. The `incident` tool keeps a board for the chat: severity, hypotheses with their status, evidence
-that supports or refutes each, a timeline, and on resolution a blameless postmortem written to
-`.rein/incidents/` (`/incident export` in the terminal, a button in the web panel). The agent is told to open
-an incident, check the runbooks, gather evidence before acting, propose the smallest reversible change with
-its rollback, and confirm the fix.
+that supports or refutes each (a finding about a hypothesis must say which: it is never counted as support by
+default), a timeline, and on resolution a blameless postmortem written to `.rein/incidents/`
+(`/incident export` in the terminal, a button in the web panel). The agent is told to open an incident, check
+the runbooks, gather evidence before acting, propose the smallest reversible change with its rollback, and
+confirm the fix.
 
 **The software and data packs.** `run_checks` runs one of the project's verification commands and returns a
 digest instead of the raw output: passed or failed, the counts, the failing tests and error locations, the

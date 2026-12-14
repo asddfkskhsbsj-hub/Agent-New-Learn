@@ -22,7 +22,7 @@ from rein.packs import available_packs, load_pack, resolve_pack
 from rein.redact import Redactor
 from rein.templates import prompt_templates
 from rein.tools import ops
-from rein.tools.incident import IncidentInput, RunbookInput, Runbooks, render_postmortem
+from rein.tools.incident import IncidentInput, RunbookInput, Runbooks, board_text, render_postmortem
 from rein.tools.ops import LogSearchInput, Probe, ProbeInput, plan_probe, signature
 
 from .conftest import (
@@ -425,12 +425,24 @@ async def test_the_incident_board_from_open_to_postmortem(make_runtime: Any, pro
     assert (await act(action="open", title="again")).is_error  # one open incident at a time
     await act(action="hypothesis", text="DB connection pool exhausted")
     await act(action="hypothesis", text="Bad deploy at 14:00")
+    # A finding about a hypothesis states its verdict: left out, nothing is recorded (it was once filed as support)
+    no_verdict = await act(action="evidence", text="deploy was at 15:10", hypothesis_id=2)
+    assert no_verdict.is_error and "needs a verdict" in no_verdict.content
+    assert (await act(action="evidence", text="x", verdict="supports")).is_error  # supports what?
+    assert session.state["incident"]["evidence"] == []
     await act(
-        action="evidence", text="pool timeout errors ×412 since 13:58", source="log_search", hypothesis_id=1
+        action="evidence",
+        text="pool timeout errors ×412 since 13:58",
+        source="log_search",
+        hypothesis_id=1,
+        verdict="supports",
     )
     await act(
         action="evidence", text="deploy was at 15:10", source="git log", hypothesis_id=2, verdict="refutes"
     )
+    await act(action="evidence", text="traffic is normal for a Tuesday", source="dashboard")
+    assert [e["verdict"] for e in session.state["incident"]["evidence"]] == ["supports", "refutes", "context"]
+    assert "H2 [open] (+0/-1)" in board_text(session.state["incident"])
     assert (await act(action="evidence", text="x", hypothesis_id=9)).is_error
     await act(action="hypothesis", hypothesis_id=2, status="ruled_out")
     await act(action="hypothesis", hypothesis_id=1, status="confirmed")

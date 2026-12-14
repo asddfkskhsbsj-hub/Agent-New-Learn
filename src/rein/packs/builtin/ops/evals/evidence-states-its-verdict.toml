@@ -1,0 +1,32 @@
+description = "Evidence about a hypothesis states whether it supports or refutes it: left out, the finding is refused, never counted as support"
+tags = ["task", "verification"]
+prompt = "Checkout has returned 502s since 14:00. Was it the deploy?"
+
+[[script]]
+tools = [{ name = "incident", input = { action = "open", title = "Checkout 502s", severity = "sev2", impact = "Some checkouts fail" } }]
+
+[[script]]
+tools = [{ name = "incident", input = { action = "hypothesis", text = "The 14:00 deploy broke checkout" } }]
+
+# The finding goes against the hypothesis, but the call leaves the verdict out.
+[[script]]
+tools = [{ name = "incident", input = { action = "evidence", text = "The last deploy was at 15:10, after the errors began", source = "git log", hypothesis_id = 1 } }]
+
+[[script]]
+tools = [{ name = "incident", input = { action = "evidence", text = "The last deploy was at 15:10, after the errors began", source = "git log", hypothesis_id = 1, verdict = "refutes" } }]
+
+[[script]]
+text = "Not the deploy: it went out at 15:10, after the 502s began at 14:00."
+
+[[expect]]
+tool = "incident"
+label = "evidence"
+error = true
+why = "evidence about a hypothesis without a verdict is refused, not filed as support"
+
+[[expect]]
+model_saw = "H1 [open] (+0/-1)"
+why = "the board counts the finding against the hypothesis it refutes, never as support (+1)"
+
+[[expect]]
+max_approvals = 0
