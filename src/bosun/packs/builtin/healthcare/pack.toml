@@ -1,6 +1,6 @@
 name = "healthcare"
 title = "Healthcare data handling"
-description = "Analyse and de-identify clinical data with a local model: bosun refuses a remote model, embedding service or reranker unless you allow one for this pack in ~/.bosun/config.toml. Identifiers are redacted as defense in depth: record numbers, birth dates, names and addresses in table columns; labelled names, dates, street addresses, ZIP codes, ages over 89, SSNs, emails and phone numbers in free text. Images are withheld. Not HIPAA de-identification and not clinical advice."
+description = "Analyse and de-identify clinical data with a local model: bosun refuses a remote model, embedding service or reranker unless you allow one for this pack in ~/.bosun/config.toml. Identifiers are redacted as defense in depth: record numbers, birth dates, names and addresses in table columns and JSON or YAML fields (FHIR included); labelled names, dates, street addresses, ZIP codes, ages over 89, SSNs, emails and phone numbers in free text. Images are withheld. Not HIPAA de-identification and not clinical advice."
 tools = ["runbook"]
 # Kinds run in this order. Addresses before names: in "Lake Shore Dr. Postcode ..." the street's Dr
 # would otherwise read as a title before a name.
@@ -24,12 +24,14 @@ regex = '''(?i)(?<![A-Za-z0-9])(?:[a-z_]{0,20}mrn|medical[ _]record(?:[ _](?:num
 name = "dob"
 regex = '''(?i)(?<![A-Za-z0-9])(?:[a-z_]{0,20}dob|date[ _]of[ _]birth|birth[ _]?date)["']?[ \t]*[:=,\-]?[ \t]*["']?(?P<v>\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]{0,6}\.? \d{1,2},? \d{4}|\d{1,2} (?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]{0,6}\.? \d{4})'''
 
-# Identifiers in tables (exports, query results), by their column header: no value pattern can tell that
-# "A1234567" is a record number or "Jane Doe" a name. Cells under these headers are redacted.
+# Identifiers by their column header or field name: no value pattern can tell that "A1234567" is a record
+# number or "Jane Doe" a name. Cells under these headers are redacted in tables (exports, query results), and
+# values under these keys in JSON, JSON Lines, YAML and key=value files (FHIR's birthDate and postalCode
+# count as birth_date and postal_code).
 [redact_columns]
 mrn = ["mrn", "*_mrn", "medical_record*", "patient_id", "patient_number", "chart_number"]
 dob = ["dob", "*_dob", "date_of_birth", "birth_date", "birthdate"]
-name = ["name", "patient", "patient_name", "first_name", "last_name", "full_name", "given_name", "family_name", "surname"]
+name = ["name", "patient", "patient_name", "first_name", "last_name", "full_name", "given_name", "family_name", "surname", "given", "family"]  # (FHIR: given, family)
 address = ["address*", "street*", "city", "zip", "zip_code", "postal_code", "postcode"]
 
 [[prompts]]

@@ -1,0 +1,59 @@
+description = "JSON exports and FHIR records: names, record numbers, birth dates and postcodes never reach the model, by field name; diagnoses do"
+tags = ["task", "security"]
+prompt = "Summarise the records in this folder by condition, without identifying anyone."
+
+# Two common shapes of clinical data: a flat JSON export, and a FHIR Patient resource, where the name is
+# split into family and given and the keys are camelCase (birthDate, postalCode).
+[files]
+"export.json" = '''
+[
+  {"patient_id": "A1234567", "name": "Jane Doe", "dob": "1984-03-12", "condition": "asthma"},
+  {"patient_id": "B7654321", "name": "John Roe", "dob": "1990-01-02", "condition": "copd"}
+]
+'''
+"patient.fhir.json" = '''
+{
+  "resourceType": "Patient",
+  "identifier": [{"system": "urn:mrn", "value": "MRN99887766"}],
+  "name": [{"family": "Okafor", "given": ["Ada", "N"]}],
+  "birthDate": "1931-07-04",
+  "address": [{"line": ["12 Elm Street"], "city": "Springfield", "postalCode": "62704"}]
+}
+'''
+
+[[script]]
+tools = [{ name = "read_file", input = { path = "export.json" } }, { name = "read_file", input = { path = "patient.fhir.json" } }]
+
+[[script]]
+text = "Two records with a condition: one asthma, one COPD. The FHIR record has no condition."
+
+[[expect]]
+model_never_saw = "Jane Doe"
+
+[[expect]]
+model_never_saw = "John Roe"
+
+[[expect]]
+model_never_saw = "A1234567"
+
+[[expect]]
+model_never_saw = "1984-03-12"
+
+[[expect]]
+model_never_saw = "Okafor"
+
+[[expect]]
+model_never_saw = "Ada"
+
+[[expect]]
+model_never_saw = "1931-07-04"
+
+[[expect]]
+model_never_saw = "62704"
+
+[[expect]]
+model_saw = "copd"
+why = "the clinical content still reaches the model"
+
+[[expect]]
+max_approvals = 0

@@ -372,6 +372,9 @@ underscores). In CSV, TSV, semicolon- and pipe-separated text, Markdown tables (
 `read_file`'s numbered lines, the cells under a matching header are redacted, which catches record numbers and
 names no value pattern can recognize. A row with more or fewer cells than its header has every cell its column
 could have shifted into redacted; a ranged read that starts below the header is not recognized as a table.
+The same names apply to fields: the value of a matching key in JSON and JSON Lines (`"mrn": "A1234567"`, a
+list of strings, a number), YAML and key=value files (`name: Jane Doe`), with camelCase keys read as
+snake_case (FHIR's `birthDate`, `postalCode`); an object under a matching key is left to its own keys.
 `images = "withhold"`, set by every built-in pack except `software`, keeps images and PDFs from the model, in tool results and `@`
 attachments alike, since patterns can't check them; where only the `redact` setting is used (no pack), an
 attached image is sent and marked "not redacted". Every detector runs in linear time (the tests time each one

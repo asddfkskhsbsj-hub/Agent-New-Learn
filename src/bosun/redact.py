@@ -355,10 +355,98 @@ def _literal_hint(names: list[str]) -> re.Pattern[str] | None:
     return re.compile("|".join(map(re.escape, sorted(pieces))), re.IGNORECASE) if pieces else None
 
 
+# Structured fields: `"key": value` (JSON, JSON Lines) and `key: value` / `key = value` at a line's start
+# (YAML, INI, .env). A key is matched like a table header, with camelCase read as snake_case (FHIR's
+# birthDate, postalCode). Bounded: a key is at most 60 characters, a value is looked for within 2,000.
+_JSON_KEY = re.compile(r'"([^"\\\n]{1,60})"[ \t]*:[ \t]*')
+_LINE_KEY = re.compile(r"^[ \t]*(?:-[ \t]+)?([A-Za-z_][\w.\-]{0,59})[ \t]*[:=][ \t]*", re.MULTILINE)
+_VALUE_MAX = 2000
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_JSON_LITERALS = frozenset({"null", "true", "false"})
+
+
+def _field_name(key: str) -> str:
+    return re.sub(r"[ .-]", "_", _CAMEL.sub("_", key.strip())).lower()
+
+
+def _quoted(text: str, pos: int, limit: int) -> tuple[Span | None, int]:
+    """The inside of the string literal opening at ``pos`` (one line, escapes skipped), or None; and where
+    the scan stopped."""
+    q, i = text[pos], pos + 1
+    while i < limit and text[i] != "\n":
+        if text[i] == "\\":
+            i += 2
+            continue
+        if text[i] == q:
+            return (pos + 1, i), i + 1
+        i += 1
+    return None, i
+
+
+def _field_values(text: str, pos: int, json: bool) -> tuple[list[Span], int]:
+    """The value that starts at ``pos`` and where reading it stopped: a string (its inside), a list of
+    strings (each one; an unquoted YAML flow list as a whole), or a scalar. An object, or a list of
+    objects, is left to its own keys (the scan stops at its first bracket)."""
+    limit = min(len(text), pos + _VALUE_MAX)
+    if pos >= limit:
+        return [], pos
+    c = text[pos]
+    if c in "\"'":
+        span, stop = _quoted(text, pos, limit)
+        return ([span] if span else []), stop
+    if c == "[":
+        spans: list[Span] = []
+        i, quoted = pos + 1, False
+        while i < limit:
+            ch = text[i]
+            if ch in "[{":
+                return [], pos + 1  # a structure: its own keys are read
+            if ch == "]":
+                if not quoted and text[pos + 1 : i].strip():
+                    spans.append(_trim(text, pos + 1, i))  # [Jane, Doe] (YAML)
+                return spans, i + 1
+            if ch in "\"'":
+                span, i = _quoted(text, i, limit)
+                if span is None:
+                    return spans, i
+                spans.append(span)
+                quoted = True
+                continue
+            i += 1
+        return spans, i
+    if c in "{\n\r":
+        return [], pos
+    ends = ",}]\r\n" if json else "\r\n"
+    i = pos
+    while i < limit and text[i] not in ends and not (not json and text.startswith(" #", i)):
+        i += 1
+    span = _trim(text, pos, i)
+    value = text[span[0] : span[1]]
+    if not value or value.lower() in _JSON_LITERALS or value in ("|", ">", "~"):
+        return [], i
+    return [span], i
+
+
+def _fields(text: str, header_glob: re.Pattern[str]) -> Iterator[Span]:
+    for rx, json in ((_JSON_KEY, True), (_LINE_KEY, False)):
+        pos = 0
+        while (m := rx.search(text, pos)) is not None:
+            pos = m.end()
+            if not header_glob.match(_field_name(m.group(1))):
+                continue
+            spans, pos = _field_values(text, m.end(), json)  # (next key after what was read: linear)
+            pos = max(pos, m.end())
+            for a, b in spans:
+                if b > a and not text.startswith("[redacted:", a):
+                    yield a, b
+
+
 def columns(names: Iterable[str]) -> Kind:
     """A kind that redacts the cells of the columns whose header matches one of ``names`` (lowercase
-    globs; spaces, dots and dashes in a header count as underscores). Linear: a line is split once per
-    separator it is tried with, and every header cell is matched against all the globs in one regex."""
+    globs; spaces, dots and dashes in a header count as underscores), and the values of JSON, YAML and
+    key=value fields named the same way (see _fields). Linear: a line is split once per separator it is
+    tried with, every header cell is matched against all the globs in one regex, and a field's value is
+    looked for within a fixed distance of its key."""
     lowered = [n.lower() for n in names]
     header_glob = re.compile("|".join(f"(?:{fnmatch.translate(n)})" for n in lowered)) if lowered else None
     hint = _literal_hint(lowered)
@@ -385,6 +473,14 @@ def columns(names: Iterable[str]) -> Kind:
     def find(text: str) -> Iterator[Span]:
         if header_glob is None or (hint is not None and hint.search(text) is None):
             return
+        yield from _spans_sorted(text)
+
+    def _spans_sorted(text: str) -> Iterator[Span]:
+        # Redactor.text replaces spans in order and skips one that starts inside an earlier one.
+        assert header_glob is not None
+        yield from sorted({*_table_spans(text), *_fields(text, header_glob)})
+
+    def _table_spans(text: str) -> Iterator[Span]:
         table: tuple[str, bool, int, list[int]] | None = None
         numbered = False  # the table came from read_file: its rows carry a line-number prefix too
         pos, n = 0, len(text)

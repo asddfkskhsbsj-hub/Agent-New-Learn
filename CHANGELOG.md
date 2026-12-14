@@ -20,6 +20,9 @@ See [Coming from rein](README.md#coming-from-rein).
 - A redesigned web UI (IBM Plex, one accent color, a pack-aware home screen and header) and a terminal theme
   readable on light and dark backgrounds.
 - `probe processes` reads the host's process table, with a state filter, when commands are sandboxed.
+- A pack's `redact_columns` also redacts JSON, JSON Lines, YAML and key=value fields with those names, camelCase
+  keys included. The `healthcare` pack adds FHIR's `family` and `given`: before this, a patient's name in a
+  JSON export or a FHIR record reached the model.
 
 ### Changed
 - Finance (`reconcile`): a reference and amount on several rows is paired only when dates make the pairing
