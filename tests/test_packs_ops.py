@@ -6,6 +6,7 @@ import asyncio
 import gzip
 import json
 import os
+import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -761,19 +762,18 @@ async def test_the_processes_probe_names_the_host(project: Path) -> None:
 
 
 @POSIX
-async def test_with_the_sandbox_on_the_host_stays_visible_to_probe_not_to_bash(
-    project: Path, tmp_path: Path
-) -> None:
-    import shutil
-
+async def test_with_the_sandbox_on_the_host_stays_visible_to_probe_not_to_bash(project: Path) -> None:
     from rein import sandbox
     from rein.tools.shell import Bash, BashInput
 
     if sandbox.find_backend()[0] != "bwrap":
         pytest.skip("needs a working bubblewrap (a process table of the command's own)")
-    sleeper = tmp_path / "reinmarker"  # a host process with a name nothing else has
-    shutil.copy(shutil.which("sleep") or "/bin/sleep", sleeper)
-    proc = await asyncio.create_subprocess_exec(str(sleeper), "60")
+    # A host process with a name nothing else has. It renames itself (prctl PR_SET_NAME) rather than being a
+    # renamed copy of `sleep`, which is a multi-call binary on some systems (uutils) and refuses other names.
+    rename = "import ctypes, time; ctypes.CDLL(None).prctl(15, b'reinmarker', 0, 0, 0); print(flush=True); time.sleep(60)"
+    proc = await asyncio.create_subprocess_exec(sys.executable, "-c", rename, stdout=asyncio.subprocess.PIPE)
+    assert proc.stdout is not None
+    await asyncio.wait_for(proc.stdout.readline(), 10)  # renamed by now
     try:
         s = Settings.model_validate({"sandbox": {"mode": "on"}})
         ctx = tool_ctx(project, s)
