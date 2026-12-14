@@ -39,7 +39,10 @@ limits what it reaches once it does. Inside it a command:
   other non-public address is refused, and the proxy connects to the address it checked; only an entry
   that is an IP address, or `localhost`, reaches a non-public address. Through an upstream proxy
   (`HTTPS_PROXY`), rein checks what it can resolve itself and the upstream's lookup and policy decide the
-  rest; an upstream rein can't use (not `http://`) refuses the connection rather than going direct. On Linux it can't connect to the Unix sockets under `/run`
+  rest; an upstream rein can't use (not `http://`) refuses the connection rather than going direct. A plain
+  HTTP request carries a Host naming the allowed host and serves one request per connection; inside an
+  HTTPS tunnel rein sees only the name asked for, so a CDN that still routes by the Host inside TLS
+  (domain fronting) could reach another of its sites: list hosts you trust, not shared CDNs. On Linux it can't connect to the Unix sockets under `/run`
   (docker, D-Bus, your runtime directory) or see other processes.
 
 `sandbox.auto_allow = true` lets commands that would ask run without asking, because the sandbox contains

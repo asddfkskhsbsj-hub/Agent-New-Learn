@@ -511,6 +511,52 @@ async def test_a_hypothesis_without_supporting_evidence_is_not_confirmed(make_ru
     assert not (await act(action="hypothesis", hypothesis_id=1, status="confirmed")).is_error
 
 
+async def test_a_cause_refuted_after_it_was_confirmed_resolves_nothing(make_runtime: Any) -> None:
+    rt = await make_runtime(overrides={"pack": "ops"})
+    ctx = runtime_ctx(rt)
+    inc = Incident()
+
+    async def act(**kw: Any) -> Any:
+        return await inc.run(IncidentInput(**kw), ctx)
+
+    await act(action="open", title="Errors", severity="sev2")
+    await act(action="hypothesis", text="Bad cache config")
+    await act(action="evidence", text="cache misses 90%", hypothesis_id=1, verdict="supports")
+    await act(action="hypothesis", hypothesis_id=1, status="confirmed")
+    await act(action="evidence", text="errors persist with the cache off", hypothesis_id=1, verdict="refutes")
+    done = {"hypothesis_id": 1, "root_cause": "cache", "resolution": "fixed", "verification": "probe ok"}
+    refuted = await act(action="resolve", **done)
+    assert refuted.is_error and "can't be the root cause now" in refuted.content and "E2" in refuted.content
+    assert ctx.session.state["incident"]["status"] == "investigating"
+
+
+async def test_a_resolved_incident_is_a_closed_record(make_runtime: Any) -> None:
+    rt = await make_runtime(overrides={"pack": "ops"})
+    ctx = runtime_ctx(rt)
+    inc = Incident()
+
+    async def act(**kw: Any) -> Any:
+        return await inc.run(IncidentInput(**kw), ctx)
+
+    await act(action="open", title="Errors", severity="sev2")
+    await act(action="hypothesis", text="Disk full")
+    await act(action="evidence", text="df: 100%", hypothesis_id=1, verdict="supports")
+    await act(action="hypothesis", hypothesis_id=1, status="confirmed")
+    done = {"hypothesis_id": 1, "root_cause": "disk", "resolution": "cleaned", "verification": "df: 40%"}
+    assert not (await act(action="resolve", **done)).is_error
+    for late in (
+        {"action": "hypothesis", "hypothesis_id": 1, "status": "ruled_out"},
+        {"action": "evidence", "text": "x", "hypothesis_id": 1, "verdict": "refutes"},
+        {"action": "update", "status": "investigating"},
+        {"action": "resolve", **done},
+    ):
+        out = await act(**late)
+        assert out.is_error and "open a new incident" in out.content, late
+    board = ctx.session.state["incident"]
+    assert board["status"] == "resolved" and board["hypotheses"][0]["status"] == "confirmed"
+    assert not (await act(action="timeline", kind="communication", text="customers told")).is_error
+
+
 async def test_runbooks_list_find_and_read_including_the_projects(make_runtime: Any, project: Path) -> None:
     rt = await make_runtime(overrides={"pack": "ops"})
     (project / ".rein" / "runbooks").mkdir(parents=True)

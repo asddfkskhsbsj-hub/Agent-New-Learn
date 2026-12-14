@@ -312,13 +312,15 @@ class Bash(Tool):
                 stderr=asyncio.subprocess.STDOUT,
                 **group_kwargs(),
             )
-        except (OSError, ValueError) as e:  # ValueError: a NUL byte or an unencodable character
+        except BaseException as e:  # nothing it set up may outlive it: the marker, a listening proxy, scratch
             _read_marker(marker)  # removes it
             _remove(script_file)
             if proxy is not None:
                 await proxy.close()
             if scratch is not None:
                 shutil.rmtree(scratch, ignore_errors=True)
+            if not isinstance(e, OSError | ValueError):  # ValueError: a NUL byte or an unencodable character
+                raise
             return error(f"Could not start {shell}: {e}. {NO_BASH_HELP}", summary="shell failed to start")
         capture = _Capture(ctx, args)
         timed_out = False
@@ -427,8 +429,14 @@ def _sandbox_verdict(check: PermissionCheck, args: BashInput, ctx: ToolContext) 
         )
     if check.decision is not Decision.ASK:
         return check
-    if args.outside_sandbox or box.broken:
-        check.title = f"{check.title} (outside the sandbox)" if box.active else check.title
+    if args.outside_sandbox and box.active:
+        # Leaving the sandbox is asked every time: an allow rule for the command, bypass mode or a hook's
+        # approval was given for it contained, not for it running with all of the user's privileges.
+        check.title = f"{check.title} (outside the sandbox)"
+        check.always_ask = True
+        check.suggest = None
+        return check
+    if box.broken:
         return check
     if box.auto_allows and check.warning is None and lex(args.command.strip()) is not None:
         return PermissionCheck(

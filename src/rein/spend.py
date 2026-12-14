@@ -11,7 +11,7 @@ ceiling sees the main agent, its sub-agents and background work alike. Three sco
 The agent checks before each model call (``Agent._loop``), so reaching a ceiling ends the turn cleanly,
 like ``context.max_turns``; the router's guard checks the daily and monthly ceilings for every other request
 (titles, memory extraction, compaction). A check comes before the call it allows, so the last call can go
-past a ceiling by its own cost. Calls to a model with no known price cost $0 here: a ceiling can't count
+past a ceiling by its own cost, and sub-agents running at once each by one call (``subagent.max_parallel``). Calls to a model with no known price cost $0 here: a ceiling can't count
 them, and rein says so at startup.
 """
 
