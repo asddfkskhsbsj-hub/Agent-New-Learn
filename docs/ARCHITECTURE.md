@@ -494,7 +494,14 @@ The UI is an inline REPL, so the terminal's scrollback remains the transcript.
   watches for Esc or Ctrl+C, cancelling the turn's task; other keystrokes are kept and pre-filled into the
   next prompt. It is paused while a dialog is open.
 - **Dialogs**: approval and plan review render a panel (syntax-highlighted command or colored diff) and an
-  inline prompt_toolkit selector.
+  inline prompt_toolkit selector. An edit's diff shown in its approval box is not printed again with the
+  call's result.
+- **Colors** (`ui/theme.py`): rich can't tell whether the terminal's background is light or dark, so every
+  color is a mid-tone that keeps 3:1 contrast on white, black and both Solarized backgrounds, and plain text
+  is never given one: the terminal's own foreground is the only color guaranteed to read on its background.
+  Code is drawn with `SYNTAX`, an ANSI syntax theme with no background (`ui.code_theme = "rein"`), not a
+  Pygments theme: Monokai's plain text is near-white, invisible on a light terminal once its background is
+  dropped. `tests/test_ui_theme.py` checks every theme color and the approval box's command.
 
 ## 14. Failure handling
 

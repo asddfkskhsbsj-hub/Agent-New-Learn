@@ -244,7 +244,9 @@ class SubagentConfig(_Model):
 
 
 class UiConfig(_Model):
-    code_theme: str = "monokai"
+    # "rein": readable on light and dark terminals (plain text in the terminal's own color, no background).
+    # Any Pygments theme name works too; a dark one (monokai) can be unreadable on a light terminal.
+    code_theme: str = "rein"
     verbose: bool = False
     show_thinking: bool = True  # render thinking/progress blocks
     spinner_verbs: list[str] = Field(

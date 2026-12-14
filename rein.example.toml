@@ -131,7 +131,7 @@ max_turns = 40
 max_parallel = 4
 
 [ui]
-code_theme = "monokai"
+code_theme = "rein"              # readable on light and dark terminals; or any Pygments theme name
 verbose = false
 show_thinking = true
 

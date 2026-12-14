@@ -7,13 +7,13 @@ import contextlib
 import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import cast
 
 from rich.console import Console, Group
 from rich.markdown import Markdown
 from rich.padding import Padding
 from rich.panel import Panel
 from rich.syntax import Syntax
-from rich.table import Table
 from rich.text import Text
 
 import rein
@@ -32,7 +32,7 @@ from rein.ui.keys import KeyWatcher
 from rein.ui.prompt import PromptUI
 from rein.ui.render import TurnRenderer, fmt_tokens, render_diff
 from rein.ui.select import ask_text, select
-from rein.ui.theme import ELBOW, MODE_CYCLE, THEME
+from rein.ui.theme import BAR, ELBOW, MODE_CYCLE, THEME, code_theme
 
 log = logging.getLogger(__name__)
 
@@ -207,18 +207,20 @@ class ReinApp:
 
     async def _approve_tool(self, req: ApprovalRequest) -> ApprovalResponse:
         parts: list = []
-        if req.tool_name == "bash":
+        if req.tool_name in ("bash", "run_checks"):
             parts.append(
                 Syntax(
                     req.detail,
                     "bash",
-                    theme=self.rt.settings.ui.code_theme,
+                    theme=code_theme(self.rt.settings.ui.code_theme),
                     word_wrap=True,
                     background_color="default",
                 )
             )
         elif req.display and req.display.get("kind") == "diff":
             parts.append(render_diff(req.display["diff"], 40))
+            if self.renderer is not None:
+                self.renderer.approved_diffs.add(req.display["diff"])
         elif req.detail:
             parts.append(Text(req.detail[:3000]))
         if req.warning:
@@ -226,7 +228,7 @@ class ReinApp:
         self.console.print(
             Panel(
                 Group(*parts) if parts else Text(req.label),
-                title=Text(req.title, style="bold"),
+                title=_approval_title(req),
                 title_align="left",
                 border_style="warn" if req.warning else "accent",
                 padding=(0, 1),
@@ -253,7 +255,7 @@ class ReinApp:
     async def _approve_plan(self, req: ApprovalRequest) -> ApprovalResponse:
         self.console.print(
             Panel(
-                Markdown(req.detail, code_theme=self.rt.settings.ui.code_theme),
+                Markdown(req.detail, code_theme=cast(str, code_theme(self.rt.settings.ui.code_theme))),
                 title=Text("Plan", style="bold"),
                 title_align="left",
                 border_style="mode.plan",
@@ -322,18 +324,40 @@ class ReinApp:
     def banner(self) -> None:
         rt = self.rt
         spec = get_model(self.session.model)
-        grid = Table.grid(padding=(0, 2))
-        grid.add_column(style="muted")
-        grid.add_column()
-        grid.add_row(
-            "model",
-            f"{self.session.model} ({route(self.session.model, rt.settings).provider.label}) · effort "
-            f"{self.agent.current_effort} · {fmt_tokens(self.agent.context.budget())} context budget",
-        )
-        grid.add_row("project", str(rt.root).replace(str(Path.home()), "~", 1))
+        lines = [
+            Text.assemble(
+                ("rein", "brand"),
+                (f" {rein.__version__}", "dim"),
+                ("  ·  ", "dim"),
+                (rt.root.name or str(rt.root), "bold"),
+                (f"  {str(rt.root.parent).replace(str(Path.home()), '~', 1)}", "dim"),
+            ),
+            Text.assemble(
+                (self.session.model, ""),
+                (f" ({route(self.session.model, rt.settings).provider.label})", "muted"),
+                (
+                    f" · {self.agent.current_effort} effort · {fmt_tokens(self.agent.context.budget())} context",
+                    "muted",
+                ),
+            ),
+        ]
+        state: list[tuple[str, str]] = []
+        if rt.pack is not None:
+            state.append((f"{rt.pack.spec.title} pack", "accent"))
         box = rt.sandbox_status()
-        if box.active:
-            grid.add_row("sandbox", box.describe())
+        if box.mode != "off":
+            state.append((f"sandbox: {box.describe()}", "ok" if box.active else "warn"))
+        if rt.spend.active:
+            caps = [
+                f"${v:.2f} {k}"
+                for k, v in (
+                    ("a session", rt.settings.spend.session_usd),
+                    ("a day", rt.settings.spend.daily_usd),
+                    ("a month", rt.settings.spend.monthly_usd),
+                )
+                if v is not None
+            ]
+            state.append(("spend ceiling " + ", ".join(caps), "muted"))
         extras = []
         if rt.services.knowledge is not None:
             st = rt.services.knowledge.stats()
@@ -346,16 +370,16 @@ class ReinApp:
         if rt.services.memory is not None:
             extras.append(f"memory {len(rt.services.memory.list(limit=1000))}")
         if extras:
-            grid.add_row("resources", " · ".join(extras))
-        title = Text.assemble(
-            ("✻ ", "accent"),
-            ("rein", "bold"),
-            (f" {rein.__version__}", "dim"),
-            ("  mini agent harness", "muted"),
-        )
-        self.console.print(
-            Panel(Group(title, Text(""), grid), border_style="accent", expand=False, padding=(0, 2))
-        )
+            state.append((" · ".join(extras), "muted"))
+        if state:
+            row = Text()
+            for i, (text, style) in enumerate(state):
+                row.append(("  ·  " if i else ""), style="dim")
+                row.append(text, style=style)
+            lines.append(row)
+        self.console.print()
+        for line in lines:
+            self.console.print(Text(f" {BAR} ", style="accent") + line)
         for warning in rt.key_warnings(self.session.model):
             self.console.print(Text(f"  ⚠ {warning}", style="warn"))
         for note in rt.startup_notes():
@@ -387,8 +411,7 @@ class ReinApp:
                     )
         self.console.print(
             Text(
-                "  /help for commands · @ to attach files · ! for shell · # to remember · "
-                "shift+tab for modes",
+                "\n   /help commands · @ attach files · ! shell · # remember · shift+tab modes",
                 style="dim",
             )
         )
@@ -425,3 +448,25 @@ class ReinApp:
                 f"Session {self.session.id} saved · resume with: rein --resume {self.session.id}", style="dim"
             )
         )
+
+
+def _approval_title(req: ApprovalRequest) -> Text:
+    """The approval box's title: what kind of action, the tool's own title, and where it would run (the
+    sandbox marks it), each styled on its own."""
+    title = req.title or req.label
+    where = None
+    for suffix, label in (
+        (" (in the sandbox)", "sandboxed"),
+        (" (outside the sandbox)", "outside the sandbox"),
+    ):
+        if title.endswith(suffix):
+            title, where = title[: -len(suffix)], label
+    # A command's title says what it is for ("Run the test suite"), so it gets a kind; an edit's title says
+    # what it is already ("Edit src/calc.py").
+    kind = "Command" if req.tool_name in ("bash", "run_checks") else None
+    out = Text.assemble((f" {kind} " if kind else " ", "muted"), (title, "bold"))
+    if where is not None:
+        out.append(f" · {where} ", style="ok" if where == "sandboxed" else "warn")
+    else:
+        out.append(" ")
+    return out

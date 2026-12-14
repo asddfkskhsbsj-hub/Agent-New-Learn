@@ -15,6 +15,7 @@ before ``"- nested item"``) is never mistaken for a blank one.
 from __future__ import annotations
 
 import re
+from typing import cast
 
 from rich.console import Console, Group, RenderableType
 from rich.markdown import Markdown
@@ -23,6 +24,7 @@ from rich.table import Table
 from rich.text import Text
 
 from rein.ui.theme import BULLET
+from rein.ui.theme import code_theme as theme_for
 
 _OPENER = re.compile(r"(`{3,}|~{3,})(.*)$")
 
@@ -45,7 +47,7 @@ def fence_after(fence: str | None, line: str) -> str | None:
 
 class MarkdownStream:
     def __init__(
-        self, console: Console, code_theme: str = "monokai", bullet: str = BULLET, bullet_style: str = ""
+        self, console: Console, code_theme: str = "rein", bullet: str = BULLET, bullet_style: str = ""
     ) -> None:
         self.console = console
         self.code_theme = code_theme
@@ -63,7 +65,9 @@ class MarkdownStream:
         grid.add_column(width=1, no_wrap=True)
         grid.add_column()
         mark = Text(self.bullet if self._first else " ", style=self.bullet_style)
-        grid.add_row(mark, Markdown(md, code_theme=self.code_theme, hyperlinks=True))
+        # (rich hands code_theme to Syntax, which takes a theme object as well as a name)
+        theme = cast(str, theme_for(self.code_theme))
+        grid.add_row(mark, Markdown(md, code_theme=theme, hyperlinks=True))
         return grid
 
     def _emit(self, chunk: str) -> None:
