@@ -6,7 +6,8 @@ asking before anything with side effects. Domain packs make it a specialist: `--
 on-call troubleshooter with read-only probes, log clustering, an incident board and postmortems, with
 secrets redacted before the model sees them and every tool call in an audit trail.
 
-> **Status: beta (0.2.0).** Used daily by its author; not yet on PyPI, so install it from this repository.
+> **Status: beta (0.2.0).** Not yet on PyPI: install it from this repository. Expect configuration to change
+> between minor versions until 1.0; each change is listed in [CHANGELOG.md](CHANGELOG.md).
 > Bosun was called *rein* until 0.2.0: see [Coming from rein](#coming-from-rein).
 
 ![Bosun's web UI with the ops pack: an investigation, folded tool calls, and the incident board](docs/images/web-ops.png)
@@ -43,8 +44,8 @@ secrets redacted before the model sees them and every tool call in an audit trai
 - **Domain packs, evaluated.** `ops` (probes, `log_search`, incident board, postmortems), `software` and
   `data` (`run_checks`: the project's tests, lint and build as a digest), `finance` (`reconcile`: two
   transaction files matched by rules in code, exact amounts, ambiguous items left for review, a tie-out per
-  currency) and `healthcare` (a local model unless you allow a remote one; identifiers redacted in tables
-  and free text): instructions, tools, rules, redaction and runbooks in plain files, and your own packs the
+  currency) and `healthcare` (a local model unless you allow a remote one; identifiers redacted in tables,
+  JSON and YAML fields (FHIR included) and free text): instructions, tools, rules, redaction and runbooks in plain files, and your own packs the
   same way. `bosun eval` runs each pack's
   scenarios through the harness and checks the outcome, the permission decisions and what the model saw.
 - **Long sessions that stay in budget.** Large tool output is cut before it enters the context, old tool
