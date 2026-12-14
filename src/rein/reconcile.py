@@ -467,8 +467,22 @@ class _Matcher:
     # The rules, in the order run() applies them.
 
     def by_reference_and_amount(self) -> None:
+        """A reference and amount found once on each side are one transaction. Found more often (a duplicate
+        payment, a reference reused month after month, two references that normalize alike), they say nothing
+        about which row is which: only rows that are each other's one counterpart within the date window are
+        paired, and the rest goes to review (reviews), never paired by their order in the file."""
         for g in self._by_key(with_amount=True).values():
-            for a, b in zip(g["left"], g["right"], strict=False):
+            lt, rt = g["left"], g["right"]
+            if len(lt) == 1 and len(rt) == 1:
+                self._take("reference+amount", lt, rt)
+                continue
+            near = lambda e, others: [  # noqa: E731
+                o
+                for o in others
+                if e.date is not None and o.date is not None and abs((e.date - o.date).days) <= self.window
+            ]
+            pairs = [(a, c[0]) for a in lt if len(c := near(a, rt)) == 1 and len(near(c[0], lt)) == 1]
+            for a, b in pairs:  # each is the other's only counterpart, so the pairs are disjoint
                 self._take("reference+amount", [a], [b])
 
     def reversals(self) -> None:
@@ -489,6 +503,8 @@ class _Matcher:
     def splits(self) -> None:
         for g in self._by_key(with_amount=False).values():
             lt, rt = g["left"], g["right"]
+            if len({e.amount for e in lt + rt}) == 1:
+                continue  # rows of one amount are no split: that is rule 1's group, which it left for review
             if lt and rt and len(lt) + len(rt) > 2 and sum(e.amount for e in lt) == sum(e.amount for e in rt):
                 self._take("split", lt, rt)
 
@@ -585,6 +601,25 @@ class _Matcher:
         for r in self.combination_reviews:  # valid only while none of its rows was matched later
             if all(e in self.free[e.side] for e in r.left + r.right):
                 add(r.kind, r.left + r.right, r.detail)
+        # One reference and amount still on both sides: rule 1 takes every group that is one row on each side when
+        # it runs, and groups only shrink after it, so this is a group it could not pair by dates.
+        for (currency, _key, amount), same in self._by_key(with_amount=True).items():
+            lt, rt = same["left"], same["right"]
+            if not (lt and rt):
+                continue
+            what = f"reference {(lt + rt)[0].reference} {format_minor(amount, self.places(currency))}" + (
+                f" {currency}" if currency else ""
+            )
+            if (
+                len(lt) == 1 and len(rt) == 1
+            ):  # what dates left of a larger group: never a partial (totals agree)
+                detail = f"{what} is also on other rows, so the files don't tell whether these two are one transaction"
+            else:
+                detail = (
+                    f"{what} on {len(lt)} left and {len(rt)} right row{'s' if len(rt) != 1 else ''}: which is which "
+                    "can't be told from the files (a duplicate posting or payment?)"
+                )
+            add("duplicate", lt + rt, detail + ": match them by hand")
         # Same amount within the window but not one to one (rule 4 took every one-to-one pair). Rows chained by
         # dates at most `window` days apart form one group.
         clustered: dict[tuple[str, int], list[Entry]] = defaultdict(list)

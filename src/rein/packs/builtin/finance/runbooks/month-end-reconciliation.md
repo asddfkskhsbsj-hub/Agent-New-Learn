@@ -14,7 +14,8 @@ triggers: reconcile, reconciliation, bank statement, ledger, mismatch, differenc
    - Rows it could not read: the result is incomplete until they are fixed at the source.
    - Needs review: `ambiguous` (more than one candidate: the user picks), `partial` (one reference,
      different totals: short payment, discount or fee), `duplicate` (the same reference and amount
-     again), `currency_mismatch`.
+     on more rows than dates can pair: a duplicate payment, or a reference used again; the user decides which
+     rows belong together), `currency_mismatch`.
    - Unmatched: timing differences (in transit at period end), charges (fees, interest), entries missing
      on one side.
 4. The tie-out per currency proves the result: left total - right total = unmatched left - unmatched right.
