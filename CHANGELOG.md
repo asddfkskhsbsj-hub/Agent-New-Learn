@@ -10,6 +10,11 @@ configuration or behavior, and each such change is listed here.
   too (`redact_credentials`, on by default). Before, only the packs turned this on. GitLab, npm, Hugging
   Face and SendGrid tokens are recognized as well.
 
+### Fixed
+- `~/.bosun` (transcripts, memory, the audit trail) is created private to you (mode 700) on Linux and macOS,
+  and one left open by an earlier version is closed at the next start. With the usual umask it was readable
+  by every user on the machine.
+
 ## 0.2.0 — 2026-12-14
 
 **Renamed from rein to Bosun.** The command is `bosun`, the package `bosun-agent`. On first start, `~/.rein`
