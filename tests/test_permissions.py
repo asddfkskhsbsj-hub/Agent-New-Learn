@@ -8,10 +8,10 @@ from typing import Any
 
 import pytest
 
-from rein.config import Settings, load_settings
-from rein.core.permissions import Decision, PermissionCheck, PermissionEngine, Rule, _path_matches
-from rein.tools.base import Tool
-from rein.tools.fs import (
+from bosun.config import Settings, load_settings
+from bosun.core.permissions import Decision, PermissionCheck, PermissionEngine, Rule, _path_matches
+from bosun.tools.base import Tool
+from bosun.tools.fs import (
     EditFile,
     Glob,
     GlobInput,
@@ -19,7 +19,7 @@ from rein.tools.fs import (
     WriteFile,
     WriteFileInput,
 )
-from rein.tools.shell import Bash
+from bosun.tools.shell import Bash
 
 from .conftest import (
     tool_ctx,
@@ -113,7 +113,7 @@ def test_reads_outside_workspace_and_secrets_ask(tmp_path):
 def test_grants_persist_and_mode_grant(tmp_path):
     eng = PermissionEngine(Settings(), tmp_path, persist=True)
     eng.grant("bash(make test:*)")
-    data = json.loads((tmp_path / ".rein" / "permissions.local.json").read_text())
+    data = json.loads((tmp_path / ".bosun" / "permissions.local.json").read_text())
     assert data == {"allow": ["bash(make test:*)"]}
     assert "bash(make test:*)" in load_settings(tmp_path).permissions.allow
     seen = []
@@ -128,7 +128,7 @@ def test_invalid_rule_rejected():
 
 
 @pytest.mark.parametrize(
-    "path", [".git/config", ".rein/config.toml", ".rein/permissions.local.json", ".mcp.json"]
+    "path", [".git/config", ".bosun/config.toml", ".bosun/permissions.local.json", ".mcp.json"]
 )
 async def test_accept_edits_still_asks_for_config_that_can_run_code(tmp_path: Path, path: str) -> None:
     ctx = tool_ctx(tmp_path, mode="accept-edits")

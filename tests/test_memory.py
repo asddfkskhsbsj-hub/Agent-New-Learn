@@ -8,11 +8,11 @@ from typing import Any
 
 import pytest
 
-from rein.core.messages import user_message
-from rein.llm.fake import FakeProvider, text
-from rein.memory.store import MemoryStore
-from rein.rag.embeddings import HashEmbedder
-from rein.storage.db import Database
+from bosun.core.messages import user_message
+from bosun.llm.fake import FakeProvider, text
+from bosun.memory.store import MemoryStore
+from bosun.rag.embeddings import HashEmbedder
+from bosun.storage.db import Database
 
 
 @pytest.fixture
@@ -84,7 +84,7 @@ async def test_secrets_are_refused_on_every_write(db, content: str) -> None:
 
 @pytest.mark.parametrize("content", SECRETS)
 def test_masked_text_holds_no_secret_and_keeps_its_prose(content: str) -> None:
-    from rein.memory.guard import MASK, SecretGuard
+    from bosun.memory.guard import MASK, SecretGuard
 
     guard = SecretGuard()
     masked = guard.mask(f"Before. {content}, after.")
@@ -95,7 +95,7 @@ def test_masked_text_holds_no_secret_and_keeps_its_prose(content: str) -> None:
 def test_the_secret_check_is_linear() -> None:
     import time
 
-    from rein.memory.guard import SecretGuard
+    from bosun.memory.guard import SecretGuard
 
     guard = SecretGuard(lambda: {"abcdefgh12345"})
     for sample in ("token " * 50_000, "aB3" * 100_000, "pass is " * 40_000, "密码" * 100_000, "x=" * 150_000):
@@ -111,8 +111,8 @@ async def test_ordinary_facts_are_kept(db, content: str) -> None:
     assert [m.content for m in mem.list()] == [content]
 
 
-async def test_the_values_rein_holds_are_refused_in_any_form(db) -> None:
-    from rein.memory.guard import SecretGuard
+async def test_the_values_bosun_holds_are_refused_in_any_form(db) -> None:
+    from bosun.memory.guard import SecretGuard
 
     mem = MemoryStore(db, "/p", guard=SecretGuard(lambda: {"plainlowercasevalue", "true"}))
     with pytest.raises(ValueError, match="secret"):
@@ -262,7 +262,7 @@ ADD = {"op": "add", "id": None, "content": "x", "kind": "fact", "scope": "projec
 
 
 def test_memory_operations_tolerate_code_fences() -> None:
-    from rein.memory.store import _operations
+    from bosun.memory.store import _operations
 
     assert _operations(f"```json\n{json.dumps({'operations': [ADD]})}\n```") == [ADD]
     assert _operations('{"operations": []}') == []  # (a review that found nothing to keep)
@@ -284,7 +284,7 @@ def test_memory_operations_tolerate_code_fences() -> None:
     ],
 )
 async def test_an_answer_not_shaped_like_the_schema_is_unusable(db, answer: dict[str, Any]) -> None:
-    from rein.memory.store import ExtractionError
+    from bosun.memory.store import ExtractionError
 
     mem = MemoryStore(db, "/p")
     convo = [{"role": "user", "content": [{"type": "text", "text": "Please remember my preferences. " * 8}]}]
@@ -360,7 +360,7 @@ async def test_chinese_memories_are_recalled_and_merged(db) -> None:
 
 
 async def test_memories_stored_before_cjk_support_become_searchable(tmp_path) -> None:
-    from rein.storage.db import MIGRATIONS
+    from bosun.storage.db import MIGRATIONS
 
     old = Database(tmp_path / "state.db", migrations=MIGRATIONS[:3])  # the store as earlier versions left it
     old.execute(
@@ -444,7 +444,7 @@ async def test_a_refused_update_never_reaches_the_embedding_service(db) -> None:
 
 
 async def test_an_unusable_extractor_answer_keeps_the_turns_for_a_retry(db) -> None:
-    from rein.memory.store import ExtractionError
+    from bosun.memory.store import ExtractionError
 
     mem = MemoryStore(db, "/p")
     convo = [{"role": "user", "content": [{"type": "text", "text": "Please remember my preferences. " * 8}]}]
@@ -453,8 +453,8 @@ async def test_an_unusable_extractor_answer_keeps_the_turns_for_a_retry(db) -> N
 
 
 async def test_turns_are_retried_after_unusable_answers_then_skipped(make_runtime: Any) -> None:
-    from rein.memory.store import ExtractionError
-    from rein.runtime import MAX_BAD_EXTRACTIONS
+    from bosun.memory.store import ExtractionError
+    from bosun.runtime import MAX_BAD_EXTRACTIONS
 
     rt = await make_runtime([])
     if rt.services.memory is None:
@@ -477,7 +477,7 @@ async def test_turns_are_retried_after_unusable_answers_then_skipped(make_runtim
 
 
 def _healthcare_redact(text: str) -> str:
-    from rein.redact import Redactor
+    from bosun.redact import Redactor
 
     from .conftest import builtin_packs
 
@@ -525,7 +525,7 @@ async def test_the_extractor_stores_a_patient_neither_user_wide_nor_named(db) ->
 
 
 async def test_a_patient_from_a_healthcare_project_never_reaches_another_project(tmp_path) -> None:
-    from rein.runtime import Runtime
+    from bosun.runtime import Runtime
 
     clinic, other = tmp_path / "clinic", tmp_path / "other"
     for d in (clinic, other):
@@ -551,7 +551,7 @@ async def test_a_patient_from_a_healthcare_project_never_reaches_another_project
 
 
 async def test_user_wide_memories_from_earlier_versions_fail_closed(tmp_path) -> None:
-    from rein.storage.db import MIGRATIONS
+    from bosun.storage.db import MIGRATIONS
 
     path = tmp_path / "state.db"
     old = Database(path, MIGRATIONS[:4])  # the schema before memories knew about local-only packs

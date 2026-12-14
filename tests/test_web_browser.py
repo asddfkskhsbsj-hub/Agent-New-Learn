@@ -1,9 +1,9 @@
-"""rein web in a real browser: connecting, approvals, a dropped stream, paged replay, streaming, and the
+"""bosun web in a real browser: connecting, approvals, a dropped stream, paged replay, streaming, and the
 workbench around the chat (views, the activity panel, settings, the slash palette, projects).
 
 Chromium drives the page through Playwright while the server runs on its own event-loop thread with a
-scripted model. These run when REIN_BROWSER_TESTS=1 (CI's browser job): `pip install -e ".[dev,browser]"`,
-then `python -m playwright install chromium`, or point REIN_CHROMIUM at a Chromium binary.
+scripted model. These run when BOSUN_BROWSER_TESTS=1 (CI's browser job): `pip install -e ".[dev,browser]"`,
+then `python -m playwright install chromium`, or point BOSUN_CHROMIUM at a Chromium binary.
 """
 
 from __future__ import annotations
@@ -18,20 +18,20 @@ from typing import Any
 
 import pytest
 
-from rein.llm.fake import FakeProvider, text, tool
-from rein.runtime import Runtime
-from rein.web.controller import WebController
-from rein.web.server import WebServer
-from rein.web.workbench import Workbench
+from bosun.llm.fake import FakeProvider, text, tool
+from bosun.runtime import Runtime
+from bosun.web.controller import WebController
+from bosun.web.server import WebServer
+from bosun.web.workbench import Workbench
 
 pytestmark = pytest.mark.skipif(
-    os.environ.get("REIN_BROWSER_TESTS") != "1", reason="browser tests run with REIN_BROWSER_TESTS=1"
+    os.environ.get("BOSUN_BROWSER_TESTS") != "1", reason="browser tests run with BOSUN_BROWSER_TESTS=1"
 )
 TIMEOUT_MS = 15_000
 
 
 class Served:
-    """rein web on a thread of its own, so the test's synchronous browser calls can wait on it."""
+    """bosun web on a thread of its own, so the test's synchronous browser calls can wait on it."""
 
     def __init__(
         self,
@@ -61,7 +61,7 @@ class Served:
             started.set()
             self.loop.run_forever()
 
-        self.thread = threading.Thread(target=run, daemon=True, name="rein-web-test")
+        self.thread = threading.Thread(target=run, daemon=True, name="bosun-web-test")
         self.thread.start()
         assert started.wait(30), "server did not start"
         if self.error:
@@ -87,7 +87,7 @@ class Served:
                 )
         self.ctl = WebController(self.rt, session)
         self.bench: Workbench | None = None
-        if self.opts["projects"]:  # several folders, as `rein web` serves them
+        if self.opts["projects"]:  # several folders, as `bosun web` serves them
 
             async def factory(path: Path, pack: str | None = None) -> Runtime:
                 over = {"pack": pack} if pack else None
@@ -126,7 +126,7 @@ def browser() -> Iterator[Any]:
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as p:
-        b = p.chromium.launch(executable_path=os.environ.get("REIN_CHROMIUM") or None)
+        b = p.chromium.launch(executable_path=os.environ.get("BOSUN_CHROMIUM") or None)
         yield b
         b.close()
 
@@ -287,7 +287,7 @@ def test_a_huge_open_code_block_costs_what_arrives(page: Any, serve: Any) -> Non
     ms = page.evaluate(
         """() => {
           const host = document.createElement('div');
-          const p = new window.reinMarkdown.Prose(host, () => {});
+          const p = new window.bosunMarkdown.Prose(host, () => {});
           const line = 'value = compute(index, total)  # 40 characters of code\\n';
           const t0 = performance.now();
           p.append('```python\\n');
@@ -601,9 +601,9 @@ def test_a_checks_result_shows_every_failure_and_the_output(page: Any, serve: An
 
 
 def test_a_listed_server_still_gets_the_redaction_caveat(
-    page: Any, serve: Any, project: Path, rein_home: Path
+    page: Any, serve: Any, project: Path, bosun_home: Path
 ) -> None:
-    (rein_home / "config.toml").write_text(
+    (bosun_home / "config.toml").write_text(
         '[providers.lab]\nbase_url = "http://10.0.4.2:8000/v1"\n\n[packs.healthcare]\nlocal_hosts = ["10.0.4.2"]\n'
     )
     (project / "note.txt").write_text("Patient: Jane Doe\nAdmitted 2026-11-02 with asthma.\n")
@@ -619,7 +619,7 @@ def test_a_listed_server_still_gets_the_redaction_caveat(
     assert "warn" in (note.get_attribute("class") or "")
 
 
-def test_settings_save_instructions_memory_and_mode(page: Any, serve: Any, rein_home: Path) -> None:
+def test_settings_save_instructions_memory_and_mode(page: Any, serve: Any, bosun_home: Path) -> None:
     s = serve([])
     page.goto(s.url)
     page.wait_for_selector("#model-btn span")
@@ -631,7 +631,7 @@ def test_settings_save_instructions_memory_and_mode(page: Any, serve: Any, rein_
     page.fill("dialog#settings textarea", "Answer in British English.")
     page.click('dialog#settings button:has-text("Save")')
     page.wait_for_selector("#toast:has-text('Saved')")
-    assert (rein_home / "AGENTS.md").read_text().strip() == "Answer in British English."
+    assert (bosun_home / "AGENTS.md").read_text().strip() == "Answer in British English."
     page.click('#settings-nav button:has-text("Memory")')
     page.fill('dialog#settings input[aria-label="New memory"]', "The staging database is db-stg-2.")
     page.click('dialog#settings button:has-text("Remember")')
@@ -655,7 +655,7 @@ def test_slash_palette_filters_and_inserts(page: Any, serve: Any) -> None:
     page.fill("#input", "/")
     page.wait_for_selector("#slash:not([hidden])")
     names = page.locator("#slash .slash-name").all_inner_texts()
-    assert "/compact" in names and "/triage" in names  # rein's own and the pack's
+    assert "/compact" in names and "/triage" in names  # bosun's own and the pack's
     page.fill("#input", "/mode")
     page.wait_for_function(
         "() => document.querySelector('#slash .slash-item.on .slash-name')?.textContent === '/mode'"

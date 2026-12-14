@@ -12,14 +12,14 @@ from typing import Any
 
 import pytest
 
-from rein.config import RagConfig, Settings
-from rein.core.permissions import PermissionEngine
-from rein.core.session import Session
-from rein.rag.chunking import chunk_document
-from rein.rag.embeddings import HashEmbedder
-from rein.rag.knowledge import KnowledgeBase
-from rein.tools.base import FileTracker, Services, ToolContext
-from rein.tools.knowledge import KnowledgeSearch, KnowledgeSearchInput
+from bosun.config import RagConfig, Settings
+from bosun.core.permissions import PermissionEngine
+from bosun.core.session import Session
+from bosun.rag.chunking import chunk_document
+from bosun.rag.embeddings import HashEmbedder
+from bosun.rag.knowledge import KnowledgeBase
+from bosun.tools.base import FileTracker, Services, ToolContext
+from bosun.tools.knowledge import KnowledgeSearch, KnowledgeSearchInput
 
 from .conftest import POSIX
 
@@ -216,7 +216,7 @@ def _fifo_watchdog(fifo: Path, after: float = 2.0) -> Any:
 
 @POSIX
 def test_a_fifo_named_pdf_doesnt_block_the_indexer(tmp_path: Path) -> None:
-    from rein.rag.knowledge import _read_text
+    from bosun.rag.knowledge import _read_text
 
     fifo = tmp_path / "manual.pdf"
     os.mkfifo(fifo)
@@ -225,8 +225,8 @@ def test_a_fifo_named_pdf_doesnt_block_the_indexer(tmp_path: Path) -> None:
 
 
 async def test_rag_skips_paths_outside_the_project(project: Path, tmp_path: Path) -> None:
-    from rein.config import RagConfig
-    from rein.rag.knowledge import KnowledgeBase
+    from bosun.config import RagConfig
+    from bosun.rag.knowledge import KnowledgeBase
 
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -293,7 +293,7 @@ def _rerank_api(answer: dict[str, Any], seen: list[Any]) -> Any:
 async def test_the_reranker_sends_the_candidates_and_reads_either_answer_shape(
     answer: dict[str, Any],
 ) -> None:
-    from rein.rag.rerank import HttpReranker
+    from bosun.rag.rerank import HttpReranker
 
     seen: list[Any] = []
     rr = HttpReranker(
@@ -317,7 +317,7 @@ async def test_the_reranker_sends_the_candidates_and_reads_either_answer_shape(
 
 
 def test_a_reranker_is_made_only_when_configured_and_usable() -> None:
-    from rein.rag.rerank import make_reranker
+    from bosun.rag.rerank import make_reranker
 
     keys = {"VOYAGE_API_KEY": "v-123"}.get
     assert make_reranker(RagConfig(), keys) is None  # off by default
@@ -386,7 +386,7 @@ def _clustered(n: int, d: int, seed: int = 0) -> Any:
 def test_exact_search_returns_the_nearest_best_first() -> None:
     import numpy as np
 
-    from rein.rag.vectors import ExactIndex
+    from bosun.rag.vectors import ExactIndex
 
     x = _clustered(500, 32)
     ids = np.arange(1000, 1500)
@@ -399,7 +399,7 @@ def test_the_ann_index_finds_what_exact_search_finds() -> None:
     pytest.importorskip("usearch")
     import numpy as np
 
-    from rein.rag.vectors import AnnIndex, ExactIndex
+    from bosun.rag.vectors import AnnIndex, ExactIndex
 
     x = _clustered(3000, 64)
     ids = np.arange(3000)
@@ -422,7 +422,7 @@ async def test_the_knowledge_base_searches_the_same_with_an_ann_index_and_saves_
     kb_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pytest.importorskip("usearch")
-    from rein.rag import vectors
+    from bosun.rag import vectors
 
     queries = ["how are retries handled", "dead letter queue", "tax provider timeout"]
     exact = KnowledgeBase(kb_root, RagConfig(paths=["docs"]), HashEmbedder(), db_path=kb_root / "kb.db")
@@ -449,11 +449,11 @@ async def test_the_knowledge_base_searches_the_same_with_an_ann_index_and_saves_
     again.close()
 
 
-async def test_an_index_file_rein_did_not_write_is_never_loaded(
+async def test_an_index_file_bosun_did_not_write_is_never_loaded(
     kb_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pytest.importorskip("usearch")
-    from rein.rag import vectors
+    from bosun.rag import vectors
 
     cfg = RagConfig(paths=["docs"], vector_index="ann")
     kb = KnowledgeBase(kb_root, cfg, HashEmbedder(), db_path=kb_root / "kb.db")
@@ -479,7 +479,7 @@ async def test_an_index_file_rein_did_not_write_is_never_loaded(
 async def test_without_usearch_an_ann_index_falls_back_to_exact_search(
     kb_root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    from rein.rag import knowledge, vectors
+    from bosun.rag import knowledge, vectors
 
     monkeypatch.setattr(knowledge, "ann_available", lambda: False)
     kb = KnowledgeBase(
@@ -505,7 +505,7 @@ async def test_a_path_filter_finds_its_passages_however_many_outrank_them_elsewh
 
 
 async def test_text_sent_to_embedding_and_reranking_services_carries_no_credentials(tmp_path: Path) -> None:
-    from rein.redact import Redactor
+    from bosun.redact import Redactor
 
     class Recorder(HashEmbedder):
         def __init__(self) -> None:
@@ -543,8 +543,8 @@ async def test_text_sent_to_embedding_and_reranking_services_carries_no_credenti
 
 @pytest.mark.parametrize("pack", ["finance", "data"])
 async def test_contextual_retrieval_sends_only_what_the_pack_lets_through(project: Path, pack: str) -> None:
-    from rein.llm.fake import FakeProvider, text
-    from rein.runtime import Runtime
+    from bosun.llm.fake import FakeProvider, text
+    from bosun.runtime import Runtime
 
     (project / "docs").mkdir()
     (project / "docs" / "accounts.md").write_text(

@@ -1,4 +1,4 @@
-"""Spend ceilings (rein.spend): what counts, when a turn stops, and where they can be set."""
+"""Spend ceilings (bosun.spend): what counts, when a turn stops, and where they can be set."""
 
 from __future__ import annotations
 
@@ -11,12 +11,12 @@ from typing import Any
 import pytest
 from rich.console import Console
 
-from rein.config import ConfigError, Settings, load_settings
-from rein.core.events import Notice, TurnEnded
-from rein.llm.base import ModelRequest, ProviderError, StreamEvent, TokenUsage
-from rein.llm.fake import FakeProvider
-from rein.spend import SpendCeiling
-from rein.storage.db import Database
+from bosun.config import ConfigError, Settings, load_settings
+from bosun.core.events import Notice, TurnEnded
+from bosun.llm.base import ModelRequest, ProviderError, StreamEvent, TokenUsage
+from bosun.llm.fake import FakeProvider
+from bosun.spend import SpendCeiling
+from bosun.storage.db import Database
 
 from .conftest import collect, write_config
 
@@ -56,10 +56,10 @@ def _log(rt: Any, session_id: str, cost: float, ts: float | None = None) -> None
 # ------------------------------------------------------------------------------------------ configuration
 
 
-def test_a_project_may_lower_a_ceiling_but_not_raise_it(tmp_path: Path, rein_home: Path) -> None:
+def test_a_project_may_lower_a_ceiling_but_not_raise_it(tmp_path: Path, bosun_home: Path) -> None:
     root = tmp_path / "p"
     root.mkdir()
-    (rein_home / "config.toml").write_text("[spend]\nsession_usd = 5\ndaily_usd = 20\n")
+    (bosun_home / "config.toml").write_text("[spend]\nsession_usd = 5\ndaily_usd = 20\n")
     write_config(root, "[spend]\nsession_usd = 50\ndaily_usd = 2\nmonthly_usd = 100\n")
     s = load_settings(root)
     assert (s.spend.session_usd, s.spend.daily_usd, s.spend.monthly_usd) == (5, 2, 100)
@@ -70,7 +70,7 @@ def test_a_project_may_lower_a_ceiling_but_not_raise_it(tmp_path: Path, rein_hom
 
 
 def test_cli_max_cost_sets_the_session_ceiling() -> None:
-    from rein.cli import _overrides, _parser
+    from bosun.cli import _overrides, _parser
 
     assert _overrides(_parser().parse_args(["--max-cost", "2.5"]))["spend"] == {"session_usd": 2.5}
 
@@ -185,11 +185,11 @@ async def test_a_new_session_starts_fresh_but_the_day_is_shared(make_runtime: An
     assert next(e for e in events if isinstance(e, TurnEnded)).stop_reason == "spend_limit"
 
 
-async def test_the_router_refuses_background_requests_past_the_day(project: Path, rein_home: Path) -> None:
-    from rein.llm.router import ProviderRouter
-    from rein.runtime import Runtime
+async def test_the_router_refuses_background_requests_past_the_day(project: Path, bosun_home: Path) -> None:
+    from bosun.llm.router import ProviderRouter
+    from bosun.runtime import Runtime
 
-    (rein_home / "config.toml").write_text("[spend]\ndaily_usd = 1\n")
+    (bosun_home / "config.toml").write_text("[spend]\ndaily_usd = 1\n")
     rt = await Runtime.create(cwd=project, persist=False, start_mcp=False)  # the real router
     try:
         assert isinstance(rt.provider, ProviderRouter) and rt.provider.guard is not None
@@ -213,7 +213,7 @@ async def test_an_unpriced_model_is_called_out(make_runtime: Any) -> None:
 
 
 async def test_spend_command_shows_and_sets_ceilings(make_runtime: Any) -> None:
-    from rein.ui.commands import cmd_spend
+    from bosun.ui.commands import cmd_spend
 
     rt = await make_runtime(overrides={"spend": {"session_usd": 2}})
     session = rt.new_session()
@@ -231,7 +231,7 @@ async def test_spend_command_shows_and_sets_ceilings(make_runtime: Any) -> None:
 
 
 async def test_web_usage_reports_the_ceilings(make_runtime: Any) -> None:
-    from rein.web import panels
+    from bosun.web import panels
 
     rt = await make_runtime(overrides={"spend": {"monthly_usd": 40}})
     session = rt.new_session()

@@ -1,4 +1,4 @@
-"""The reconciliation engine (rein.reconcile) and the reconcile tool (rein.tools.reconcile)."""
+"""The reconciliation engine (bosun.reconcile) and the reconcile tool (bosun.tools.reconcile)."""
 
 from __future__ import annotations
 
@@ -12,11 +12,11 @@ from typing import Any
 
 import pytest
 
-from rein import reconcile as engine
-from rein.config import Settings
-from rein.core.permissions import Decision, PermissionEngine
-from rein.redact import Redactor
-from rein.tools.reconcile import Reconcile, ReconcileInput
+from bosun import reconcile as engine
+from bosun.config import Settings
+from bosun.core.permissions import Decision, PermissionEngine
+from bosun.redact import Redactor
+from bosun.tools.reconcile import Reconcile, ReconcileInput
 
 from .conftest import tool_ctx
 
@@ -392,9 +392,9 @@ async def test_the_tool_reports_saves_and_displays_the_result(tmp_path: Path) ->
     assert "duplicate: left rows 2, 3, right rows 2" in res.content and "[charge]" in res.content
     assert res.summary == "differences: 5 matched, 11 unmatched, 4 to review"
     assert "it doesn't check account balances" in res.content  # a tie-out of rows, not a balance control
-    (saved,) = (root / ".rein" / "reconciliations").glob("*-bank-vs-ledger.json")
+    (saved,) = (root / ".bosun" / "reconciliations").glob("*-bank-vs-ledger.json")
     report = json.loads(saved.read_text(encoding="utf-8"))
-    assert report["schema"] == "rein.reconciliation/1"
+    assert report["schema"] == "bosun.reconciliation/1"
     assert report["sources"]["right"]["columns"]["date"] == "posted"
     assert report["counts"]["matched_groups"] == 5
     assert res.display is not None and res.display["kind"] == "reconciliation"
@@ -408,7 +408,7 @@ async def test_the_saved_report_is_redacted(tmp_path: Path) -> None:
     root = _project(tmp_path, {"bank.csv": bank, "ledger.csv": "date,reference,amount\n2026-11-02,B,6.00"})
     ctx = tool_ctx(root, redactor=Redactor(["card"]))
     res = await Reconcile().run(ReconcileInput(left="bank.csv", right="ledger.csv"), ctx)
-    (saved,) = (root / ".rein" / "reconciliations").glob("*.json")
+    (saved,) = (root / ".bosun" / "reconciliations").glob("*.json")
     text = saved.read_text(encoding="utf-8")
     assert "4111" not in text and "[redacted:card]" in text
     assert not res.is_error
@@ -448,7 +448,7 @@ def test_reading_the_files_follows_read_file_rules(tmp_path: Path) -> None:
 
     inside = ReconcileInput(left="bank.csv", right="ledger.csv")
     assert decide(inside) is Decision.ALLOW
-    assert decide(inside, mode="plan") is Decision.ALLOW  # it changes nothing outside .rein/
+    assert decide(inside, mode="plan") is Decision.ALLOW  # it changes nothing outside .bosun/
     assert decide(inside, deny=["read_file(ledger.csv)"]) is Decision.DENY
     assert decide(ReconcileInput(left="bank.csv", right=str(outside))) is Decision.ASK
     assert (
@@ -465,7 +465,7 @@ async def test_rows_cite_the_first_line_of_their_record(tmp_path: Path) -> None:
     )
     root = _project(tmp_path, {"bank.csv": bank, "ledger.csv": "date,reference,amount\n2026-11-02,A,5.00"})
     await Reconcile().run(ReconcileInput(left="bank.csv", right="ledger.csv"), tool_ctx(root))
-    (saved,) = (root / ".rein" / "reconciliations").glob("*.json")
+    (saved,) = (root / ".bosun" / "reconciliations").glob("*.json")
     report = json.loads(saved.read_text(encoding="utf-8"))
     assert [e["row"] for e in report["unmatched"]] == [4]  # B starts on line 4; A spans lines 2 and 3
     assert report["matches"][0]["left"][0]["row"] == 2
@@ -487,7 +487,7 @@ async def test_a_delimiter_the_header_hides_can_be_named(tmp_path: Path) -> None
 async def test_a_report_that_cannot_be_saved_still_gives_the_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import rein.tools.reconcile as tool
+    import bosun.tools.reconcile as tool
 
     def full(*_: Any) -> Path:
         raise OSError(28, "No space left on device")
@@ -551,7 +551,7 @@ def test_a_match_by_hand_must_balance_in_one_currency(left: Any, right: Any, pro
 
 
 async def test_a_decision_is_recorded_applied_and_applied_again(tmp_path: Path) -> None:
-    from rein.tools.reconcile import load_decisions, resolve
+    from bosun.tools.reconcile import load_decisions, resolve
 
     bank = "date,reference,amount\n2026-11-20,CHQ 1,40.00\n2026-11-21,CHQ 2,40.00\n"
     ledger = "date,reference,amount\n2026-11-20,INV-6001,40.00\n"
@@ -559,7 +559,7 @@ async def test_a_decision_is_recorded_applied_and_applied_again(tmp_path: Path) 
     tool = Reconcile()
     args = ReconcileInput(left="bank.csv", right="ledger.csv")
     await tool.run(args, tool_ctx(root))
-    (path,) = (root / ".rein" / "reconciliations").glob("*.json")
+    (path,) = (root / ".bosun" / "reconciliations").glob("*.json")
     rel = path.relative_to(root).as_posix()
     report = json.loads(path.read_text())
     assert report["review"][0]["kind"] == "ambiguous"
@@ -602,9 +602,11 @@ async def test_a_decision_is_recorded_applied_and_applied_again(tmp_path: Path) 
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
-@pytest.mark.parametrize("link", [".rein", ".rein/reconciliations", ".rein/reconciliations/decisions.jsonl"])
+@pytest.mark.parametrize(
+    "link", [".bosun", ".bosun/reconciliations", ".bosun/reconciliations/decisions.jsonl"]
+)
 async def test_reconciliation_never_writes_through_a_link(tmp_path: Path, link: str) -> None:
-    from rein.tools.reconcile import resolve
+    from bosun.tools.reconcile import resolve
 
     bank = "date,reference,amount\n2026-11-20,CHQ 1,40.00\n2026-11-21,CHQ 2,40.00\n"
     root = _project(
@@ -613,9 +615,9 @@ async def test_reconciliation_never_writes_through_a_link(tmp_path: Path, link: 
     args = ReconcileInput(left="bank.csv", right="ledger.csv")
     outside = tmp_path / "outside"
     outside.mkdir()
-    if link == ".rein/reconciliations/decisions.jsonl":
+    if link == ".bosun/reconciliations/decisions.jsonl":
         await Reconcile().run(args, tool_ctx(root))  # a real report first, then the link next to it
-        (path,) = (root / ".rein" / "reconciliations").glob("*.json")
+        (path,) = (root / ".bosun" / "reconciliations").glob("*.json")
         report = json.loads(path.read_text())
         rows = {e["reference"]: e["key"] for e in report["unmatched"]}
         target = outside / "decisions.jsonl"
@@ -633,7 +635,7 @@ async def test_reconciliation_never_writes_through_a_link(tmp_path: Path, link: 
 
 
 async def test_a_match_by_hand_can_be_undone_and_stays_undone(tmp_path: Path) -> None:
-    from rein.tools.reconcile import load_decisions, resolve, revoke
+    from bosun.tools.reconcile import load_decisions, resolve, revoke
 
     bank = "date,reference,amount\n2026-11-20,CHQ 1,40.00\n2026-11-21,CHQ 2,40.00\n"
     root = _project(
@@ -641,7 +643,7 @@ async def test_a_match_by_hand_can_be_undone_and_stays_undone(tmp_path: Path) ->
     )
     args = ReconcileInput(left="bank.csv", right="ledger.csv")
     await Reconcile().run(args, tool_ctx(root))
-    (path,) = (root / ".rein" / "reconciliations").glob("*.json")
+    (path,) = (root / ".bosun" / "reconciliations").glob("*.json")
     rel = path.relative_to(root).as_posix()
     rows = {e["reference"]: e["key"] for e in json.loads(path.read_text())["unmatched"]}
     _, record = resolve(root, rel, [rows["CHQ 1"]], [rows["INV-1"]], "cheque 1 paid it")
@@ -658,13 +660,13 @@ async def test_a_match_by_hand_can_be_undone_and_stays_undone(tmp_path: Path) ->
 
 
 async def test_every_row_of_a_long_list_is_reachable_a_page_at_a_time(tmp_path: Path) -> None:
-    from rein.tools.reconcile import PAGE_MAX, page, saved_display
+    from bosun.tools.reconcile import PAGE_MAX, page, saved_display
 
     n = 25_000  # beyond any one response, well within the 200,000-row input limit
     bank = "date,reference,amount\n" + "".join(f"2026-11-01,B{i},{i}.00\n" for i in range(1, n + 1))
     root = _project(tmp_path, {"bank.csv": bank, "ledger.csv": "date,reference,amount\n2026-11-01,X,0.50\n"})
     await Reconcile().run(ReconcileInput(left="bank.csv", right="ledger.csv"), tool_ctx(root))
-    (path,) = (root / ".rein" / "reconciliations").glob("*.json")
+    (path,) = (root / ".bosun" / "reconciliations").glob("*.json")
     rel = path.relative_to(root).as_posix()
     capped = saved_display(root, rel)
     assert (
@@ -683,7 +685,7 @@ async def test_every_row_of_a_long_list_is_reachable_a_page_at_a_time(tmp_path: 
 
 
 def test_a_saved_report_is_plain_json_with_a_row_a_line() -> None:
-    from rein.tools import reconcile as tool
+    from bosun.tools import reconcile as tool
 
     rows = [
         {
@@ -720,13 +722,13 @@ def test_a_saved_report_is_plain_json_with_a_row_a_line() -> None:
 async def test_a_page_or_a_view_never_parses_the_whole_report(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from rein.tools import reconcile as tool
+    from bosun.tools import reconcile as tool
 
     n = 25_000
     bank = "date,reference,amount\n" + "".join(f"2026-11-01,B{i},{i}.00\n" for i in range(1, n + 1))
     root = _project(tmp_path, {"bank.csv": bank, "ledger.csv": "date,reference,amount\n2026-11-01,X,0.50\n"})
     await Reconcile().run(ReconcileInput(left="bank.csv", right="ledger.csv"), tool_ctx(root))
-    (path,) = (root / ".rein" / "reconciliations").glob("*.json")
+    (path,) = (root / ".bosun" / "reconciliations").glob("*.json")
     rel = path.relative_to(root).as_posix()
     assert path.stat().st_size > 2_000_000
     parsed: list[int] = []
@@ -742,7 +744,7 @@ async def test_a_page_or_a_view_never_parses_the_whole_report(
 
 
 async def test_a_page_follows_the_report_after_a_match_by_hand(tmp_path: Path) -> None:
-    from rein.tools.reconcile import _indexes, page, resolve, revoke
+    from bosun.tools.reconcile import _indexes, page, resolve, revoke
 
     root = _project(
         tmp_path,
@@ -752,7 +754,7 @@ async def test_a_page_follows_the_report_after_a_match_by_hand(tmp_path: Path) -
         },
     )
     await Reconcile().run(ReconcileInput(left="bank.csv", right="ledger.csv"), tool_ctx(root))
-    (path,) = (root / ".rein" / "reconciliations").glob("*.json")
+    (path,) = (root / ".bosun" / "reconciliations").glob("*.json")
     rel = path.relative_to(root).as_posix()
     before = page(root, rel, "unmatched", 0)
     assert before is not None and before["total"] == 3 and path in _indexes  # indexed once, kept
@@ -770,14 +772,14 @@ async def test_a_page_follows_the_report_after_a_match_by_hand(tmp_path: Path) -
 async def test_a_report_in_another_layout_is_still_read_when_small(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from rein.tools import reconcile as tool
+    from bosun.tools import reconcile as tool
 
     root = _project(
         tmp_path,
         {"bank.csv": "date,reference,amount\n2026-11-01,B1,1.00\n", "ledger.csv": "date,reference,amount\n"},
     )
     await Reconcile().run(ReconcileInput(left="bank.csv", right="ledger.csv"), tool_ctx(root))
-    (path,) = (root / ".rein" / "reconciliations").glob("*.json")
+    (path,) = (root / ".bosun" / "reconciliations").glob("*.json")
     rel = path.relative_to(root).as_posix()
     path.write_text(
         json.dumps(json.loads(path.read_text()), indent=1)

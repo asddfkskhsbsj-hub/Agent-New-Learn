@@ -1,6 +1,6 @@
 """Example PreToolUse hook: block shell commands that touch protected paths or production.
 
-Register it in .rein/config.toml:
+Register it in .bosun/config.toml:
 
     [[hooks]]
     event = "PreToolUse"

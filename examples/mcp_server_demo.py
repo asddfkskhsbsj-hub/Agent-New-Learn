@@ -1,4 +1,4 @@
-"""A tiny MCP server for trying rein's MCP integration (and for its tests).
+"""A tiny MCP server for trying bosun's MCP integration (and for its tests).
 
 Register it in .mcp.json at your project root:
 

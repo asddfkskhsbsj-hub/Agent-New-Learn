@@ -1,4 +1,4 @@
-"""Regular expressions from outside rein: refused by structure, measured in a worker, killed at a deadline."""
+"""Regular expressions from outside bosun: refused by structure, measured in a worker, killed at a deadline."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import pytest
 def test_unsafe_structures_are_refused_without_matching(pattern: str) -> None:
     import time
 
-    from rein.regexsafe import check
+    from bosun.regexsafe import check
 
     t0 = time.perf_counter()
     with pytest.raises(ValueError, match="unsafe regular expression"):
@@ -26,7 +26,7 @@ def test_unsafe_structures_are_refused_without_matching(pattern: str) -> None:
 def test_slow_patterns_are_measured_in_a_worker_and_refused() -> None:
     import time
 
-    from rein.regexsafe import validate
+    from bosun.regexsafe import validate
 
     t0 = time.perf_counter()
     verdicts = validate([r"\w+\w+x", r"\d+\d+z", r"MID-(?P<v>[0-9]{8})"])
@@ -38,7 +38,7 @@ def test_slow_patterns_are_measured_in_a_worker_and_refused() -> None:
 def test_a_worker_past_its_deadline_is_killed() -> None:
     import time
 
-    from rein.regexsafe import run_sync
+    from bosun.regexsafe import run_sync
 
     t0 = time.perf_counter()
     assert run_sync(time.sleep, (60,), 1.0) == ("timeout", None)
@@ -48,7 +48,7 @@ def test_a_worker_past_its_deadline_is_killed() -> None:
 async def test_an_async_worker_is_killed_at_its_deadline_or_on_interrupt_and_the_loop_stays_free() -> None:
     import time
 
-    from rein.regexsafe import run_async
+    from bosun.regexsafe import run_async
 
     ticks = 0
 
@@ -87,7 +87,7 @@ def test_a_run_the_machine_interrupts_does_not_refuse_a_linear_pattern(
     import re
     import time
 
-    from rein import regexsafe
+    from bosun import regexsafe
 
     class Stalling:  # the pattern, with `times` of its runs on `length` characters taking `stall` longer
         def __init__(self, pattern: str) -> None:
@@ -108,8 +108,8 @@ def test_a_run_the_machine_interrupts_does_not_refuse_a_linear_pattern(
 
 
 def test_ordinary_patterns_and_the_builtin_packs_pass() -> None:
-    from rein.packs import resolve_pack
-    from rein.regexsafe import check
+    from bosun.packs import resolve_pack
+    from bosun.regexsafe import check
 
     for pattern in (r"MID-(?P<v>[0-9]{8})", r"(?i)error.*timeout", r"\bERROR\b", r"(?:foo|bar)\s+\d{1,5}"):
         check(pattern)  # (an alternation outside any repetition is fine)
@@ -118,7 +118,7 @@ def test_ordinary_patterns_and_the_builtin_packs_pass() -> None:
 
 
 def test_a_pack_with_an_unsafe_redaction_pattern_does_not_load(tmp_path: Path) -> None:
-    from rein.packs import load_pack
+    from bosun.packs import load_pack
 
     d = tmp_path / "bad"
     d.mkdir()

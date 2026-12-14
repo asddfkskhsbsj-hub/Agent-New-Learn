@@ -11,22 +11,22 @@ from typing import Any
 import httpx2
 import pytest
 
-import rein.llm.openai_compat as oc
-from rein.config import Settings, load_settings
-from rein.core.events import ThinkingEnded, TurnEnded
-from rein.core.messages import validate_history
-from rein.credentials import Credentials
-from rein.llm.base import AuthError, ContextOverflowError, ModelRequest, ProviderError
-from rein.llm.openai_compat import (
+import bosun.llm.openai_compat as oc
+from bosun.config import Settings, load_settings
+from bosun.core.events import ThinkingEnded, TurnEnded
+from bosun.core.messages import validate_history
+from bosun.credentials import Credentials
+from bosun.llm.base import AuthError, ContextOverflowError, ModelRequest, ProviderError
+from bosun.llm.openai_compat import (
     GEMINI_PLACEHOLDER_SIGNATURE,
     OpenAICompatProvider,
     gemini_schema,
     to_chat_messages,
 )
-from rein.llm.router import ProviderRouter
-from rein.models import get_model
-from rein.providers import profiles
-from rein.runtime import Runtime
+from bosun.llm.router import ProviderRouter
+from bosun.models import get_model
+from bosun.providers import profiles
+from bosun.runtime import Runtime
 
 from .conftest import (
     collect,
@@ -605,7 +605,7 @@ async def test_router_dispatches_by_model_and_prefix(project: Path):
     creds = Credentials(environ=env, files=[])
 
     settings = load_settings(project, over, env=creds.get)
-    from rein.runtime import configure_models
+    from bosun.runtime import configure_models
 
     configure_models(settings)
     router = ProviderRouter(settings, creds, http_transport=httpx2.MockTransport(api))
@@ -619,7 +619,7 @@ async def test_router_dispatches_by_model_and_prefix(project: Path):
         ]
         assert [r[1]["model"] for r in api.requests] == ["gpt-5.4-nano", "qwen/qwen3-coder", "llama3"]
         assert api.requests[2][0]["authorization"] == "Bearer local-secret-123"
-        from rein.llm.anthropic_provider import AnthropicProvider
+        from bosun.llm.anthropic_provider import AnthropicProvider
 
         assert isinstance(router.backend("claude-opus-5-5")[0], AnthropicProvider)
         assert router.key_status("deepseek-flash").ok is False
@@ -629,8 +629,8 @@ async def test_router_dispatches_by_model_and_prefix(project: Path):
 
 
 async def test_server_answering_without_streaming() -> None:
-    from rein.llm.openai_compat import OpenAICompatProvider
-    from rein.providers import profiles
+    from bosun.llm.openai_compat import OpenAICompatProvider
+    from bosun.providers import profiles
 
     def api(request: httpx2.Request) -> httpx2.Response:
         body = {"choices": [{"message": {"content": "plain"}, "finish_reason": "stop"}], "model": "m"}
@@ -647,7 +647,7 @@ async def test_server_answering_without_streaming() -> None:
 
 
 async def test_router_closes_every_backend() -> None:
-    from rein.llm.router import ProviderRouter
+    from bosun.llm.router import ProviderRouter
 
     closed: list[str] = []
 
@@ -667,8 +667,8 @@ async def test_router_closes_every_backend() -> None:
 
 
 async def test_413_compacts_and_json_labelled_sse_streams() -> None:
-    from rein.llm.openai_compat import OpenAICompatProvider
-    from rein.providers import profiles
+    from bosun.llm.openai_compat import OpenAICompatProvider
+    from bosun.providers import profiles
 
     s = Settings()
     req = ModelRequest(model="ollama/llama3", system=[], messages=[{"role": "user", "content": "hi"}])

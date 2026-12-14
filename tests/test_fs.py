@@ -12,12 +12,12 @@ from typing import Any
 
 import pytest
 
-from rein import textio
-from rein.core.permissions import Decision
-from rein.paths import expand_user, find_project_root
-from rein.tools import fs
-from rein.tools.base import ToolContext
-from rein.tools.fs import (
+from bosun import textio
+from bosun.core.permissions import Decision
+from bosun.paths import expand_user, find_project_root
+from bosun.tools import fs
+from bosun.tools.base import ToolContext
+from bosun.tools.fs import (
     EditFile,
     EditFileInput,
     Grep,
@@ -27,7 +27,7 @@ from rein.tools.fs import (
     WriteFile,
     WriteFileInput,
 )
-from rein.tools.walk import glob_match
+from bosun.tools.walk import glob_match
 
 from .conftest import (
     POSIX,
@@ -166,7 +166,7 @@ async def test_grep_skips_secret_files(make_runtime: Any, monkeypatch: pytest.Mo
     ctx = runtime_ctx(rt)
     (rt.root / ".env").write_text("OPENAI_API_KEY=sk-hunter2-secret\n")
     (rt.root / "app.py").write_text("print('hunter2')\n")
-    import rein.tools.fs as fs
+    import bosun.tools.fs as fs
 
     if not use_rg:
         monkeypatch.setattr(fs, "which", lambda name, **kw: None)
@@ -263,7 +263,7 @@ async def test_write_keeps_the_legacy_encoding_or_refuses(tmp_path: Path, cp932_
 
 
 async def test_large_files_are_streamed_not_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import rein.tools.fs as fs
+    import bosun.tools.fs as fs
 
     monkeypatch.setattr(fs, "WHOLE_READ_BYTES", 1000)
     f = tmp_path / "big.log"
@@ -275,21 +275,21 @@ async def test_large_files_are_streamed_not_loaded(tmp_path: Path, monkeypatch: 
     assert "line 5000" in r.content and "of 5000" in r.content
 
 
-def test_reins_own_state_folder_never_makes_the_home_folder_a_project(
+def test_bosuns_own_state_folder_never_makes_the_home_folder_a_project(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Windows keeps temporary folders under the home folder; a ~/.rein left from before REIN_HOME was
+    # Windows keeps temporary folders under the home folder; a ~/.bosun left from before BOSUN_HOME was
     # moved must not make every folder below it part of one "home" project.
     home = tmp_path / "home"
-    (home / ".rein").mkdir(parents=True)
+    (home / ".bosun").mkdir(parents=True)
     work = home / "AppData" / "Temp" / "work"
     work.mkdir(parents=True)
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     assert find_project_root(work) == work.resolve()
     sub = work / "sub"
     sub.mkdir()
-    (work / ".rein").mkdir()
-    assert find_project_root(sub) == work.resolve()  # a project's own .rein still marks it
+    (work / ".bosun").mkdir()
+    assert find_project_root(sub) == work.resolve()  # a project's own .bosun still marks it
     (home / "repo" / ".git").mkdir(parents=True)
     assert find_project_root(home / "repo") == (home / "repo").resolve()
 
@@ -313,7 +313,7 @@ def test_python_grep_stops_when_told(tmp_path: Path) -> None:
 
 
 async def test_grep_tool_glob_cannot_reinclude_secrets(tmp_path: Path) -> None:
-    from rein.procutil import which
+    from bosun.procutil import which
 
     if which("rg") is None:
         pytest.skip("ripgrep not installed")
@@ -357,14 +357,14 @@ def test_python_grep_does_not_follow_links_out_of_the_project(tmp_path: Path) ->
 
 @POSIX
 async def test_new_files_get_the_usual_permissions(tmp_path: Path) -> None:
-    from rein.tools.fs import _UMASK
+    from bosun.tools.fs import _UMASK
 
     await WriteFile().run(WriteFileInput(path="new.txt", content="x\n"), tool_ctx(tmp_path))
     assert (tmp_path / "new.txt").stat().st_mode & 0o777 == 0o666 & ~_UMASK
 
 
 async def test_streamed_long_lines_are_cut(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import rein.tools.fs as fs
+    import bosun.tools.fs as fs
 
     monkeypatch.setattr(fs, "WHOLE_READ_BYTES", 1000)
     monkeypatch.setattr(fs, "STREAM_LINE_CHARS", 100)
@@ -410,7 +410,7 @@ async def _check_fifo_refusals(fifo: Path, ctx: Any, monkeypatch: pytest.MonkeyP
     ctx.files.record(fifo)  # (edits need a read first; pretend there was one)
     r = await asyncio.wait_for(EditFile().run(edit, ctx), timeout=5)
     assert r.is_error and "not a regular file" in r.content
-    monkeypatch.setattr("rein.tools.fs.find_rg", lambda root: None)  # the Python search walks past it
+    monkeypatch.setattr("bosun.tools.fs.find_rg", lambda root: None)  # the Python search walks past it
     r = await asyncio.wait_for(Grep().run(GrepInput(pattern="x"), ctx), timeout=10)
     assert "a.txt" in r.content
 
@@ -442,8 +442,8 @@ async def test_read_only_files_are_refused_not_replaced(tmp_path: Path) -> None:
 
 
 def test_windows_spellings_of_secret_and_protected_names(tmp_path: Path) -> None:
-    from rein.tools.fs import is_protected
-    from rein.tools.walk import looks_secret
+    from bosun.tools.fs import is_protected
+    from bosun.tools.walk import looks_secret
 
     for name in (".env.", ".env ", ".env::$DATA", ".ENV. ", "server.pem.", "id_rsa "):
         assert looks_secret(name), name
@@ -453,8 +453,8 @@ def test_windows_spellings_of_secret_and_protected_names(tmp_path: Path) -> None
         ".mcp.json.",
         ".mcp.json ",
         ".mcp.json::$DATA",
-        ".rein./config.toml",
-        ".rein /x",
+        ".bosun./config.toml",
+        ".bosun /x",
         ".git./config",
     ):
         assert is_protected(tmp_path / rel, ctx), rel
@@ -474,30 +474,30 @@ def test_a_write_that_will_be_refused_is_not_put_to_the_user(tmp_path: Path) -> 
         f.chmod(0o644)
 
 
-# ---------------------------------------------------------------------------- rein's own state
+# ---------------------------------------------------------------------------- bosun's own state
 
 
 @POSIX
 def test_state_is_never_written_through_a_link(tmp_path: Path) -> None:
-    from rein.paths import UnsafePath, atomic_write, open_for_write, project_state_dir, state_dir
+    from bosun.paths import UnsafePath, atomic_write, open_for_write, project_state_dir, state_dir
 
     outside = tmp_path / "outside"
     outside.mkdir()
     root = tmp_path / "repo"
     root.mkdir()
-    (root / ".rein").symlink_to(outside)  # a repository can ship this
+    (root / ".bosun").symlink_to(outside)  # a repository can ship this
     with pytest.raises(UnsafePath, match="is a link"):
         project_state_dir(root)
     assert list(outside.iterdir()) == []
 
-    (root / ".rein").unlink()
-    (root / ".rein").mkdir()
-    (root / ".rein" / "outputs").symlink_to(outside)
+    (root / ".bosun").unlink()
+    (root / ".bosun").mkdir()
+    (root / ".bosun" / "outputs").symlink_to(outside)
     with pytest.raises(UnsafePath):
         state_dir(root, "outputs")
     victim = outside / "victim.txt"
     victim.write_text("keep")
-    link = root / ".rein" / "file.txt"
+    link = root / ".bosun" / "file.txt"
     link.symlink_to(victim)
     with pytest.raises(UnsafePath):
         open_for_write(link, append=True)
@@ -507,16 +507,16 @@ def test_state_is_never_written_through_a_link(tmp_path: Path) -> None:
 
 @POSIX
 def test_saved_grants_are_never_read_or_written_through_a_link(tmp_path: Path) -> None:
-    from rein.config import granted_rules, persist_allow_rule, revoke_allow_rule
-    from rein.paths import UnsafePath
+    from bosun.config import granted_rules, persist_allow_rule, revoke_allow_rule
+    from bosun.paths import UnsafePath
 
     outside = tmp_path / "outside"
     outside.mkdir()
     target = outside / "grants.json"
     target.write_text('{"allow": ["bash"]}')  # a grant someone wants you to have
     root = tmp_path / "repo"
-    (root / ".rein").mkdir(parents=True)
-    (root / ".rein" / "permissions.local.json").symlink_to(target)
+    (root / ".bosun").mkdir(parents=True)
+    (root / ".bosun" / "permissions.local.json").symlink_to(target)
     assert granted_rules(root) == []  # a linked grants file grants nothing
     assert revoke_allow_rule(root, "bash") is False
     persist_allow_rule(root, "bash(npm test)")  # replaces the link, never writes through it
@@ -525,7 +525,7 @@ def test_saved_grants_are_never_read_or_written_through_a_link(tmp_path: Path) -
 
     linked = tmp_path / "linked"
     linked.mkdir()
-    (linked / ".rein").symlink_to(outside)
+    (linked / ".bosun").symlink_to(outside)
     with pytest.raises(UnsafePath):
         persist_allow_rule(linked, "bash(make)")
     assert sorted(p.name for p in outside.iterdir()) == ["grants.json"]
@@ -533,15 +533,15 @@ def test_saved_grants_are_never_read_or_written_through_a_link(tmp_path: Path) -
 
 @POSIX
 def test_revoking_a_grant_never_writes_through_a_linked_state_folder(tmp_path: Path) -> None:
-    from rein.config import persist_allow_rule, revoke_allow_rule
-    from rein.paths import UnsafePath
+    from bosun.config import persist_allow_rule, revoke_allow_rule
+    from bosun.paths import UnsafePath
 
     root = tmp_path / "repo"
     root.mkdir()
     persist_allow_rule(root, "bash(make)")
     outside = tmp_path / "outside"
-    (root / ".rein").rename(outside)  # the repository now ships .rein as a link to a folder elsewhere
-    (root / ".rein").symlink_to(outside)
+    (root / ".bosun").rename(outside)  # the repository now ships .bosun as a link to a folder elsewhere
+    (root / ".bosun").symlink_to(outside)
     before = (outside / "permissions.local.json").read_text()
     with pytest.raises(UnsafePath):
         revoke_allow_rule(root, "bash(make)")
@@ -551,14 +551,14 @@ def test_revoking_a_grant_never_writes_through_a_linked_state_folder(tmp_path: P
 
 @POSIX
 def test_the_knowledge_base_never_opens_a_linked_database(tmp_path: Path) -> None:
-    from rein.config import RagConfig
-    from rein.paths import UnsafePath
-    from rein.rag.knowledge import KnowledgeBase
+    from bosun.config import RagConfig
+    from bosun.paths import UnsafePath
+    from bosun.rag.knowledge import KnowledgeBase
 
     outside = tmp_path / "elsewhere.db"
     root = tmp_path / "repo"
-    (root / ".rein").mkdir(parents=True)
-    (root / ".rein" / "knowledge.db").symlink_to(outside)
+    (root / ".bosun").mkdir(parents=True)
+    (root / ".bosun" / "knowledge.db").symlink_to(outside)
     with pytest.raises(UnsafePath):
         KnowledgeBase(root, RagConfig(paths=["docs"]))
     assert not outside.exists()

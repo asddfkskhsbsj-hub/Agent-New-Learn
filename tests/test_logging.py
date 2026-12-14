@@ -1,4 +1,4 @@
-"""rein's own log: redacted, never noisy on the console, and kept when rotation fails."""
+"""bosun's own log: redacted, never noisy on the console, and kept when rotation fails."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from rein.logging_setup import _RedactingFormatter, redact
+from bosun.logging_setup import _RedactingFormatter, redact
 
 
 def test_log_lines_are_redacted_everywhere(tmp_path: Path):
@@ -21,7 +21,7 @@ def test_log_lines_are_redacted_everywhere(tmp_path: Path):
     ]
     handler = logging.FileHandler(tmp_path / "t.log")
     handler.setFormatter(_RedactingFormatter("%(message)s"))
-    logger = logging.getLogger("rein.test.redact")
+    logger = logging.getLogger("bosun.test.redact")
     logger.addHandler(handler)
     try:
         logger.warning("request headers %s", {"Authorization": f"Bearer {keys[1]}"})
@@ -40,7 +40,7 @@ def test_log_lines_are_redacted_everywhere(tmp_path: Path):
 
 
 def test_log_handler_never_prints_tracebacks(capsys: pytest.CaptureFixture[str]) -> None:
-    from rein.logging_setup import _QuietRotatingFileHandler
+    from bosun.logging_setup import _QuietRotatingFileHandler
 
     h = _QuietRotatingFileHandler(os.devnull)
     h.handleError(logging.makeLogRecord({"msg": "x"}))
@@ -51,9 +51,9 @@ def test_log_handler_never_prints_tracebacks(capsys: pytest.CaptureFixture[str])
 def test_failed_log_rotation_keeps_logging(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from logging.handlers import RotatingFileHandler
 
-    from rein.logging_setup import _QuietRotatingFileHandler
+    from bosun.logging_setup import _QuietRotatingFileHandler
 
-    log_file = tmp_path / "rein.log"
+    log_file = tmp_path / "bosun.log"
     h = _QuietRotatingFileHandler(log_file, maxBytes=50, backupCount=2, encoding="utf-8")
 
     def locked(self: Any, source: str, dest: str) -> None:

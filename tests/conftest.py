@@ -10,23 +10,23 @@ from typing import Any
 
 import pytest
 
-from rein import textio
-from rein.config import Settings
-from rein.core.events import Event
-from rein.core.permissions import ApprovalRequest, ApprovalResponse, PermissionEngine
-from rein.core.session import Session
-from rein.llm.fake import FakeProvider
-from rein.runtime import Runtime
-from rein.tools.base import FileTracker, Services, ToolContext
+from bosun import textio
+from bosun.config import Settings
+from bosun.core.events import Event
+from bosun.core.permissions import ApprovalRequest, ApprovalResponse, PermissionEngine
+from bosun.core.session import Session
+from bosun.llm.fake import FakeProvider
+from bosun.runtime import Runtime
+from bosun.tools.base import FileTracker, Services, ToolContext
 
 POSIX = pytest.mark.skipif(os.name == "nt", reason="POSIX shell semantics")
 
 
 def builtin_packs() -> dict[str, Any]:
     """The built-in packs by name, read from the package. Safe at collection time (in a parametrize or at
-    module level), before the rein_home fixture isolates REIN_HOME: unlike available_packs it neither
-    creates ~/.rein nor picks up packs of the machine's own."""
-    from rein.packs import BUILTIN_DIR, load_pack
+    module level), before the bosun_home fixture isolates BOSUN_HOME: unlike available_packs it neither
+    creates ~/.bosun nor picks up packs of the machine's own."""
+    from bosun.packs import BUILTIN_DIR, load_pack
 
     return {
         d.name: load_pack(d, "builtin") for d in sorted(BUILTIN_DIR.iterdir()) if (d / "pack.toml").is_file()
@@ -110,15 +110,21 @@ def cp932_locale(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def rein_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> Path:
-    home = tmp_path_factory.mktemp("rein_home")
-    monkeypatch.setenv("REIN_HOME", str(home))
+def bosun_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path_factory.mktemp("bosun_home")
+    monkeypatch.setenv("BOSUN_HOME", str(home))
     # Test projects are trusted (their config takes effect); tests of the trust gate itself use
-    # rein.trust.real_is_trusted.
-    import rein.trust
+    # bosun.trust.real_is_trusted.
+    import bosun.trust
 
-    monkeypatch.setattr(rein.trust, "is_trusted", lambda root: True)
-    for var in ("REIN_MODEL", "REIN_EFFORT", "REIN_PERMISSION_MODE", "VOYAGE_API_KEY", "REIN_FAKE_SCRIPT"):
+    monkeypatch.setattr(bosun.trust, "is_trusted", lambda root: True)
+    for var in (
+        "BOSUN_MODEL",
+        "BOSUN_EFFORT",
+        "BOSUN_PERMISSION_MODE",
+        "VOYAGE_API_KEY",
+        "BOSUN_FAKE_SCRIPT",
+    ):
         monkeypatch.delenv(var, raising=False)
     return home
 
@@ -131,8 +137,8 @@ def project(tmp_path: Path) -> Path:
 
 
 def write_config(root: Path, toml: str) -> None:
-    (root / ".rein").mkdir(exist_ok=True)
-    (root / ".rein" / "config.toml").write_text(toml)
+    (root / ".bosun").mkdir(exist_ok=True)
+    (root / ".bosun" / "config.toml").write_text(toml)
 
 
 class Approvals:

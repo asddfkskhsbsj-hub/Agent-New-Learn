@@ -1,4 +1,4 @@
-"""The OS sandbox around agent commands (rein.sandbox): policy, backends, verdicts, and live runs where
+"""The OS sandbox around agent commands (bosun.sandbox): policy, backends, verdicts, and live runs where
 the platform has a working sandbox (bubblewrap on Linux, sandbox-exec on macOS)."""
 
 from __future__ import annotations
@@ -13,11 +13,11 @@ from typing import Any
 
 import pytest
 
-from rein import sandbox
-from rein.config import ConfigError, Settings, load_settings
-from rein.core.permissions import Decision, PermissionEngine, Rule
-from rein.tools.checks import RunChecks, RunChecksInput
-from rein.tools.shell import SANDBOX_ALLOWED, Bash, BashInput
+from bosun import sandbox
+from bosun.config import ConfigError, Settings, load_settings
+from bosun.core.permissions import Decision, PermissionEngine, Rule
+from bosun.tools.checks import RunChecks, RunChecksInput
+from bosun.tools.shell import SANDBOX_ALLOWED, Bash, BashInput
 
 from .conftest import git, tool_ctx
 
@@ -57,14 +57,14 @@ def _repo(tmp_path: Path) -> Path:
 # ------------------------------------------------------------------------------------------ configuration
 
 
-def test_sandbox_is_set_in_your_config_only(tmp_path: Path, rein_home: Path) -> None:
+def test_sandbox_is_set_in_your_config_only(tmp_path: Path, bosun_home: Path) -> None:
     root = tmp_path / "p"
-    (root / ".rein").mkdir(parents=True)
-    (rein_home / "config.toml").write_text('[sandbox]\nmode = "required"\nauto_allow = true\n')
+    (root / ".bosun").mkdir(parents=True)
+    (bosun_home / "config.toml").write_text('[sandbox]\nmode = "required"\nauto_allow = true\n')
     s = load_settings(root)
     assert s.sandbox.mode == "required" and s.sandbox.auto_allow
     # a repository can't switch it off (or widen it) for you
-    (root / ".rein" / "config.toml").write_text('[sandbox]\nmode = "off"\n')
+    (root / ".bosun" / "config.toml").write_text('[sandbox]\nmode = "off"\n')
     with pytest.raises(ConfigError, match=r"\[sandbox\] can only be set in"):
         load_settings(root)
 
@@ -100,7 +100,7 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return h
 
 
-def test_policy_writable_protected_and_hidden(tmp_path: Path, home: Path, rein_home: Path) -> None:
+def test_policy_writable_protected_and_hidden(tmp_path: Path, home: Path, bosun_home: Path) -> None:
     root = _repo(tmp_path)
     (root / ".env").write_text("X=1\n")
     extra = tmp_path / "extra"
@@ -116,14 +116,14 @@ def test_policy_writable_protected_and_hidden(tmp_path: Path, home: Path, rein_h
     assert pol.writable == (root.resolve(), extra.resolve())  # (a missing directory can't be mounted)
     gitdir = (root / ".git").resolve()
     assert {gitdir / "hooks", gitdir / "config", root.resolve() / ".env"} <= set(pol.protected)
-    assert root.resolve() / ".rein" not in pol.protected  # bwrap: only what exists
+    assert root.resolve() / ".bosun" not in pol.protected  # bwrap: only what exists
     hidden = set(pol.hidden)
-    assert {rein_home.resolve(), (home / ".ssh").resolve(), (home / ".netrc").resolve()} <= hidden
+    assert {bosun_home.resolve(), (home / ".ssh").resolve(), (home / ".netrc").resolve()} <= hidden
     assert (root / "private").resolve() in hidden
     assert (home / ".aws").resolve() not in hidden  # (doesn't exist: nothing to mount over)
     # Seatbelt rules cover paths that don't exist yet, so creating one is refused too
     mac = sandbox.policy(s, root, backend="seatbelt")
-    assert root.resolve() / ".rein" in mac.protected and (home / ".aws").resolve() in mac.hidden
+    assert root.resolve() / ".bosun" in mac.protected and (home / ".aws").resolve() in mac.hidden
 
 
 def test_policy_never_hides_the_project(tmp_path: Path, home: Path) -> None:
@@ -324,7 +324,7 @@ def test_audit_records_why_a_command_ran(tmp_path: Path, fake_backend: None) -> 
 def outside_dir() -> Any:
     """A directory outside the project and outside every temporary directory (macOS lets sandboxed
     commands write its per-user temporary directory)."""
-    d = Path.home() / f".rein-sandbox-test-{uuid.uuid4().hex[:8]}"
+    d = Path.home() / f".bosun-sandbox-test-{uuid.uuid4().hex[:8]}"
     d.mkdir()
     try:
         yield d
@@ -358,14 +358,14 @@ async def test_live_git_works_but_its_hooks_and_config_stay(tmp_path: Path) -> N
         "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1; "
         "git add a.txt && git -c user.name=t -c user.email=t@t commit -qm one && echo committed; "
         "echo 'touch PWNED' > .git/hooks/post-checkout; echo '[core]' >> .git/config; "
-        "echo X=1 > .mcp.json; mkdir -p .rein && echo '[hooks]' > .rein/config.toml; true",
+        "echo X=1 > .mcp.json; mkdir -p .bosun && echo '[hooks]' > .bosun/config.toml; true",
     )
     assert "committed" in out, out
     assert git("log", "--oneline", cwd=root).strip().endswith("one")
     assert not (root / ".git" / "hooks" / "post-checkout").exists()
     assert "[core]\n[core]" not in (root / ".git" / "config").read_text()
-    if LIVE == "seatbelt":  # (bwrap can only protect what exists: rein's trust pin covers new files)
-        assert not (root / ".mcp.json").exists() and not (root / ".rein" / "config.toml").exists()
+    if LIVE == "seatbelt":  # (bwrap can only protect what exists: bosun's trust pin covers new files)
+        assert not (root / ".mcp.json").exists() and not (root / ".bosun" / "config.toml").exists()
 
 
 @live
@@ -446,7 +446,7 @@ async def test_live_linux_masks_sockets_and_processes(tmp_path: Path) -> None:
     run = Path("/run")
     if not os.access(run, os.W_OK):
         pytest.skip("can't create a socket under /run")
-    path = run / f"rein-test-{uuid.uuid4().hex[:8]}.sock"
+    path = run / f"bosun-test-{uuid.uuid4().hex[:8]}.sock"
     srv = socket.socket(socket.AF_UNIX)
     srv.bind(str(path))
     srv.listen()
@@ -466,9 +466,9 @@ async def test_live_linux_masks_sockets_and_processes(tmp_path: Path) -> None:
 
 
 async def test_runtime_offers_the_field_and_reports_a_missing_sandbox(
-    make_runtime: Any, rein_home: Path, no_backend: None
+    make_runtime: Any, bosun_home: Path, no_backend: None
 ) -> None:
-    (rein_home / "config.toml").write_text('[sandbox]\nmode = "on"\n')
+    (bosun_home / "config.toml").write_text('[sandbox]\nmode = "on"\n')
     rt = await make_runtime()
     bash = rt.registry.get("bash")
     assert bash is not None and "outside_sandbox" in bash.definition()["input_schema"]["properties"]
@@ -483,7 +483,7 @@ async def test_runtime_without_a_sandbox_is_unchanged(make_runtime: Any) -> None
 
 
 def test_cli_flag_sets_the_mode() -> None:
-    from rein.cli import _overrides, _parser
+    from bosun.cli import _overrides, _parser
 
     assert _overrides(_parser().parse_args(["--sandbox", "required"]))["sandbox"] == {"mode": "required"}
     assert "sandbox" not in _overrides(_parser().parse_args([]))

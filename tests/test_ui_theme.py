@@ -1,5 +1,5 @@
 """The terminal UI's colors: readable on light and dark terminals, code without a block behind it, and an
-approval box that shows exactly what is asked (rein.ui.theme, rein.ui.app, rein.ui.render)."""
+approval box that shows exactly what is asked (bosun.ui.theme, bosun.ui.app, bosun.ui.render)."""
 
 from __future__ import annotations
 
@@ -8,12 +8,12 @@ from rich.markdown import Markdown
 from rich.style import Style
 from rich.syntax import Syntax
 
-from rein.config import Settings
-from rein.core import events as E
-from rein.core.permissions import ApprovalRequest
-from rein.ui.app import _approval_title
-from rein.ui.render import TurnRenderer
-from rein.ui.theme import THEME, code_theme
+from bosun.config import Settings
+from bosun.core import events as E
+from bosun.core.permissions import ApprovalRequest
+from bosun.ui.app import _approval_title
+from bosun.ui.render import TurnRenderer
+from bosun.ui.theme import THEME, code_theme
 
 
 def _lum(r: int, g: int, b: int) -> float:
@@ -48,12 +48,12 @@ def _segments(renderable: object) -> list:
 
 
 def test_the_default_code_theme_reads_on_any_background() -> None:
-    assert Settings().ui.code_theme == "rein"
+    assert Settings().ui.code_theme == "bosun"
 
 
 def test_an_approved_command_is_readable_on_a_light_terminal() -> None:
     # As the approval box draws it: the terminal's background, the theme's colors on top.
-    shown = Syntax("python -m pytest -q", "bash", theme=code_theme("rein"), background_color="default")
+    shown = Syntax("python -m pytest -q", "bash", theme=code_theme("bosun"), background_color="default")
     segs = _segments(shown)
     assert "".join(s.text for s in segs).replace(" ", "") == "python-mpytest-q"
     assert all(_readable_everywhere(s.style) for s in segs)
@@ -63,7 +63,7 @@ def test_an_approved_command_is_readable_on_a_light_terminal() -> None:
 
 
 def test_code_blocks_have_no_block_behind_them() -> None:
-    md = Markdown("```python\ndef add(a, b):\n    return a + b  # sum\n```", code_theme=code_theme("rein"))  # type: ignore[arg-type]
+    md = Markdown("```python\ndef add(a, b):\n    return a + b  # sum\n```", code_theme=code_theme("bosun"))  # type: ignore[arg-type]
     segs = _segments(md)
     assert all(s.style is None or s.style.bgcolor is None for s in segs)
     assert all(_readable_everywhere(s.style) for s in segs)

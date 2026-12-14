@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "demo": {
-      "command": "${REIN_PYTHON}",
+      "command": "${BOSUN_PYTHON}",
       "args": ["mcp_server_demo.py"],
       "trust": true
     }

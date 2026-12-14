@@ -1,4 +1,4 @@
-"""The sandbox's network allowlist (rein.netproxy): host patterns, the filtering proxy's protocol, the
+"""The sandbox's network allowlist (bosun.netproxy): host patterns, the filtering proxy's protocol, the
 upstream proxy it chains through, and (where a sandbox works) a command reaching only allowed hosts."""
 
 from __future__ import annotations
@@ -16,10 +16,10 @@ from typing import Any
 
 import pytest
 
-from rein import netproxy, sandbox
-from rein.config import ConfigError, Settings, load_settings
-from rein.netproxy import AllowList, FilterProxy, parse_pattern
-from rein.tools.shell import Bash, BashInput
+from bosun import netproxy, sandbox
+from bosun.config import ConfigError, Settings, load_settings
+from bosun.netproxy import AllowList, FilterProxy, parse_pattern
+from bosun.tools.shell import Bash, BashInput
 
 from .conftest import tool_ctx
 
@@ -94,7 +94,7 @@ def test_proxy_variables_all_point_at_the_proxy() -> None:
         "no_proxy": "x",
         "CLOUDSDK_PROXY_PORT": "3128",  # not a proxy URL: left alone
     }
-    netproxy.proxy_env(env, "http://rein:t@127.0.0.1:3128")
+    netproxy.proxy_env(env, "http://bosun:t@127.0.0.1:3128")
     assert env["HTTPS_PROXY"] == env["npm_config_https_proxy"] == env["YARN_HTTPS_PROXY"] == env["http_proxy"]
     assert "NO_PROXY" not in env and "no_proxy" not in env and env["CLOUDSDK_PROXY_PORT"] == "3128"
 
@@ -233,7 +233,7 @@ async def test_plain_http_names_the_allowed_host_and_serves_one_request(proxy_fo
         assert "example" not in "\n".join(head)
 
 
-async def test_chains_through_reins_own_proxy(proxy_for: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_chains_through_bosuns_own_proxy(proxy_for: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[bytes] = []
 
     async def upstream(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
@@ -354,7 +354,7 @@ async def test_through_an_upstream_a_private_answer_is_still_refused(
     assert reply.startswith(b"HTTP/1.1 403") and p.refused == ["internal.example"]
 
 
-async def test_an_upstream_rein_cannot_use_never_means_going_direct(
+async def test_an_upstream_bosun_cannot_use_never_means_going_direct(
     proxy_for: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(

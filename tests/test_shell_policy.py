@@ -1,4 +1,4 @@
-"""The read-only classifier and the permission rules for shell commands (rein/tools/shell_policy.py).
+"""The read-only classifier and the permission rules for shell commands (bosun/tools/shell_policy.py).
 
 A command the classifier calls read-only runs without approval, also in plan mode and in sub-agents, so
 these tables are the contract: everything in an ASKS table must ask (and be refused in plan mode), and
@@ -16,9 +16,9 @@ from typing import Any
 
 import pytest
 
-from rein.config import Settings
-from rein.core.permissions import Decision, PermissionEngine
-from rein.tools.shell import Bash, BashInput, danger, is_read_only, split_command, suggest_rule
+from bosun.config import Settings
+from bosun.core.permissions import Decision, PermissionEngine
+from bosun.tools.shell import Bash, BashInput, danger, is_read_only, split_command, suggest_rule
 
 from .conftest import POSIX, git, needs_git, tool_ctx, workspace
 
@@ -503,7 +503,7 @@ def test_a_deleted_working_directory_is_judged_from_where_bash_runs(tmp_path: Pa
 
 @POSIX
 def test_windows_paths_are_judged_after_msys_conversion(tmp_path: Path) -> None:
-    from rein.tools.shell_policy import lex, unsafe_parts
+    from bosun.tools.shell_policy import lex, unsafe_parts
 
     root = workspace(tmp_path)
 
@@ -520,7 +520,7 @@ def test_windows_paths_are_judged_after_msys_conversion(tmp_path: Path) -> None:
 
 
 def test_msys_home_follows_home(monkeypatch: pytest.MonkeyPatch) -> None:
-    from rein.tools.shell import _msys_to_native
+    from bosun.tools.shell import _msys_to_native
 
     monkeypatch.setenv("HOME", "/c/Users/me")
     assert _msys_to_native("~/x") == "C:/Users/me/x" and _msys_to_native("~") == "C:/Users/me"
@@ -533,7 +533,7 @@ def test_msys_home_follows_home(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @POSIX
 def test_git_diff_directories_in_git_bash_spelling(tmp_path: Path) -> None:
-    from rein.tools.shell_policy import lex, unsafe_parts
+    from bosun.tools.shell_policy import lex, unsafe_parts
 
     root = workspace(tmp_path)
 
@@ -562,7 +562,7 @@ def test_ps_every_process_forms_still_run_and_print_no_environment(tmp_path: Pat
 
 
 def test_bad_additional_dirs_do_not_break_shell_checks(tmp_path: Path) -> None:
-    s = Settings(permissions={"additional_dirs": ["~nosuchuser-rein/shared"]})
+    s = Settings(permissions={"additional_dirs": ["~nosuchuser-bosun/shared"]})
     assert Bash().permission(BashInput(command="ls"), tool_ctx(tmp_path, s)).decision is Decision.ALLOW
 
 
@@ -570,7 +570,7 @@ def test_bad_additional_dirs_do_not_break_shell_checks(tmp_path: Path) -> None:
 
 
 def test_lexer_accepts_only_the_unambiguous_subset() -> None:
-    from rein.tools.shell_policy import lex
+    from bosun.tools.shell_policy import lex
 
     parts = lex("ls -la && git status || echo 'a b' \"c d\" | wc -l; true")
     assert parts is not None and [p.texts for p in parts] == [
@@ -590,7 +590,7 @@ def test_lexer_accepts_only_the_unambiguous_subset() -> None:
 
 
 def test_lexer_redirections() -> None:
-    from rein.tools.shell_policy import lex
+    from bosun.tools.shell_policy import lex
 
     def one(command: str) -> Any:
         parts = lex(command)
@@ -715,7 +715,7 @@ DESTRUCTIVE_PUSHES = [
     "xargs git push --force",
     "bash -c 'git push origin main --force'",
     'sh -c "cd repo && git push -f origin main"',
-    # a wrapper rein doesn't know, or a path to git: judged by the git it runs (fails closed)
+    # a wrapper bosun doesn't know, or a path to git: judged by the git it runs (fails closed)
     "unknownwrap git push --force origin main",
     "nohup git push --force origin main",
     "/usr/bin/git push --force origin main",

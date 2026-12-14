@@ -10,13 +10,13 @@ from pathlib import Path
 
 import pytest
 
-from rein import models, textio
-from rein.config import Settings, load_settings
-from rein.credentials import Credentials, git_ignores, mask, parse_dotenv, remove_user_key, save_user_key
-from rein.llm.anthropic_provider import make_client
-from rein.models import get_model
-from rein.providers import profiles, route, split_provider
-from rein.runtime import Runtime, configure_models
+from bosun import models, textio
+from bosun.config import Settings, load_settings
+from bosun.credentials import Credentials, git_ignores, mask, parse_dotenv, remove_user_key, save_user_key
+from bosun.llm.anthropic_provider import make_client
+from bosun.models import get_model
+from bosun.providers import profiles, route, split_provider
+from bosun.runtime import Runtime, configure_models
 
 from .conftest import (
     write_config,
@@ -80,8 +80,8 @@ def test_mask_never_reveals_a_usable_key():
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
-def test_save_user_key_is_private_and_preserves_other_lines(rein_home: Path):
-    env_file = rein_home / ".env"
+def test_save_user_key_is_private_and_preserves_other_lines(bosun_home: Path):
+    env_file = bosun_home / ".env"
     env_file.write_text("# my keys\nOPENAI_API_KEY='old'\nOTHER=1\n")
     path = save_user_key("OPENAI_API_KEY", " sk-new-value-123456 \n")
     assert path == env_file
@@ -114,8 +114,8 @@ def test_git_ignore_check(tmp_path: Path):
 
 
 async def test_settings_and_keys_come_from_project_env(project: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.delenv("REIN_MODEL", raising=False)
-    (project / ".env").write_text("REIN_MODEL=deepseek-flash\nDEEPSEEK_API_KEY=sk-dotenv-1234567890\n")
+    monkeypatch.delenv("BOSUN_MODEL", raising=False)
+    (project / ".env").write_text("BOSUN_MODEL=deepseek-flash\nDEEPSEEK_API_KEY=sk-dotenv-1234567890\n")
     rt = await Runtime.create(cwd=project, persist=False, start_mcp=False)
     try:
         assert rt.settings.model.name == "deepseek-flash"
@@ -127,14 +127,14 @@ async def test_settings_and_keys_come_from_project_env(project: Path, monkeypatc
         await rt.aclose()
 
 
-def test_rein_no_betas_parses_booleans(project: Path):
-    assert load_settings(project, env={"REIN_NO_BETAS": "1"}.get).api.betas is False
-    assert load_settings(project, env={"REIN_NO_BETAS": "0"}.get).api.betas is True
+def test_bosun_no_betas_parses_booleans(project: Path):
+    assert load_settings(project, env={"BOSUN_NO_BETAS": "1"}.get).api.betas is False
+    assert load_settings(project, env={"BOSUN_NO_BETAS": "0"}.get).api.betas is True
     assert load_settings(project, env={}.get).api.betas is True
 
 
 def test_invalid_hook_matcher_is_a_config_error(project: Path):
-    from rein.config import ConfigError
+    from bosun.config import ConfigError
 
     write_config(project, '[[hooks]]\nevent = "PreToolUse"\ncommand = "true"\nmatcher = "(unclosed"\n')
     with pytest.raises(ConfigError, match="invalid regular expression"):
@@ -239,11 +239,11 @@ async def test_small_model_follows_the_main_provider(project: Path):
 # ----------------------------------------------------------------------------- CLI
 
 
-def _rein(
+def _bosun(
     args: list[str], env: dict[str, str], cwd: Path, stdin: str = ""
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-m", "rein", *args],
+        [sys.executable, "-m", "bosun", *args],
         input=stdin,
         capture_output=True,
         text=True,
@@ -254,21 +254,21 @@ def _rein(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
-def test_cli_keys_set_list_unset(project: Path, rein_home: Path):
+def test_cli_keys_set_list_unset(project: Path, bosun_home: Path):
     env = {k: v for k, v in os.environ.items() if not k.endswith(("_API_KEY", "_AUTH_TOKEN"))}
-    env["REIN_HOME"] = str(rein_home)
-    r = _rein(["keys", "set", "deepseek"], env, project, stdin="sk-cli-secret-abcdef123456\n")
+    env["BOSUN_HOME"] = str(bosun_home)
+    r = _bosun(["keys", "set", "deepseek"], env, project, stdin="sk-cli-secret-abcdef123456\n")
     assert r.returncode == 0, r.stderr
-    f = rein_home / ".env"
+    f = bosun_home / ".env"
     assert stat.S_IMODE(f.stat().st_mode) == 0o600
     assert "DEEPSEEK_API_KEY='sk-cli-secret-abcdef123456'" in f.read_text()
-    r = _rein(["keys"], env, project)
+    r = _bosun(["keys"], env, project)
     assert r.returncode == 0
     assert "deepseek" in r.stdout and "sk-…3456" in r.stdout
     assert "sk-cli-secret-abcdef123456" not in r.stdout  # never printed in full
-    r = _rein(["keys", "unset", "deepseek"], env, project)
+    r = _bosun(["keys", "unset", "deepseek"], env, project)
     assert r.returncode == 0 and "DEEPSEEK_API_KEY" not in f.read_text()
-    r = _rein(["keys", "set", "nonsense-provider"], env, project, stdin="x\n")
+    r = _bosun(["keys", "set", "nonsense-provider"], env, project, stdin="x\n")
     assert r.returncode == 2
 
 
@@ -284,7 +284,7 @@ def test_anthropic_key_comes_from_dotenv_not_os_environ(tmp_path: Path, monkeypa
 
 @pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16"])
 def test_dotenv_with_bom_or_utf16_is_read(tmp_path: Path, encoding: str) -> None:
-    from rein.credentials import Credentials
+    from bosun.credentials import Credentials
 
     (tmp_path / ".env").write_text("ANTHROPIC_API_KEY=sk-ant-abc\nOTHER=1\n", encoding=encoding)
     creds = Credentials(tmp_path, environ={}, files=[tmp_path / ".env"])
@@ -292,7 +292,7 @@ def test_dotenv_with_bom_or_utf16_is_read(tmp_path: Path, encoding: str) -> None
 
 
 def test_keys_set_and_unset_keep_the_env_files_encoding(tmp_path: Path) -> None:
-    from rein.credentials import _rewrite
+    from bosun.credentials import _rewrite
 
     f = tmp_path / ".env"
     f.write_bytes("OPENAI_API_KEY=old\r\nOTHER=1\r\n".encode("utf-16"))  # PowerShell 5's `>`: BOM + UTF-16
@@ -306,7 +306,7 @@ def test_keys_set_and_unset_keep_the_env_files_encoding(tmp_path: Path) -> None:
 
 
 def test_scrub_env_helpers() -> None:
-    from rein.procutil import is_credential_name, scrub_env
+    from bosun.procutil import is_credential_name, scrub_env
 
     for name in (
         "GH_TOKEN",
@@ -330,7 +330,7 @@ def test_scrub_env_helpers() -> None:
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
 def test_new_secret_files_are_owner_only(tmp_path: Path) -> None:
-    from rein.tools.fs import _atomic_write
+    from bosun.tools.fs import _atomic_write
 
     _atomic_write(tmp_path / ".env", "TOKEN=x\n")
     _atomic_write(tmp_path / "notes.md", "hi\n")
@@ -347,7 +347,7 @@ def test_new_secret_files_are_owner_only(tmp_path: Path) -> None:
 def test_windows_secret_files_get_an_owner_only_dacl(tmp_path: Path) -> None:
     import subprocess
 
-    from rein.tools.fs import _atomic_write
+    from bosun.tools.fs import _atomic_write
 
     icacls = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "icacls.exe")
     for name in (".env", "id_rsa"):
@@ -372,7 +372,7 @@ def test_windows_secret_files_get_an_owner_only_dacl(tmp_path: Path) -> None:
 
 def test_secret_values_are_the_values_of_secret_named_variables(tmp_path: Path) -> None:
     env_file = tmp_path / ".env"
-    env_file.write_text("STRIPE_SECRET=from-the-file-123\nREIN_MODEL=deepseek-flash\n")
+    env_file.write_text("STRIPE_SECRET=from-the-file-123\nBOSUN_MODEL=deepseek-flash\n")
     creds = Credentials(
         environ={"GITHUB_TOKEN": "gh-value-12345", "HOME": "/home/u", "MY_KEY": "k-1"}, files=[env_file]
     )
