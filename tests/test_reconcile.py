@@ -351,6 +351,35 @@ def _project(tmp_path: Path, files: dict[str, str]) -> Path:
     return root
 
 
+async def test_nothing_in_scope_is_no_activity_never_reconciled(tmp_path: Path) -> None:
+    # Header-only exports, and a period that leaves every row out, compare nothing: both look exactly like a
+    # quiet month, so the result says so instead of "reconciled".
+    header = "date,reference,amount"
+    october = header + "\n2026-10-03,INV-1,10.00\n2026-10-04,INV-2,20.00"
+    root = _project(tmp_path, {"empty.csv": header, "ledger.csv": header, "october.csv": october})
+    tool, ctx = Reconcile(), tool_ctx(root)
+    res = await tool.run(ReconcileInput(left="empty.csv", right="ledger.csv"), ctx)
+    assert not res.is_error and res.summary.startswith("no_activity:")
+    assert isinstance(res.content, str) and "nothing was compared" in res.content
+    november = ReconcileInput(
+        left="october.csv", right="october.csv", period_start="2026-11-01", period_end="2026-11-30"
+    )
+    res = await tool.run(november, ctx)
+    assert res.summary.startswith("no_activity:")
+    assert isinstance(res.content, str) and "(2 outside the period)" in res.content
+    # One side empty is a difference (every row of the other is open), with the likely cause named
+    res = await tool.run(ReconcileInput(left="october.csv", right="ledger.csv"), ctx)
+    assert res.summary.startswith("differences:")
+    assert isinstance(res.content, str) and "ledger.csv (right) has no row in scope" in res.content
+
+
+def test_a_status_is_computed_one_way_for_a_new_report_and_a_recount() -> None:
+    assert engine.status_of(rejected=False, in_scope=0, unmatched=0) == "no_activity"
+    assert engine.status_of(rejected=True, in_scope=0, unmatched=0) == "incomplete"
+    assert engine.status_of(rejected=False, in_scope=4, unmatched=1) == "differences"
+    assert engine.status_of(rejected=False, in_scope=4, unmatched=0) == "reconciled"
+
+
 async def test_the_tool_reports_saves_and_displays_the_result(tmp_path: Path) -> None:
     root = _project(tmp_path, {"bank.csv": BANK, "ledger.tsv": LEDGER.replace(",", "\t")})
     res = await Reconcile().run(ReconcileInput(left="bank.csv", right="ledger.tsv"), tool_ctx(root))

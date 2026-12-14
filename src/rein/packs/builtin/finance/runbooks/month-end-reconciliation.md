@@ -12,6 +12,9 @@ triggers: reconcile, reconciliation, bank statement, ledger, mismatch, differenc
    and run it again; never edit the source files.
 3. Read the result in this order:
    - Rows it could not read: the result is incomplete until they are fixed at the source.
+   - Status `no_activity`: neither file has a row in the period, so nothing was compared. An empty export
+     or a wrong period looks just like a month without activity: ask which it is, and never call it
+     reconciled. A note also names a side that is empty while the other is not.
    - Needs review: `ambiguous` (more than one candidate: the user picks), `partial` (one reference,
      different totals: short payment, discount or fee), `duplicate` (the same reference and amount
      on more rows than dates can pair: a duplicate payment, or a reference used again; the user decides which

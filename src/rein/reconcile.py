@@ -42,6 +42,19 @@ SCHEMA = "rein.reconciliation/1"
 Side = Literal["left", "right"]
 SIDES: tuple[Side, Side] = ("left", "right")
 ReviewKind = Literal["ambiguous", "partial", "duplicate", "currency_mismatch"]
+Status = Literal["incomplete", "no_activity", "differences", "reconciled"]
+
+
+def status_of(*, rejected: bool, in_scope: int, unmatched: int) -> Status:
+    """``incomplete``: rows weren't read. ``no_activity``: neither file has a row in scope, so nothing was
+    compared: an empty export or a period that leaves nothing looks just like a month without activity, and is
+    never "reconciled". ``differences``: rows are left unmatched. ``reconciled``: every row in scope matched."""
+    if rejected:
+        return "incomplete"
+    if not in_scope:
+        return "no_activity"
+    return "differences" if unmatched else "reconciled"
+
 
 COMBINATION_MAX_PARTS = 4
 COMBINATION_MAX_CANDIDATES = 12  # rows in the window; C(12, 2..4) = 781 sums at most per row
@@ -792,9 +805,27 @@ def report(
             item["category"] = "charge"
         items.append(item)
     counted = [*entries, *excluded]
+    notes = list(result.notes)
+    in_scope = {s: sum(e.side == s for e in entries) for s in SIDES}
+    outside = {s: sum(e.side == s for e in excluded) for s in SIDES}
+    why = {s: f" ({outside[s]} outside the period)" if outside[s] else "" for s in SIDES}
+    if not entries and not rejected:
+        notes.append(
+            f"No row in scope in either file ({sources['left'].get('name', 'left')}{why['left']}, "
+            f"{sources['right'].get('name', 'right')}{why['right']}): nothing was compared. An empty export or "
+            "a wrong period looks just like a month without activity: confirm which it is."
+        )
+    else:
+        opposite: tuple[tuple[Side, Side], ...] = (("left", "right"), ("right", "left"))
+        for s, other in opposite:
+            if not in_scope[s] and in_scope[other]:
+                notes.append(
+                    f"{sources[s].get('name', s)} ({s}) has no row in scope{why[s]}: every {other} row is "
+                    "unmatched. Check that export and the period."
+                )
     return {
         "schema": SCHEMA,
-        "status": "incomplete" if rejected else "differences" if result.unmatched else "reconciled",
+        "status": status_of(rejected=bool(rejected), in_scope=len(entries), unmatched=len(result.unmatched)),
         "sources": {
             s: {**sources[s], "rows": sum(e.side == s for e in counted) + sum(r.side == s for r in rejected)}
             for s in SIDES
@@ -838,7 +869,7 @@ def report(
         ],
         "rejected": [{"side": r.side, "row": r.row, "reason": r.reason} for r in rejected],
         "excluded": [_entry(e, places) for e in excluded],
-        "notes": list(result.notes),
+        "notes": notes,
     }
 
 
@@ -948,8 +979,10 @@ def _recount(report: dict[str, Any], out: dict[str, Any], currency: str) -> dict
         "unmatched_right": sum(r["side"] == "right" for r in out["unmatched"]),
         "review": len(out.get("review") or []),
     }
-    out["status"] = (
-        "incomplete" if report.get("rejected") else "differences" if out["unmatched"] else "reconciled"
+    out["status"] = status_of(
+        rejected=bool(report.get("rejected")),
+        in_scope=sum(len(m["left"]) + len(m["right"]) for m in out["matches"]) + len(out["unmatched"]),
+        unmatched=len(out["unmatched"]),
     )
     return out
 

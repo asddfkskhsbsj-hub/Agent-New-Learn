@@ -368,6 +368,7 @@
   const RECON_STATUS = {
     reconciled: ["Reconciled", "ok"],
     differences: ["Differences", "warn"],
+    no_activity: ["Nothing compared", "warn"],
     incomplete: ["Incomplete: rows not read", "danger"],
   };
   const REVIEW_KIND = { ambiguous: "Ambiguous", partial: "Partial", duplicate: "Duplicate", currency_mismatch: "Currency" };

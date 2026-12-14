@@ -302,18 +302,20 @@ export, two systems' exports) by rules in code, never by the model's reading of 
 exactly into each currency's own minor units (ISO 4217: JPY 0, USD 2, KWD 3, so one file can mix them;
 `currency_decimals` for codes it doesn't have): one with more decimals than its currency has, or written so it
 could be read two ways (`1,234` in a file whose decimals are commas), is rejected with the reason, and a row
-it can't read makes the result "incomplete" rather than disappearing. Rows match, each at most once, by
-reference and amount (when one reference and amount is on several rows of a side, as with a duplicate payment
-or a reference reused every month, only rows whose dates make them each other's one counterpart within the
-window are paired, never rows in file order); as a reversal (an entry and its negative with one reference, on
-one side); as a split (one reference's rows of different amounts summing to the same total on both sides); by
-amount within `date_window_days` (default 3) when each row is the other's only candidate; and as a
-combination (one row equal to the sum of 2 to 4 others in the window, when only one set adds up). A row with
-more than one candidate is never matched: it is listed for review as ambiguous, with partial payments,
-duplicates and currency mismatches. Rows whose reference appears on both sides are settled by the reference
-rules or reviewed, never paired with another reference by amount. The tie-out per currency (left total - right
-total = unmatched left - unmatched right) is stated and checked. Columns are recognized by name (`date`,
-`posted`, `amount`, `debit`/`credit`, `reference`, `currency`, ...) or named in the call, with `date_format`,
+it can't read makes the result "incomplete" rather than disappearing. When neither file has a row in the
+period (an empty export, a wrong period, or a month without activity: they look the same), the status is
+"no_activity", never "reconciled", and a note says so. Rows match, each at most once, by reference and amount
+(when one reference and amount is on several rows of a side, as with a duplicate payment or a reference reused
+every month, only rows whose dates make them each other's one counterpart within the window are paired, never
+rows in file order); as a reversal (an entry and its negative with one reference, on one side); as a split
+(one reference's rows of different amounts summing to the same total on both sides); by amount within
+`date_window_days` (default 3) when each row is the other's only candidate; and as a combination (one row
+equal to the sum of 2 to 4 others in the window, when only one set adds up). A row with more than one
+candidate is never matched: it is listed for review as ambiguous, with partial payments, duplicates and
+currency mismatches. Rows whose reference appears on both sides are settled by the reference rules or
+reviewed, never paired with another reference by amount. The tie-out per currency (left total - right total =
+unmatched left - unmatched right) is stated and checked. Columns are recognized by name (`date`, `posted`,
+`amount`, `debit`/`credit`, `reference`, `currency`, ...) or named in the call, with `date_format`,
 `decimal_separator`, `decimals` (rows without a currency), a period and a sign flip per file. The report is
 saved as JSON in `.rein/reconciliations/` and shown in the web UI, in the chat and in Artifacts, with each
 match's rows.
