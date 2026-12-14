@@ -115,6 +115,9 @@ class ShellConfig(_Model):
     scrub_env_extra: list[str] = Field(default_factory=list)
 
 
+DEFAULT_REDACT = ("secrets",)
+
+
 class SpendConfig(_Model):
     """``[spend]``: ceilings on what model calls may cost, in US dollars (bosun.spend). Checked before every
     model call; reaching one stops the turn. Unset: no ceiling. A project's own config may lower a ceiling
@@ -320,6 +323,10 @@ class Settings(_Model):
     packs: dict[str, PackConsent] = Field(default_factory=dict)
     # Redaction kinds applied to tool results and attachments, on top of the pack's (bosun.redact.KINDS).
     redact: list[str] = Field(default_factory=list)
+    # Credentials in recognizable formats (private keys, cloud and API tokens, passwords in URLs, bearer
+    # tokens) are redacted whatever `redact` lists, so what the agent reads in logs and command output stays
+    # out of the provider's hands. Its own setting, so adding kinds to `redact` never drops it.
+    redact_credentials: bool = True
     # ``[checks]``: the project's verification commands by name (test = "pytest -q"), for the run_checks
     # tool; they take precedence over the ones bosun detects (bosun.tools.checks).
     checks: dict[str, str] = Field(default_factory=dict)

@@ -352,34 +352,35 @@ local_hosts = ["10.0.4.2"]  # inference servers on your network you trust with t
 allow_remote = true         # or any provider: notes, letters and other free text can reach it unredacted
 ```
 
-**Redaction.** The pack's `redact` kinds, plus any in the `redact` setting, are applied to every tool result
-before it enters the transcript, to what the UI shows of it, to the audit trail, and to files attached with
-`@`; the result line says what was redacted (`· redacted 2 card`), and in the web UI each call lists it by
-kind, with where the result went. Kinds: `card` (a card brand's prefix and
-length plus the Luhn digit), `iban` (mod-97), `ssn`, `email`, `phone`, `secrets` (API keys and tokens of
-common services, private keys also when cut off, passwords in URLs, `Bearer` tokens, `--password` values) and
+**Redaction.** Credentials in recognizable formats are redacted from every tool result even without a pack
+(`redact_credentials`, on by default). The pack's `redact` kinds, plus any in the `redact` setting, are
+applied to every tool result before it enters the transcript, to what the UI shows of it, to the audit trail,
+and to files attached with `@`; the result line says what was redacted (`· redacted 2 card`), and in the web
+UI each call lists it by kind, with where the result went. Kinds: `card` (a card brand's prefix and length
+plus the Luhn digit), `iban` (mod-97), `ssn`, `email`, `phone`, `secrets` (API keys and tokens of common
+services, private keys also when cut off, passwords in URLs, `Bearer` tokens, `--password` values) and
 `assignments` (`password=...`, `PGPASSWORD=...`, `"api_key": "..."`; values that look like code, such as
-`api_key=None` or `password = os.environ.get(...)`, are left alone so source files stay intact). For notes
-and letters: `name` (after a label such as `Patient:`, `Next of kin:` or `Seen by`, or a title such as `Mrs.`
-or `Dr.`), `date` (every date: ISO, numeric, with a month's name), `address` (a street address, a PO box),
-`zip` (after a label or a US state, a UK postcode) and `age` (90 and over); they run in the order listed, and
-`healthcare` lists `address` before `name`, so a street's "Dr" isn't read as a title. Packs can add
-their own patterns (checked when the pack loads: a pattern that can backtrack badly, such as `(a+)+`,
-`(a|aa){0,500}` or `\w+\w+x`, is refused with the reason, and the timing check runs in a separate process that
-is killed at a deadline; each pattern then sees one line of at most 8,192 characters at a time). Packs can also name
-table columns (`[redact_columns]`: globs over header cells, in which spaces, dots and dashes count as
-underscores). In CSV, TSV, semicolon- and pipe-separated text, Markdown tables (`sql_query`'s results) and
-`read_file`'s numbered lines, the cells under a matching header are redacted, which catches record numbers and
-names no value pattern can recognize. A row with more or fewer cells than its header has every cell its column
-could have shifted into redacted; a ranged read that starts below the header is not recognized as a table.
-The same names apply to fields: the value of a matching key in JSON and JSON Lines (`"mrn": "A1234567"`, a
-list of strings, a number), YAML and key=value files (`name: Jane Doe`), with camelCase keys read as
-snake_case (FHIR's `birthDate`, `postalCode`); an object under a matching key is left to its own keys.
-`images = "withhold"`, set by every built-in pack except `software`, keeps images and PDFs from the model, in tool results and `@`
-attachments alike, since patterns can't check them; where only the `redact` setting is used (no pack), an
-attached image is sent and marked "not redacted". Every detector runs in linear time (the tests time each one
-on hostile input). It is pattern matching, a safety net rather than a guarantee: data the patterns don't
-recognize gets through, and a 16-digit identifier that looks like a card number is redacted.
+`api_key=None` or `password = os.environ.get(...)`, are left alone so source files stay intact). For notes and
+letters: `name` (after a label such as `Patient:`, `Next of kin:` or `Seen by`, or a title such as `Mrs.` or
+`Dr.`), `date` (every date: ISO, numeric, with a month's name), `address` (a street address, a PO box), `zip`
+(after a label or a US state, a UK postcode) and `age` (90 and over); they run in the order listed, and
+`healthcare` lists `address` before `name`, so a street's "Dr" isn't read as a title. Packs can add their own
+patterns (checked when the pack loads: a pattern that can backtrack badly, such as `(a+)+`, `(a|aa){0,500}` or
+`\w+\w+x`, is refused with the reason, and the timing check runs in a separate process that is killed at a
+deadline; each pattern then sees one line of at most 8,192 characters at a time). Packs can also name table
+columns (`[redact_columns]`: globs over header cells, in which spaces, dots and dashes count as underscores).
+In CSV, TSV, semicolon- and pipe-separated text, Markdown tables (`sql_query`'s results) and `read_file`'s
+numbered lines, the cells under a matching header are redacted, which catches record numbers and names no
+value pattern can recognize. A row with more or fewer cells than its header has every cell its column could
+have shifted into redacted; a ranged read that starts below the header is not recognized as a table. The same
+names apply to fields: the value of a matching key in JSON and JSON Lines (`"mrn": "A1234567"`, a list of
+strings, a number), YAML and key=value files (`name: Jane Doe`), with camelCase keys read as snake_case
+(FHIR's `birthDate`, `postalCode`); an object under a matching key is left to its own keys. `images =
+"withhold"`, set by every built-in pack except `software`, keeps images and PDFs from the model, in tool
+results and `@` attachments alike, since patterns can't check them; where only the `redact` setting is used
+(no pack), an attached image is sent and marked "not redacted". Every detector runs in linear time (the tests
+time each one on hostile input). It is pattern matching, a safety net rather than a guarantee: data the
+patterns don't recognize gets through, and a 16-digit identifier that looks like a card number is redacted.
 
 **Audit trail.** Every tool call is recorded in the session database with how it was authorized (allowed by
 rule or classifier, approved once or always, denied by you or by a rule, blocked) and how it ended (also when
@@ -567,7 +568,8 @@ every option.** The most common ones:
 | `sandbox.auto_allow` | `false` | Contained commands run without asking; only with `sandbox.network = false` |
 | `sandbox.allowed_hosts` | `[]` | Hosts sandboxed commands may still reach over HTTP(S) through Bosun's proxy |
 | `pack` | none | Domain pack for new sessions (`ops`, `finance`, `healthcare` or your own); `--pack` and the web project list override it |
-| `redact` | `[]` | Redaction kinds applied to every tool result, on top of the pack's; accumulate across config files |
+| `redact_credentials` | `true` | Redact credentials in recognizable formats (private keys, cloud and API tokens, passwords in URLs, bearer tokens) from every tool result and attachment, with or without a pack |
+| `redact` | `[]` | More redaction kinds applied to every tool result, on top of the pack's; accumulate across config files |
 | `packs.<name>.allow_remote` | `false` | Let a pack with `models = "local"` use a remote model; read from `~/.bosun/config.toml` only |
 | `packs.<name>.local_hosts` | `[]` | Servers on your network such a pack may use, besides this machine; `~/.bosun/config.toml` only |
 

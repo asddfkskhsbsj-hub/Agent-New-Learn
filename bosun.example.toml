@@ -9,6 +9,10 @@
 # Permission rules (allow/deny) and hooks accumulate across files; everything else is overridden.
 # Every value below is the built-in default unless marked "example".
 
+redact_credentials = true        # credentials in recognizable formats (private keys, cloud and API tokens,
+                                 # passwords in URLs, bearer tokens) never reach the model; false turns it off
+# redact = ["email", "phone"]    # example: more redaction kinds on top of the pack's (see docs/GUIDE.md)
+
 [model]
 name = "claude-opus-5-5"         # main model; the name picks the provider:
                                  #   claude-*  Anthropic      gpt-* / o3 / o4-*  OpenAI

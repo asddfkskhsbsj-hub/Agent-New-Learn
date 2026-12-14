@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from bosun import models, projects, residency, sandbox, trust
-from bosun.config import ConfigError, Settings, load_settings
+from bosun.config import DEFAULT_REDACT, ConfigError, Settings, load_settings
 from bosun.core.agent import Agent, Approver
 from bosun.core.audit import AuditLog
 from bosun.core.hooks import HookManager
@@ -164,7 +164,11 @@ class Runtime:
         )
         rt.pack = rt.services.pack = pack
         rt.redactor = Redactor(
-            [*settings.redact, *(pack.spec.redact if pack else [])],
+            [
+                *(DEFAULT_REDACT if settings.redact_credentials else ()),
+                *settings.redact,
+                *(pack.spec.redact if pack else []),
+            ],
             [(x.name, x.regex) for x in pack.spec.redact_patterns] if pack else [],
             withhold_images=pack is not None and pack.spec.images == "withhold",
             table_columns=pack.spec.redact_columns.items() if pack else (),

@@ -3,6 +3,13 @@
 Bosun follows [semantic versioning](https://semver.org/) from 1.0; before that, a minor version may change
 configuration or behavior, and each such change is listed here.
 
+## Unreleased
+
+### Changed
+- Credentials in recognizable formats are redacted from what the model reads by default, without a pack
+  too (`redact_credentials`, on by default). Before, only the packs turned this on. GitLab, npm, Hugging
+  Face and SendGrid tokens are recognized as well.
+
 ## 0.2.0 — 2026-12-14
 
 **Renamed from rein to Bosun.** The command is `bosun`, the package `bosun-agent`. On first start, `~/.rein`

@@ -151,6 +151,34 @@ def test_assignments_redact_values_but_leave_code_alone() -> None:
         assert gone not in r.text(line)[0], line
 
 
+@pytest.mark.parametrize(
+    "token",
+    [
+        "glpat-" + "x1Y2z3A4b5C6d7E8f9G0",  # GitLab
+        "npm_" + "aB3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z1234",  # npm
+        "hf_" + "aB3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zAB",  # Hugging Face
+        "SG." + "aB3dEf6hIj9kLm2nOp5qRs" + "." + "aB3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z1234567890a",  # SendGrid
+    ],
+)
+def test_more_token_formats_are_recognized(token: str) -> None:
+    out, counts = Redactor(["secrets"]).text(f"deploy log: using {token} for upload\n")
+    assert token not in out and counts == {"secrets": 1}, out
+
+
+async def test_credentials_are_redacted_by_default_without_a_pack(make_runtime: Any, project: Path) -> None:
+    token = "ghp_" + "aB3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z1234"
+    (project / "ci.log").write_text(f"step 3: git push https://x-access-token:{token}@github.com/o/r\n")
+    rt = await make_runtime(overrides={"redact": ["email"]})  # a kind you add never drops the default
+    assert rt.pack is None and rt.redactor.names == ["secrets", "email"]
+    out, counts = rt.redactor.text((project / "ci.log").read_text())
+    assert token not in out and counts
+    # code stays readable: what a credential pattern doesn't match is left alone
+    code = 'key = os.environ["OPENAI_API_KEY"]  # see https://github.com/anthropics/anthropic-sdk-python'
+    assert rt.redactor.text(code) == (code, {})
+    off = await make_runtime(overrides={"redact_credentials": False})  # turned off in your config
+    assert not off.redactor
+
+
 def test_a_private_key_is_redacted_even_when_cut_off() -> None:
     r = Redactor(["secrets"])
     cut = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA" + "x" * 50 + "\n(truncated)"
@@ -405,16 +433,23 @@ async def test_an_image_kept_while_redacting_is_reported_as_not_redacted(
     from bosun.mentions import expand_mentions
 
     (project / "graph.png").write_bytes(PNG)
-    rt = await make_runtime(overrides={"redact": ["secrets"]})  # redaction from config, no pack: images kept
-    _, notes = expand_mentions(
-        "see @graph.png",
-        root=project,
-        cwd=project,
-        settings=rt.settings,
-        files=FileTracker(),
-        redactor=rt.attachment_redactor,
-    )
-    assert notes[0].level == "warn" and "not redacted" in notes[0].text
+
+    async def note_for(redact: list[str]) -> Any:
+        rt = await make_runtime(overrides={"redact": redact})  # redaction from config, no pack: images kept
+        _, notes = expand_mentions(
+            "see @graph.png",
+            root=project,
+            cwd=project,
+            settings=rt.settings,
+            files=FileTracker(),
+            redactor=rt.attachment_redactor,
+        )
+        return notes[0] if notes else None
+
+    asked = await note_for(["secrets", "email"])  # personal data asked for: the image can't be checked for it
+    assert asked.level == "warn" and "not redacted" in asked.text
+    default = await note_for(["secrets"])  # the default credential patterns alone: no note on every image
+    assert default is None or "not redacted" not in default.text
 
 
 # ---------------------------------------------------------------------------- free text (healthcare)

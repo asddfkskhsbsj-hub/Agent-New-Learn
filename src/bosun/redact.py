@@ -643,6 +643,10 @@ KINDS: dict[str, Kind] = {
         r"|\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}\b"
         r"|\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}\b"
         r"|\bAIza[0-9A-Za-z_-]{35}\b"
+        r"|\bglpat-[A-Za-z0-9_-]{20,}\b"  # GitLab
+        r"|\bnpm_[A-Za-z0-9]{36}\b"  # npm
+        r"|\bhf_[A-Za-z0-9]{30,}\b"  # Hugging Face
+        r"|\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b"  # SendGrid
         r"|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
         # the password in scheme://user:password@host
         r"|(?i:\b[a-z][a-z0-9+.-]{1,20}://[^\s/:@]{0,64}:(?P<v>[^\s/@]{1,128})@)"
