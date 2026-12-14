@@ -226,6 +226,83 @@ def test_a_wide_export_keeps_its_column_redaction() -> None:
     assert "A1234567" not in out and counts == {"mrn": 2}
 
 
+FHIR_PATIENT = """{
+  "resourceType": "Patient",
+  "identifier": [{"system": "urn:mrn", "value": "MRN99887766"}],
+  "name": [{"family": "Doe", "given": ["Jane", "Q"]}],
+  "birthDate": "1984-03-12",
+  "address": [{"line": ["4 Oak Road"], "city": "Springfield", "postalCode": "62704"}],
+  "gender": "female"
+}"""
+
+
+@pytest.mark.parametrize(
+    ("doc", "gone", "kept"),
+    [
+        # JSON records, compact or indented, and JSON Lines
+        (
+            '[{"mrn": "A1234567", "name": "Jane Doe", "dob": "1984-03-12", "diagnosis": "asthma"}]',
+            ["A1234567", "Jane Doe", "1984-03-12"],
+            ["asthma", '"name"'],
+        ),
+        (
+            '{"patient_name":"Jane Doe","patient_dob":"1984-03-12"}\n{"patient_name":"John Roe"}',
+            ["Jane Doe", "1984-03-12", "John Roe"],
+            ["patient_name"],
+        ),
+        ('{"mrn": 12345678, "visits": 3}', ["12345678"], ["3"]),  # a number is a value too
+        # FHIR: camelCase keys, names split into family and given, lists of objects read key by key
+        (FHIR_PATIENT, ["Doe", "Jane", '"Q"', "1984-03-12", "62704", "Springfield"], ["female", "Patient"]),
+        # YAML and key=value files
+        (
+            "patient:\n  name: Jane Doe  # admitted\n  dob: 1984-03-12\n  ward: 4B\n",
+            ["Jane Doe", "1984-03-12"],
+            ["ward: 4B", "# admitted"],
+        ),
+        ("- name: Jane Doe\n- name: John Roe\n", ["Jane Doe", "John Roe"], []),
+        ("given: [Jane, Q]\nfamily = Doe\n", ["Jane, Q", "Doe"], []),
+        # nothing to redact: other keys, empty and null values, a structure left to its own keys
+        (
+            '{"diagnosis": "copd", "name": null, "name2": "x", "patient": {"ward": "4B"}}',
+            [],
+            ["copd", "null", '"x"', "4B"],
+        ),
+    ],
+)
+def test_fields_are_redacted_by_their_key(doc: str, gone: list[str], kept: list[str]) -> None:
+    from bosun.packs import resolve_pack
+
+    pack = resolve_pack("healthcare", None, trusted=False)
+    assert pack is not None
+    out, _ = Redactor(table_columns=pack.spec.redact_columns.items()).text(doc)
+    for value in gone:
+        assert value not in out, out
+    for value in kept:
+        assert value in out, out
+
+
+def test_field_redaction_is_linear_on_hostile_input() -> None:
+    import time
+
+    r = Redactor(table_columns=HEALTH_COLUMNS)
+    attacks = [
+        '"name": ' * 50_000,  # keys with no values
+        '"name": x' * 40_000,  # a value that never ends, with a key inside it every few characters
+        '"name": [' * 40_000,  # lists that never close
+        '"name": ["' * 40_000,  # ... with a string that never closes
+        '"name": [{' * 40_000,  # structures
+        "name: x\n" * 60_000,  # YAML, every line a field
+        "- name: " * 40_000,
+        '"' * 200_000,
+        '"name' * 50_000,  # keys that never close
+    ]
+    for attack in attacks:
+        t0 = time.perf_counter()
+        r.text(attack)
+        took = time.perf_counter() - t0
+        assert took < 1.0, f"{took:.2f}s on {attack[:20]!r}"
+
+
 def test_column_redaction_is_linear_on_hostile_tables() -> None:
     import time
 
