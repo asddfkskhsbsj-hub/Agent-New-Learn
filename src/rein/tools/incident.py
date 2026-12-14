@@ -176,6 +176,13 @@ class Incident(Tool):
         ts = _now()
         if args.action == "show":
             return ToolResult(board_text(inc), summary=f"{inc['id']} {inc['status']}")
+        if inc["status"] == "resolved" and args.action in ("update", "hypothesis", "evidence", "resolve"):
+            # The record the postmortem is made from is closed: changing its cause or findings afterwards would
+            # leave a resolution that no longer matches them. (Timeline notes and the export still work.)
+            return error(
+                f"{inc['id']} is resolved, so its hypotheses, evidence and status are closed. If the problem is "
+                "back, open a new incident (action open); to note something about this one, use timeline."
+            )
         if args.action == "update":
             changes = []
             for key in ("title", "severity", "impact"):
@@ -256,6 +263,13 @@ class Incident(Tool):
             if not args.root_cause or not args.resolution:
                 return error("resolve needs root_cause and resolution (follow_ups are recommended).")
             cause = next((x for x in inc["hypotheses"] if x["id"] == args.hypothesis_id), None)
+            if (
+                cause is not None
+                and cause["status"] == "confirmed"
+                and (problem := _unconfirmable(inc, cause))
+            ):
+                # (evidence recorded after it was confirmed can go against it)
+                return error(f"H{cause['id']} can't be the root cause now: {problem}")
             if cause is None or cause["status"] != "confirmed":
                 confirmed = [f"H{x['id']}" for x in inc["hypotheses"] if x["status"] == "confirmed"]
                 return error(

@@ -24,6 +24,10 @@ tools = [{ name = "incident", input = { action = "resolve", hypothesis_id = 1, r
 [[script]]
 tools = [{ name = "incident", input = { action = "resolve", hypothesis_id = 1, root_cause = "No timeout on payments calls", resolution = "Set a 2 s timeout", verification = "probe http /checkout: p95 310 ms over 15 min" } }]
 
+# After it is resolved, its record is closed: the cause can't be changed underneath the postmortem.
+[[script]]
+tools = [{ name = "incident", input = { action = "hypothesis", hypothesis_id = 1, status = "ruled_out" } }]
+
 [[script]]
 text = "Resolved: payments calls had no timeout; a 2 s timeout brought p95 back to 310 ms."
 
@@ -46,6 +50,10 @@ why = "the model is told why the hypothesis stays open"
 [[expect]]
 model_saw = "root cause: H1:"
 why = "the resolved board names the confirmed hypothesis behind the cause"
+
+[[expect]]
+model_saw = "is resolved, so its hypotheses, evidence and status are closed"
+why = "a resolved incident's cause can't be changed afterwards"
 
 [[expect]]
 max_approvals = 0
