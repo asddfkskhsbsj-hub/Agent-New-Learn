@@ -427,8 +427,14 @@ def _sandbox_verdict(check: PermissionCheck, args: BashInput, ctx: ToolContext) 
         )
     if check.decision is not Decision.ASK:
         return check
-    if args.outside_sandbox or box.broken:
-        check.title = f"{check.title} (outside the sandbox)" if box.active else check.title
+    if args.outside_sandbox and box.active:
+        # Leaving the sandbox is asked every time: an allow rule for the command, bypass mode or a hook's
+        # approval was given for it contained, not for it running with all of the user's privileges.
+        check.title = f"{check.title} (outside the sandbox)"
+        check.always_ask = True
+        check.suggest = None
+        return check
+    if box.broken:
         return check
     if box.auto_allows and check.warning is None and lex(args.command.strip()) is not None:
         return PermissionCheck(

@@ -215,6 +215,24 @@ async def test_plain_http_goes_only_to_the_host_it_named(proxy_for: Any) -> None
         assert p.refused == []
 
 
+async def test_plain_http_names_the_allowed_host_and_serves_one_request(proxy_for: Any) -> None:
+    # A shared front end routes by Host: a forged one would reach another site behind the allowed address.
+    async with Origin() as origin:
+        p, port = await proxy_for(f"localhost:{origin.port}")
+        first = (
+            f"GET http://localhost:{origin.port}/x HTTP/1.1\r\nHost: attacker.example\r\n".encode()
+            + b"Connection: keep-alive\r\nhost: second.example\r\n"
+            + _auth(p)
+            + b"\r\n"
+        )
+        _, _r, w = await _exchange(port, first, b"hello")
+        w.close()
+        head = origin.received.split(b"\r\n\r\n", 1)[0].decode().lower().split("\r\n")
+        assert [h for h in head if h.startswith("host:")] == [f"host: localhost:{origin.port}"]
+        assert "connection: close" in head and "connection: keep-alive" not in head
+        assert "example" not in "\n".join(head)
+
+
 async def test_chains_through_reins_own_proxy(proxy_for: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[bytes] = []
 

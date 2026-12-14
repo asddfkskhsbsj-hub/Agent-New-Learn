@@ -13,8 +13,10 @@ socket. On macOS, Seatbelt lets the command connect to the proxy's loopback port
 way the proxy wants a per-call secret (``Proxy-Authorization``), so no other process can use it.
 
 Every request goes through a tunnel to the one host it named: a plain HTTP request is rewritten to origin
-form and sent through a tunnel to its host, so a second request on a kept-alive connection can't name
-another host. Upstream, the proxy uses rein's own proxy settings (``HTTPS_PROXY``, ``NO_PROXY``), which a
+form with a Host header naming that host and ``Connection: close``, so neither a forged Host nor a second
+request on the same connection can reach another site behind the same address. Inside an HTTPS tunnel the
+proxy sees only the name it was asked for: a front end that routes by the Host inside TLS (domain fronting,
+where a CDN still allows it) can reach another site of that CDN, so list hosts you trust, not shared CDNs. Upstream, the proxy uses rein's own proxy settings (``HTTPS_PROXY``, ``NO_PROXY``), which a
 corporate network or a cloud sandbox may require.
 
 A host name is checked by where it leads too: the proxy resolves it, refuses it when any address it resolves
@@ -51,6 +53,10 @@ _CONNECT_TIMEOUT = 20.0
 _HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*")
 # The variables tools read their proxy from: HTTPS_PROXY, http_proxy, ALL_PROXY, npm_config_https_proxy,
 # YARN_HTTPS_PROXY, GLOBAL_AGENT_HTTP_PROXY, ... and the bypass lists, which are dropped.
+# Request headers the proxy sets itself, or that belong to the hop to the proxy (plain HTTP).
+_HOP_HEADERS = frozenset(
+    {"host", "connection", "keep-alive", "proxy-authorization", "proxy-connection", "upgrade", "te"}
+)
 _PROXY_VAR = re.compile(r"(?:^|_)(?:https?|all)_proxy$", re.I)
 _NO_PROXY_VAR = re.compile(r"(?:^|_)no_proxy$", re.I)
 
@@ -265,12 +271,13 @@ class FilterProxy:
                     return await _reply(writer, 400, "only http:// URLs and CONNECT go through this proxy")
                 host, port_s = u.hostname, str(u.port or 80)
                 path = (u.path or "/") + (f"?{u.query}" if u.query else "")
-                kept = [
-                    h
-                    for h in headers
-                    if not h.lower().startswith(("proxy-authorization:", "proxy-connection:"))
-                ]
-                rewritten = "\r\n".join([f"{method} {path} {version}", *kept, "", ""]).encode("latin-1")
+                # The server routes by Host, so it must name the host the allowlist checked (a shared front end
+                # would otherwise send the request to another site), and the connection serves this request
+                # only: a second one on it would carry its own Host, unchecked.
+                kept = [h for h in headers if h.split(":", 1)[0].strip().lower() not in _HOP_HEADERS]
+                authority = u.hostname if u.port in (None, 80) else f"{u.hostname}:{u.port}"
+                head_lines = [f"{method} {path} {version}", f"Host: {authority}", *kept, "Connection: close"]
+                rewritten = "\r\n".join([*head_lines, "", ""]).encode("latin-1")
             if not port_s.isdigit():
                 return await _reply(writer, 400, "a host:port is needed")
             port = int(port_s)

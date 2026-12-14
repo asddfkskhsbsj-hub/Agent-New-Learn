@@ -14,7 +14,7 @@ import pytest
 
 from rein import sandbox
 from rein.config import ConfigError, Settings, load_settings
-from rein.core.permissions import Decision, PermissionEngine
+from rein.core.permissions import Decision, PermissionEngine, Rule
 from rein.tools.checks import RunChecks, RunChecksInput
 from rein.tools.shell import SANDBOX_ALLOWED, Bash, BashInput
 
@@ -222,6 +222,26 @@ def test_auto_allow_runs_contained_commands_without_asking(tmp_path: Path, fake_
     # asking to leave the sandbox asks, and says so
     out = eng.evaluate(bash, _bash_args("npm install", outside_sandbox=True), ctx)
     assert out.decision is Decision.ASK and out.title.endswith("(outside the sandbox)")
+
+
+def test_leaving_the_sandbox_asks_even_when_a_rule_or_mode_would_allow_the_command(
+    tmp_path: Path, fake_backend: None
+) -> None:
+    # The rule (or bypass mode) was given for the command contained, not with all of the user's privileges.
+    s = Settings.model_validate(
+        {"sandbox": {"mode": "on"}, "permissions": {"allow": ["bash(npm run build)"]}}
+    )
+    ctx = tool_ctx(tmp_path, s)
+    eng, bash = ctx.permissions, Bash(sandbox_field=True)
+    assert eng.evaluate(bash, _bash_args("npm run build"), ctx).decision is Decision.ALLOW  # contained
+    out = eng.evaluate(bash, _bash_args("npm run build", outside_sandbox=True), ctx)
+    assert out.decision is Decision.ASK and out.always_ask and out.suggest is None
+    eng.set_mode("bypass")
+    assert eng.evaluate(bash, _bash_args("npm run build", outside_sandbox=True), ctx).decision is Decision.ASK
+    eng.deny.append(Rule.parse("bash(npm run build)"))  # a deny rule still refuses it outright
+    assert (
+        eng.evaluate(bash, _bash_args("npm run build", outside_sandbox=True), ctx).decision is Decision.DENY
+    )
 
 
 def test_auto_allow_needs_the_network_off(tmp_path: Path, fake_backend: None) -> None:
